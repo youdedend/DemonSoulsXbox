@@ -270,11 +270,14 @@ elseif(PS3RECOMP_UWP)
     # Force-include the AppContainer names the runtime's diagnostics use
     # (GetModuleHandle*, LoadLibrary*, GetProcAddress and
     # AddVectoredExceptionHandler are DESKTOP-family, so APP gets no
-    # declaration at all). One -include covers every TU, including the files
-    # that never include <windows.h> themselves; see the header for why
-    # nothing is stubbed beyond the truthful answer.
+    # declaration at all). /FI, not -include: this is clang-cl, where the GNU
+    # spelling is ignored and the path then reads as a second input file.
+    # ps3recomp_runtime already carries this PUBLIC; repeating it here keeps
+    # the game target correct on its own.
     target_compile_options(${PROJECT_NAME} PRIVATE
-        "/FI${PS3RECOMP_DIR}/runtime/platform/uwp_win32_shim.h")
+        "/FI${PS3RECOMP_DIR}/runtime/platform/uwp_win32_shim.h"
+        # see ps3recomp/CMakeLists.txt: -Wall enables it, and it buries errors
+        -Wno-unsafe-buffer-usage)
 
     # ------------------------------------------------------------------
     # C++/WinRT projection (xbox/XboxShell.cpp only -- the one C++/WinRT TU).

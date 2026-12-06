@@ -66,7 +66,6 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   #include <windows.h>
   #include <mmdeviceapi.h>
   #include <audioclient.h>
-  #include <process.h>
 
   /* Define WASAPI COM GUIDs (avoids needing uuid.lib linkage for these) */
   #ifdef __cplusplus
@@ -103,6 +102,7 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 /* Portable threading */
 #ifdef _WIN32
   #include <windows.h>
+  #include <process.h>   /* _beginthreadex: the mixing thread, on every Windows backend */
   typedef HANDLE thread_t;
   typedef CRITICAL_SECTION mutex_t;
   #define mutex_init(m)    InitializeCriticalSection(m)

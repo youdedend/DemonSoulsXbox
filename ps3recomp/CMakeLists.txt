@@ -181,6 +181,14 @@ if(WIN32)
         # /FI is understood by clang-cl and cl.exe alike.
         target_compile_options(ps3recomp_runtime PUBLIC
             "/FI${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/uwp_win32_shim.h")
+
+        # clang-cl turns on -Wunsafe-buffer-usage as part of -Wall, and this is
+        # a C runtime that indexes buffers by design: the diagnostic fired over
+        # 1300 times per build and buried the actual errors in the CI log. It
+        # is a warning about a style migration, not about correctness, and the
+        # desktop MSVC build has no equivalent, so silence it for UWP only.
+        target_compile_options(ps3recomp_runtime PRIVATE
+            -Wno-unsafe-buffer-usage)
     else()
         target_link_libraries(ps3recomp_runtime PRIVATE
             ws2_32      # Winsock for network modules
