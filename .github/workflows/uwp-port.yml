@@ -276,14 +276,33 @@ jobs:
 
       - name: Package .msix (makeappx)
         shell: pwsh
+        # Make the step's own output readable when it fails: the run log is not
+        # reachable from the tooling that triages this build, so the text is
+        # written to makeappx.log (uploaded with the artifacts and quoted by
+        # the reporter) before anything throws.
         run: |
-          $stage = "$PWD\package"
-          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Path $stage -Force
+          $ErrorActionPreference = 'Stop'
+          trap {
+            $m = "STEP FAILED: $($_.Exception.Message)"
+            Write-Host $m
+            $m | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'makeappx.log') -Append -Encoding utf8
+            exit 1
+          }
+          # $PWD is a PathInfo in PowerShell, not a string: "$PWD\package"
+          # stringifies to the DISPLAY form (which on some hosts and paths is
+          # not a usable filesystem path). $env:GITHUB_WORKSPACE is the real
+          # absolute directory, and every path below is built from it.
+          $root  = $env:GITHUB_WORKSPACE
+          $stage = Join-Path $root 'package'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-          Copy-Item "build\project\DemonsSoulsRecomp.exe" $stage
-          Copy-Item "xbox\Package.appxmanifest" $stage
-          Copy-Item "xbox\Assets" $stage -Recurse
+          # Fail loudly and specifically, rather than at some later step.
+          $exe = Join-Path $root 'build\project\DemonsSoulsRecomp.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "built exe missing: $exe" }
+          Copy-Item -LiteralPath $exe -Destination $stage
+          Copy-Item -LiteralPath (Join-Path $root 'xbox\Package.appxmanifest') -Destination $stage
+          Copy-Item -LiteralPath (Join-Path $root 'xbox\Assets') -Destination $stage -Recurse
 
           Write-Host "--- staged package contents ---"
           Get-ChildItem $stage -Recurse | ForEach-Object {
@@ -298,14 +317,15 @@ jobs:
           # makeappx's, which is how a successful or failing pack both ended up
           # as an unexplained "exit code 1". Redirect to a file first, then read
           # it: no pipeline touches the native exit code.
-          $log = "$PWD\makeappx.log"
-          & $env:MAKEAPPX pack /d $stage /o /p "$PWD\DemonSoulsXbox.msix" *> $log
+          $log = Join-Path $root 'makeappx.log'
+          $msix = Join-Path $root 'DemonSoulsXbox.msix'
+          & $env:MAKEAPPX pack /d $stage /o /p $msix *> $log
           $code = $LASTEXITCODE
           Get-Content $log | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {
             throw "makeappx failed with exit code $code`n$(Get-Content $log -Raw)"
           }
-          Write-Host "Package created: DemonSoulsXbox.msix ($((Get-Item 'DemonSoulsXbox.msix').Length) bytes)"
+          Write-Host "Package created: $msix ($((Get-Item -LiteralPath $msix).Length) bytes)"
 
       - name: Sign package (signtool + self-signed .pfx)
         shell: pwsh
