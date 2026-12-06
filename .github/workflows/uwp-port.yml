@@ -408,18 +408,28 @@ jobs:
           # both are required together for an SHA-256 timestamp. Sign without a
           # timestamping server first: this is a sideloaded Dev Mode package and
           # a network hiccup should not fail the build.
-          & $env:SIGNTOOL sign /f $pfx /p 'demo-password' /fd sha256 /td sha256 $msix
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            Write-Host "signtool sign failed ($code); retrying with /debug for detail"
-            & $env:SIGNTOOL sign /debug /f $pfx /p 'demo-password' /fd sha256 /td sha256 $msix
-            $code = $LASTEXITCODE
+          $log = Join-Path $root 'sign.log'
+          $p = Start-Process -FilePath $env:SIGNTOOL -NoNewWindow -Wait -PassThru `
+                 -ArgumentList @('sign', '/f', "`"$pfx`"", '/p', 'demo-password',
+                                 '/fd', 'sha256', '/td', 'sha256', "`"$msix`"") `
+                 -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+          foreach ($f in @("$log.out", "$log.err")) {
+            if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f | ForEach-Object { Write-Host $_ } }
           }
-          if ($code -ne 0) { throw "signtool failed with exit code $code" }
+          if ($p.ExitCode -ne 0) { throw "signtool sign failed with exit code $($p.ExitCode)" }
 
-          & $env:SIGNTOOL verify /pa /v $msix
-          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
-          Write-Host "Package signed and verified"
+          # Evidence that the signature is PRESENT (no trust anchor needed):
+          # an unsigned .msix has an empty certificate table, and Get-Authenticode
+          # Signature reports that directly. verify /pa would additionally demand
+          # a trusted chain, which a self-signed cert has none of by definition --
+          # a sideloaded Dev Mode package installs the .cer to trust it.
+          $sig = Get-AuthenticodeSignature -LiteralPath $msix
+          Write-Host "signature: status=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
+          if (-not $sig.SignerCertificate) { throw "msix has no signature after signtool sign" }
+          if ($sig.SignerCertificate.Subject -ne 'CN=DemonSoulsXbox') {
+            throw "signer subject '$($sig.SignerCertificate.Subject)' does not match Identity.Publisher 'CN=DemonSoulsXbox'"
+          }
+          Write-Host "Package signed: $msix ($((Get-Item -LiteralPath $msix).Length) bytes)"
 
       - name: PE Import Audit (dumpbin /imports)
         shell: pwsh
