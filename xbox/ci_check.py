@@ -76,8 +76,16 @@ cf = read(os.path.join(SDK, "libs/filesystem/cellFs.c"))
 check(cf.count("#if defined(_WIN32) && !defined(PS3RECOMP_UWP)") >= 12,
       "cellFs.c: _WIN32 guards flipped to POSIX under UWP")
 pf = read(os.path.join(SDK, "runtime/ppu/ppu_fs.cpp"))
-check(pf.count("#if defined(_WIN32) && !defined(PS3RECOMP_UWP)") >= 5,
+# Four blocks take the POSIX branch under UWP (mmap/stat/vm helpers). A fifth
+# used to be counted here, but the AIO read's file lock is the one place where
+# the UCRT form is correct under UWP as well: _lock_file/_unlock_file are
+# _ACRTIMP in the APP-family UCRT, while flockfile/funlockfile do not exist
+# there at all. So assert both halves explicitly instead of counting guards.
+check(pf.count("#if defined(_WIN32) && !defined(PS3RECOMP_UWP)") >= 4,
       "ppu_fs.cpp: _WIN32 guards flipped to POSIX under UWP")
+check(re.search(r"#if defined\(_WIN32\)\n#  define HOST_FSEEK64", pf) is not None
+      and "_lock_file(f)" in pf and "flockfile" in pf,
+      "ppu_fs.cpp: AIO file lock uses _lock_file on Windows, flockfile elsewhere")
 
 sdkc = read(os.path.join(SDK, "CMakeLists.txt"))
 check('option(PS3RECOMP_UWP' in sdkc, "SDK CMakeLists: PS3RECOMP_UWP option")

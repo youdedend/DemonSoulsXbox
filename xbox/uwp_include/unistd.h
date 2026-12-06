@@ -215,6 +215,16 @@ int    uwp_mkdir(const char* path, int mode);
 #endif
 
 /*
+ * These three are DEFINED in a C file (xbox/uwp_fs.c) and also declared in
+ * uwp_fs.h inside that header's own extern "C" block. Declaring them here at
+ * C++ linkage made them "a different language linkage" to that C definition,
+ * so a C++ TU that sees both headers (ppu_fs.cpp) would not compile.
+ */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
  * usleep(3). Declared, not macro'd: xbox/uwp_fs.c defines it (rounding up to
  * whole milliseconds, which is what every call site in this tree wants -- they
  * are all "yield to the other thread for a tick" pauses). A macro here would
@@ -232,4 +242,8 @@ int usleep(unsigned int usec);
 #  define UWP_SETENV_DECLARED 1
 int setenv(const char* name, const char* value, int overwrite);
 int unsetenv(const char* name);
+#endif
+
+#ifdef __cplusplus
+}
 #endif

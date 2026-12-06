@@ -931,9 +931,13 @@ static void cellFsSdataOpenByFd(ppu_context* ctx)
  * submit call returns. A title that submits, THEN arms the thing the callback
  * signals, would miss it -- move completion to a worker thread if one shows up.
  */
-#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
+#if defined(_WIN32)
 #  define HOST_FSEEK64(f,off) _fseeki64((f), (__int64)(off), SEEK_SET)
 #  define HOST_FTELL64(f)     _ftelli64(f)
+   /* _lock_file/_unlock_file are _ACRTIMP in the UCRT (stdio.h) and the UCRT is
+    * one of the APP-family DLLs, so these work in an AppContainer -- unlike
+    * flockfile/funlockfile, which the UCRT does not have at all. UWP used to
+    * fall into the POSIX branch below and fail to compile here. */
 #  define HOST_LOCKFILE(f)    _lock_file(f)
 #  define HOST_UNLOCKFILE(f)  _unlock_file(f)
 #else
