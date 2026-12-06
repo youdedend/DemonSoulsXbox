@@ -125,7 +125,7 @@ jobs:
         if: failure()
         shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if (Test-Path "build-output.log") {
             Write-Host "=== BUILD ERRORS ==="
@@ -138,17 +138,14 @@ jobs:
             foreach ($line in $tail) {
               Write-Output "::error::$line"
             }
-            # Upload to repo via API for readback
+            # Upload to repo via gh api for readback
             $content = [System.IO.File]::ReadAllText((Resolve-Path "build-output.log"))
             $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($content))
-            try {
-              Invoke-RestMethod -Uri "https://api.github.com/repos/${env:GITHUB_REPOSITORY}/contents/build-output.log" `
-                -Method PUT -Headers @{ Authorization = "token $env:GITHUB_TOKEN"; "Accept" = "application/vnd.github+json" } `
-                -Body @{ message = "CI: build-output.log"; content = $b64 } | Out-Null
-              Write-Host "Build log uploaded to repo."
-            } catch {
-              Write-Host "Log upload failed: $_"
-            }
+            gh api "repos/${env:GITHUB_REPOSITORY}/contents/build-output.log" `
+              --method PUT `
+              -f "message=CI: build-output.log (failed build debug)" `
+              -f "content=$b64" 2>&1
+            Write-Host "Build log upload attempted."
           }
 
       - name: Verify executable
