@@ -334,7 +334,11 @@ jobs:
           $exe = Join-Path $root 'build\project\DemonsSoulsRecomp.exe'
           if (-not (Test-Path -LiteralPath $exe)) { throw "built exe missing: $exe" }
           Copy-Item -LiteralPath $exe -Destination $stage
-          Copy-Item -LiteralPath (Join-Path $root 'xbox\Package.appxmanifest') -Destination $stage
+          # makeappx requires the manifest to be at the package root and named
+          # exactly AppxManifest.xml; the repo's copy is Package.appxmanifest
+          # (the MSBuild convention), so it is copied under the packaged name.
+          Copy-Item -LiteralPath (Join-Path $root 'xbox\Package.appxmanifest') `
+                    -Destination (Join-Path $stage 'AppxManifest.xml')
           Copy-Item -LiteralPath (Join-Path $root 'xbox\Assets') -Destination $stage -Recurse
 
           Write-Host "--- staged package contents ---"
