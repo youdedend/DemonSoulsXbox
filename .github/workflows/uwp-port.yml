@@ -116,24 +116,39 @@ jobs:
 
       - name: Build (compile + link)
         shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
           cmake --build build --config Release -j 2>&1 | tee build-output.log
-          rc=${PIPESTATUS[0]}
-          if [ $rc -ne 0 ]; then
-            echo "BUILD FAILED (exit $rc)"
-            # Upload build log to the repo via the API so it can be read back
-            # (log/artifact downloads from Azure Blob are blocked here).
-            BUILD_LOG_B64=$(base64 -w0 build-output.log)
-            curl -sS -X PUT \
-              -H "Authorization: token ${GITHUB_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/build-output.log" \
-              -d "{\"message\":\"CI: build-output.log (failed build debug)\",\"content\":\"${BUILD_LOG_B64}\"}" \
-              2>&1 || echo "LOG UPLOAD FAILED"
-            exit $rc
+          exit ${PIPESTATUS[0]}
+
+      - name: Surface build errors (if failed)
+        if: failure()
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (Test-Path "build-output.log") {
+            Write-Host "=== BUILD ERRORS ==="
+            $errors = Select-String -Path "build-output.log" -Pattern "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" -ErrorAction SilentlyContinue
+            foreach ($e in $errors) {
+              Write-Output "::error::$($e.Line)"
+            }
+            Write-Host "=== LAST 50 LINES ==="
+            $tail = Get-Content "build-output.log" -Tail 50
+            foreach ($line in $tail) {
+              Write-Output "::error::$line"
+            }
+            # Upload to repo via API for readback
+            $content = [System.IO.File]::ReadAllText((Resolve-Path "build-output.log"))
+            $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($content))
+            try {
+              Invoke-RestMethod -Uri "https://api.github.com/repos/${env:GITHUB_REPOSITORY}/contents/build-output.log" `
+                -Method PUT -Headers @{ Authorization = "token $env:GITHUB_TOKEN"; "Accept" = "application/vnd.github+json" } `
+                -Body @{ message = "CI: build-output.log"; content = $b64 } | Out-Null
+              Write-Host "Build log uploaded to repo."
+            } catch {
+              Write-Host "Log upload failed: $_"
+            }
           }
 
       - name: Verify executable
