@@ -11,8 +11,15 @@
   This is a C++/WinRT CoreApplication app: the OS loads Executable and calls
   its wWinMain, which drives CoreApplication::Run(winrt::make<XboxShell>()).
   EntryPoint is therefore NOT an activatable class name — there is no /ZW
-  runtime class in this build — so it is the UWP app-container marker.
+  runtime class in this build — so it is the full-trust application marker.
   (A class name here makes activation fail with 0x80040154, REGDB_E_CLASSNOTREG.)
+
+  EntryPoint="Windows.FullTrustApplication" is only legal together with the
+  restricted capability rescap:runFullTrust, so the Capabilities block declares
+  it: without it makeappx rejects the manifest outright, and the earlier value
+  "Windows.PartialTrustApplication" is not an entry point the schema accepts at
+  all. runFullTrust is what a Win32-title-on-Xbox package uses; the Dev Mode
+  sideload of an unsigned-by-the-Store package has it.
 
   Identity.Publisher must match the signing certificate's subject exactly
   (CN=DemonSoulsXbox), which is what the CI's signtool step does.
@@ -52,7 +59,7 @@
   <Applications>
     <Application Id="DemonSoulsXbox"
                  Executable="DemonsSoulsRecomp.exe"
-                 EntryPoint="Windows.PartialTrustApplication">
+                 EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
           DisplayName="Demon's Souls"
           Description="Demon's Souls recompiled for Xbox"
@@ -72,6 +79,9 @@
     <!-- Co-op host/join (ds_coop_server.cpp / ds_upnp.cpp) opens Winsock
          sockets; UWP gates network access behind this capability. -->
     <Capability Name="internetClient" />
+    <!-- EntryPoint above is Windows.FullTrustApplication, which the schema only
+         permits alongside this restricted capability. -->
+    <rescap:Capability Name="runFullTrust" />
   </Capabilities>
 
 </Package>
