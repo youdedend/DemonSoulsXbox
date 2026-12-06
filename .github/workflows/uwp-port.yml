@@ -319,11 +319,22 @@ jobs:
           # it: no pipeline touches the native exit code.
           $log = Join-Path $root 'makeappx.log'
           $msix = Join-Path $root 'DemonSoulsXbox.msix'
-          & $env:MAKEAPPX pack /d $stage /o /p $msix *> $log
-          $code = $LASTEXITCODE
-          Get-Content $log | ForEach-Object { Write-Host $_ }
+          # Not  *> $log  on the call: pwsh sets StandardOutputEncoding on the
+          # process only when output is redirected, and with a native command
+          # that combination throws "StandardOutputEncoding is only supported
+          # when standard output is redirected" before makeappx ever runs.
+          # Start-Process takes the redirection targets explicitly.
+          $p = Start-Process -FilePath $env:MAKEAPPX -NoNewWindow -Wait -PassThru `
+                 -ArgumentList @('pack', '/d', "`"$stage`"", '/o', '/p', "`"$msix`"") `
+                 -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          $code = $p.ExitCode
+          foreach ($f in @($log, "$log.err")) {
+            if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f | ForEach-Object { Write-Host $_ } }
+          }
           if ($code -ne 0) {
-            throw "makeappx failed with exit code $code`n$(Get-Content $log -Raw)"
+            $text = (@($log, "$log.err") | Where-Object { Test-Path -LiteralPath $_ } |
+                      ForEach-Object { Get-Content -LiteralPath $_ -Raw }) -join "`n"
+            throw "makeappx failed with exit code $code`n$text"
           }
           Write-Host "Package created: $msix ($((Get-Item -LiteralPath $msix).Length) bytes)"
 
@@ -370,6 +381,7 @@ jobs:
             build/project/DemonsSoulsRecomp.exe
             build-output.log
             makeappx.log
+            makeappx.log.err
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
