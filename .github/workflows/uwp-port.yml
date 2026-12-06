@@ -39,34 +39,58 @@ jobs:
       - name: Discover Windows SDK and tools
         shell: pwsh
         run: |
-          # Find the latest Windows SDK version
-          $sdkLibRoot = "C:\Program Files (x86)\Windows Kits\10\Lib"
-          if (-not (Test-Path $sdkLibRoot)) {
-            throw "Windows SDK not found at $sdkLibRoot"
+          # --- Find the Windows SDK root ---
+          $sdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          if (-not (Test-Path $sdkRoot)) {
+            throw "Windows SDK not found at $sdkRoot"
           }
-          $sdkVersion = (Get-ChildItem $sdkLibRoot -Directory |
-            Sort-Object Name | Select-Object -Last 1).Name
+
+          # --- Find SDK version: the highest version that has both Lib and bin ---
+          $sdkVersions = Get-ChildItem "$sdkRoot\Lib" -Directory | Sort-Object Name
+          $sdkVersion = $null
+          foreach ($v in $sdkVersions) {
+            if (Test-Path "$sdkRoot\bin\$($v.Name)") {
+              $sdkVersion = $v.Name
+            }
+          }
+          if (-not $sdkVersion) {
+            # Fallback: just use the last Lib version
+            $sdkVersion = $sdkVersions | Select-Object -Last 1
+            if (-not $sdkVersion) { throw "No SDK versions found" }
+            $sdkVersion = $sdkVersion.Name
+          }
           Write-Host "SDK version: $sdkVersion"
           echo "SDK_VERSION=$sdkVersion" >> $env:GITHUB_ENV
 
-          # Find makeappx
-          $makeappx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\$sdkVersion" -Recurse -Filter "makeappx.exe" |
+          # --- Find makeappx: search all SDK bin dirs, fall back to full recurse ---
+          $makeappx = Get-ChildItem "$sdkRoot\bin" -Recurse -Filter "makeappx.exe" -ErrorAction SilentlyContinue |
             Select-Object -First 1
-          if (-not $makeappx) { throw "makeappx.exe not found" }
+          if (-not $makeappx) { throw "makeappx.exe not found in $sdkRoot\bin" }
           echo "MAKEAPPX=$($makeappx.FullName)" >> $env:GITHUB_ENV
           Write-Host "makeappx: $($makeappx.FullName)"
 
-          # Find signtool
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\$sdkVersion" -Recurse -Filter "signtool.exe" |
+          # --- Find signtool: same approach ---
+          $signtool = Get-ChildItem "$sdkRoot\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
             Select-Object -First 1
-          if (-not $signtool) { throw "signtool.exe not found" }
+          if (-not $signtool) { throw "signtool.exe not found in $sdkRoot\bin" }
           echo "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
           Write-Host "signtool: $($signtool.FullName)"
 
-          # Find dumpbin (VS toolset)
-          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter "dumpbin.exe" |
+          # --- Find dumpbin (VS toolset) ---
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match "Hostx64" } |
             Select-Object -First 1
+          if (-not $dumpbin) {
+            # Fallback: try the VS install root or vswhere
+            $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($vsPath) {
+                $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match "Hostx64" } | Select-Object -First 1
+              }
+            }
+          }
           if (-not $dumpbin) { throw "dumpbin.exe not found" }
           echo "DUMPBIN=$($dumpbin.FullName)" >> $env:GITHUB_ENV
           Write-Host "dumpbin: $($dumpbin.FullName)"
