@@ -18,8 +18,12 @@ on:
 
 jobs:
   uwp-build:
-    # Skip CI on build-log debug commits (prevents infinite loop)
-    if: "!contains(github.event.head_commit.message, 'build-output.log')"
+    # Skip CI on the debug commits that publish the build log back to the repo
+    # (prevents an infinite loop). Anchored to the subject line so ordinary
+    # prose mentioning the log file -- e.g. a commit that fixes the reporter --
+    # does not silently skip the whole job.
+    if: "!startsWith(github.event.head_commit.message, 'DEBUG: build-log')"
+
     runs-on: windows-latest
     permissions:
       contents: write
@@ -30,19 +34,63 @@ jobs:
       - name: Fetch C++/WinRT (Microsoft.Windows.CppWinRT)
         shell: pwsh
         run: |
-          # The shell is header-only C++/WinRT: cppwinrt.exe generates the
-          # winrt/*.h projection headers from the Windows SDK's winmd files.
-          # CMake wants the package laid out with its `include` and `build`
-          # folders at a known prefix, so unpack the .nupkg like one.
+          # C++/WinRT is header-only: cppwinrt.exe generates the winrt/*.h
+          # projection headers from the Windows SDK's winmd files. It ships in
+          # the Microsoft.Windows.CppWinRT NuGet package; CMake wants that
+          # package unpacked at a prefix (CPPWINRT_ROOT) with its build/native
+          # layout intact.
+          #
+          # Order of preference, cheapest first:
+          #   1. a cppwinrt.exe already on the image (VS / NuGet cache / SDK)
+          #   2. the .nupkg from nuget.org, via curl.exe (binary-safe, real exit
+          #      code) across the three endpoints that serve it
+          $ErrorActionPreference = 'Stop'
           $ver = "2.0.240111.5"
           $dst = "$PWD\cppwinrt"
+
+          $existing = @(
+            "$env:USERPROFILE\.nuget\packages\microsoft.windows.cppwinrt",
+            'C:\Program Files (x86)\Microsoft Visual Studio\Shared\NuGetPackages\microsoft.windows.cppwinrt'
+          ) | Where-Object { Test-Path $_ } |
+            ForEach-Object { Get-ChildItem $_ -Recurse -Filter cppwinrt.exe -ErrorAction SilentlyContinue } |
+            Select-Object -First 1
+          if (-not $existing) {
+            $existing = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse `
+                          -Filter cppwinrt.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if ($existing) {
+            Write-Host "cppwinrt.exe already on the image: $($existing.FullName)"
+            New-Item -ItemType Directory -Path "$dst\build\native" -Force | Out-Null
+            Copy-Item $existing.FullName "$dst\build\native\cppwinrt.exe" -Force
+            echo "CPPWINRT_ROOT=$dst" >> $env:GITHUB_ENV
+            exit 0
+          }
+
           New-Item -ItemType Directory -Path $dst -Force | Out-Null
-          Invoke-WebRequest -UseBasicParsing `
-            -Uri "https://www.nuget.org/api/v2/package/Microsoft.Windows.CppWinRT/$ver" `
-            -OutFile "$dst\pkg.nupkg"
-          if ((Get-Item "$dst\pkg.nupkg").Length -lt 100000) { throw "cppwinrt download too small" }
-          Expand-Archive -Path "$dst\pkg.nupkg" -DestinationPath $dst -Force
+          $nupkg = "$dst\pkg.nupkg"
+          $urls = @(
+            "https://www.nuget.org/api/v2/package/Microsoft.Windows.CppWinRT/$ver",
+            "https://api.nuget.org/v3-flatcontainer/microsoft.windows.cppwinrt/$ver/microsoft.windows.cppwinrt.$ver.nupkg",
+            "https://globalcdn.nuget.org/packages/microsoft.windows.cppwinrt.$ver.nupkg"
+          )
+          $ok = $false
+          foreach ($u in $urls) {
+            Write-Host "curl $u"
+            & curl.exe -sSL --fail --retry 3 --retry-delay 2 --max-time 180 -o $nupkg $u
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $nupkg) -and (Get-Item $nupkg).Length -gt 100000) {
+              Write-Host "downloaded $((Get-Item $nupkg).Length) bytes"
+              $ok = $true
+              break
+            }
+            Write-Host "  curl exit $LASTEXITCODE; trying the next endpoint"
+          }
+          if (-not $ok) {
+            throw "Could not download Microsoft.Windows.CppWinRT $ver. Endpoints tried: $($urls -join ' | ')"
+          }
+
+          Expand-Archive -Path $nupkg -DestinationPath $dst -Force
           if (-not (Test-Path "$dst\build\native\cppwinrt.exe")) {
+            Write-Host "unpacked top level:"; Get-ChildItem $dst | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.Name)" }
             throw "cppwinrt.exe not found after unpack"
           }
           Write-Host "cppwinrt: $dst\build\native\cppwinrt.exe"
@@ -155,7 +203,21 @@ jobs:
             try {
               logText = fs.readFileSync('build-output.log', 'utf8');
             } catch (e) {
-              core.setFailed('No build-output.log found');
+              // The build step never ran (a failure in an earlier step). Say so
+              // explicitly instead of failing with nothing to look at: the
+              // auto-created issue is the only channel we can read from here.
+              const body = `## Failure before the build step\n\n` +
+                `\`build-output.log\` does not exist, so the run failed in an earlier step: ` +
+                `C++/WinRT fetch, LLVM setup, SDK discovery or CMake configure.\n\n` +
+                `---\n_Auto-created by UWP Build CI on run ${context.runId} (commit ${context.sha})_`;
+              const title = `CI Failure (pre-build) - Run ${context.runId}`;
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body
+              });
+              core.info('Created pre-build failure issue');
               return;
             }
             // Extract error lines
