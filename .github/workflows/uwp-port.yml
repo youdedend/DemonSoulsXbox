@@ -116,6 +116,17 @@ jobs:
           cmake --build build --config Release -j *>&1 | Tee-Object -FilePath "$PWD\build-output.log"
           if ($LASTEXITCODE -ne 0) {
             Write-Host "BUILD FAILED (exit $LASTEXITCODE)"
+            # Surface the errors as workflow annotations so they're visible
+            # even when log downloads are unavailable.
+            $errors = Select-String -Path "$PWD\build-output.log" -Pattern "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" -ErrorAction SilentlyContinue
+            foreach ($e in $errors) {
+              Write-Host "::error::$($e.Line)"
+            }
+            # Also print the last 30 lines for context
+            $tail = Get-Content "$PWD\build-output.log" -Tail 30
+            foreach ($line in $tail) {
+              Write-Host "::error::$line"
+            }
             exit $LASTEXITCODE
           }
 
