@@ -137,6 +137,16 @@ static void mf_frame_rate(int code, UINT32* num, UINT32* den)
     *den = t[code][1];
 }
 
+/* MAKEFOURCC is wingdi.h's, and that header is DESKTOP-family (and excluded
+ * altogether by WIN32_LEAN_AND_MEAN), so an AppContainer build has no such
+ * macro. It is just the little-endian packing of four characters -- define it
+ * here rather than pull a desktop header in for one constant. */
+#ifndef MAKEFOURCC
+#  define MAKEFOURCC(ch0, ch1, ch2, ch3)                     \
+     ((DWORD)(BYTE)(ch0) | ((DWORD)(BYTE)(ch1) << 8) |        \
+      ((DWORD)(BYTE)(ch2) << 16) | ((DWORD)(BYTE)(ch3) << 24))
+#endif
+
 /* Video subtypes are MFVideoFormat_Base with the FOURCC in Data1. Compared
  * this way so we need no extern GUID for I420/IYUV/YV12/NV12. */
 static int mf_out_kind(const GUID* sub)

@@ -235,14 +235,32 @@ jobs:
               core.info('Created pre-build failure issue');
               return;
             }
-            // Extract error lines
-            const errors = logText.split('\n').filter(line =>
-              /error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find/i.test(line)
-            );
-            // Get last 80 lines
+            // Collect every diagnostic, de-duplicated. The old version kept
+            // only the last 80 lines, and with a few hundred TUs that is a
+            // fraction of one file's errors. Quiet the warnings down to a count
+            // so the real errors fit in an issue body.
             const lines = logText.split('\n');
-            const tail = lines.slice(-80).join('\n');
-            const body = `## Build Errors\n\n\`\`\`\n${errors.join('\n')}\n\`\`\`\n\n## Last 80 lines\n\n\`\`\`\n${tail}\n\`\`\`\n\n---\n_Auto-created by UWP Build CI on run ${context.runId} (commit ${context.sha})_`;
+            const isErr = (l) =>
+              /error[: ]|error C[0-9]|error LNK|fatal error|FAILED:|undefined (reference|symbol)|cannot open|no such file/i.test(l);
+            const isWarn = (l) => /warning[: ]|warning C[0-9]|note:/i.test(l);
+
+            const seen = new Set();
+            const errs = [];
+            let warnCount = 0;
+            for (const raw of lines) {
+              const l = raw.replace(/\r$/, '');
+              if (isErr(l)) {
+                // Strip the absolute path prefix so lines are shorter and
+                // identical failures in different checkouts dedupe together.
+                const k = l.replace(/^.*?[\\\\/]DemonSoulsXbox[\\\\/]/, '');
+                if (!seen.has(k)) { seen.add(k); errs.push(k); }
+              } else if (isWarn(l)) warnCount++;
+            }
+            const CAP = 120;
+            const shown = errs.slice(0, CAP);
+            const more = errs.length > CAP ? `\n... and ${errs.length - CAP} more unique error line(s)` : '';
+            const tail = lines.slice(-60).join('\n');
+            const body = `## Build errors (${errs.length} unique lines, ${warnCount} warning lines)\n\n\`\`\`\n${shown.join('\n')}${more}\n\`\`\`\n\n## Last 60 lines\n\n\`\`\`\n${tail}\n\`\`\`\n\n---\n_Auto-created by UWP Build CI on run ${context.runId} (commit ${context.sha})_`;
             const title = `CI Build Failure - Run ${context.runId}`;
             await github.rest.issues.create({
               owner: context.repo.owner,
