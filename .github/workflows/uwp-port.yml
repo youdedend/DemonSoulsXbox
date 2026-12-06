@@ -378,15 +378,48 @@ jobs:
       - name: Sign package (signtool + self-signed .pfx)
         shell: pwsh
         run: |
-          # Self-signed certificate with Publisher matching the manifest (CN=DemonSoulsXbox)
-          $cert = New-SelfSignedCertificate -Subject "CN=DemonSoulsXbox" -CertStoreLocation Cert:\LocalMachine\My
-          $cert | Export-PfxCertificate -FilePath "$PWD\cert.pfx" -Password "demo-password" -Force
-
-          & $env:SIGNTOOL sign /f "$PWD\cert.pfx" /p "demo-password" /fd sha256 /td sha256 "$PWD\DemonSoulsXbox.msix"
-          if ($LASTEXITCODE -ne 0) {
-            throw "signtool failed with exit code $LASTEXITCODE"
+          $ErrorActionPreference = 'Stop'
+          trap {
+            $m = "STEP FAILED: $($_.Exception.Message)"
+            Write-Host $m
+            $m | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'sign.log') -Append -Encoding utf8
+            exit 1
           }
-          Write-Host "Package signed successfully"
+          $root = $env:GITHUB_WORKSPACE
+          $pfx  = Join-Path $root 'cert.pfx'
+          $msix = Join-Path $root 'DemonSoulsXbox.msix'
+
+          # The PFX password is a SecureString parameter, not a string: passing
+          # "demo-password" positionally let PowerShell coerce it, and the PFX
+          # then could not be reopened by signtool.
+          $pw = ConvertTo-SecureString -String 'demo-password' -AsPlainText -Force
+
+          # Self-signed certificate whose subject matches Identity.Publisher in
+          # AppxManifest.xml exactly -- signing fails if they differ.
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert `
+                    -Subject 'CN=DemonSoulsXbox' `
+                    -KeyUsage DigitalSignature `
+                    -CertStoreLocation 'Cert:\CurrentUser\My' `
+                    -NotAfter (Get-Date).AddYears(3)
+          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pw -Force | Out-Null
+          Write-Host "PFX written: $pfx"
+
+          # /fd sha256 sets the file digest, /td sha256 the timestamp digest;
+          # both are required together for an SHA-256 timestamp. Sign without a
+          # timestamping server first: this is a sideloaded Dev Mode package and
+          # a network hiccup should not fail the build.
+          & $env:SIGNTOOL sign /f $pfx /p 'demo-password' /fd sha256 /td sha256 $msix
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "signtool sign failed ($code); retrying with /debug for detail"
+            & $env:SIGNTOOL sign /debug /f $pfx /p 'demo-password' /fd sha256 /td sha256 $msix
+            $code = $LASTEXITCODE
+          }
+          if ($code -ne 0) { throw "signtool failed with exit code $code" }
+
+          & $env:SIGNTOOL verify /pa /v $msix
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+          Write-Host "Package signed and verified"
 
       - name: PE Import Audit (dumpbin /imports)
         shell: pwsh
@@ -419,6 +452,7 @@ jobs:
             build-output.log
             makeappx.log
             makeappx.log.err
+            sign.log
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
@@ -432,7 +466,7 @@ jobs:
             // Packaging runs after this step, so on a makeappx failure the
             // build log is green and makeappx.log is the one worth reading.
             // Prefer whichever actually exists rather than assuming the build.
-            for (const cand of ['makeappx.log', 'build-output.log']) {
+            for (const cand of ['sign.log', 'makeappx.log', 'build-output.log']) {
               try { logText = fs.readFileSync(cand, 'utf8'); break; } catch (e) {}
             }
             if (!logText) {
