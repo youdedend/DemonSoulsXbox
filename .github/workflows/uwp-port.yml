@@ -293,13 +293,17 @@ jobs:
           # Verb is "pack". Capture BOTH streams: makeappx writes manifest
           # schema complaints to stdout and hard errors to stderr, and an
           # uncaught throw() would leave only "exit code 1" in the annotation.
-          $out = & $env:MAKEAPPX pack /d $stage /o /p "$PWD\DemonSoulsXbox.msix" *>&1 |
-                   ForEach-Object { "$_" }
+          # $LASTEXITCODE is only set by the last NATIVE command. Piping the
+          # call through ForEach-Object makes $LASTEXITCODE the pipeline's, not
+          # makeappx's, which is how a successful or failing pack both ended up
+          # as an unexplained "exit code 1". Redirect to a file first, then read
+          # it: no pipeline touches the native exit code.
+          $log = "$PWD\makeappx.log"
+          & $env:MAKEAPPX pack /d $stage /o /p "$PWD\DemonSoulsXbox.msix" *> $log
           $code = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host $_ }
+          Get-Content $log | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {
-            $out | Out-File -FilePath makeappx.log -Encoding utf8
-            throw "makeappx failed with exit code $code`n$($out -join "`n")"
+            throw "makeappx failed with exit code $code`n$(Get-Content $log -Raw)"
           }
           Write-Host "Package created: DemonSoulsXbox.msix ($((Get-Item 'DemonSoulsXbox.msix').Length) bytes)"
 
@@ -345,6 +349,7 @@ jobs:
             DemonSoulsXbox.msix
             build/project/DemonsSoulsRecomp.exe
             build-output.log
+            makeappx.log
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
