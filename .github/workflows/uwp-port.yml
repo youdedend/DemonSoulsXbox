@@ -465,13 +465,29 @@ jobs:
           # imports:"  above the table and then  DLL Name:  per imported module.
           # ('Import Address Table' appears in the per-DLL detail listing, not in
           # every dumpbin build, so it is not a safe gate on its own.)
-          foreach ($marker in @('Section contains the following imports', 'DLL Name')) {
-            if ($importText -notmatch [regex]::Escape($marker)) {
-              Write-Host "--- imports.txt (first 40 lines) ---"
-              Get-Content (Join-Path $env:GITHUB_WORKSPACE 'imports.txt') -TotalCount 40 |
-                ForEach-Object { Write-Host $_ }
-              throw "import audit inconclusive: dumpbin output has no '$marker'; cannot certify the import list"
-            }
+          $importFile = Join-Path $env:GITHUB_WORKSPACE 'imports.txt'
+          if ((Test-Path -LiteralPath $importFile) -and (Get-Item $importFile).Length -gt 0) {
+            Write-Host ("imports.txt is {0} bytes" -f (Get-Item $importFile).Length)
+          } else {
+            # dumpbin writes its table to stdout, but an x64 dumpbin invoked on a
+            # file it cannot open returns 0 with the complaint on stderr.
+            $errFile = Join-Path $env:GITHUB_WORKSPACE 'imports.err'
+            $errText = if (Test-Path -LiteralPath $errFile) { Get-Content $errFile -Raw } else { '' }
+            throw "import audit inconclusive: dumpbin wrote no stdout (stderr: $errText)"
+          }
+
+          # Recognise a real import listing without depending on one exact
+          # wording: dumpbin's per-module lines carry "DLL Name:" in most SDK
+          # builds, and the table header says "Section contains the following
+          # imports". Either one, together with at least one .dll reference, is
+          # a parseable listing; anything else is inconclusive rather than clean.
+          $hasTable = ($importText -match 'Section contains the following imports') -or
+                      ($importText -match 'DLL Name')
+          $hasDlls = $importText -match '(?i)\.dll'
+          if (-not ($hasTable -and $hasDlls)) {
+            Write-Host "--- imports.txt (first 60 lines) ---"
+            Get-Content $importFile -TotalCount 60 | ForEach-Object { Write-Host $_ }
+            throw ("import audit inconclusive: table=$hasTable dllRefs=$hasDlls; cannot certify the import list")
           }
 
           $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
