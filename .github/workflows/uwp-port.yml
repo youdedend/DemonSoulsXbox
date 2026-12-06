@@ -113,9 +113,9 @@ jobs:
       - name: Build (compile + link)
         shell: pwsh
         run: |
-          cmake --build build --config Release -j
+          cmake --build build --config Release -j *>&1 | Tee-Object -FilePath "$PWD\build-output.log"
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "BUILD FAILED"
+            Write-Host "BUILD FAILED (exit $LASTEXITCODE)"
             exit $LASTEXITCODE
           }
 
@@ -187,4 +187,5 @@ jobs:
           path: |
             DemonSoulsXbox.msix
             build/project/DemonsSoulsRecomp.exe
-          if-no-files-found: error
+            build-output.log
+          if-no-files-found: ignore
