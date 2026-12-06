@@ -677,7 +677,7 @@ bool find_igd(bool again)
 
 std::string default_gateway()
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     MIB_IPFORWARDROW row;
     in_addr probe;
     parse_ip("1.1.1.1", &probe);   /* any internet address: we only want the route, nothing is sent */
@@ -686,6 +686,13 @@ std::string default_gateway()
         a.s_addr = row.dwForwardNextHop;
         return ip_str(a);
     }
+#elif defined(PS3RECOMP_UWP)
+    /* GetBestRoute is WINAPI_PARTITION_DESKTOP in iphlpapi.h (only
+     * GetBestInterfaceEx is APP-family), and MIB_IPFORWARDROW lives in
+     * ipmib.h, which is desktop-only as well. There is no AppContainer
+     * equivalent, so NAT-PMP gets no gateway here and returns empty; UPnP/IGD
+     * over SSDP is unaffected, and it is the path that actually gets used,
+     * since it needs no gateway address. */
 #elif defined(__linux__)
     if (FILE* f = fopen("/proc/net/route", "r")) {
         char line[256];

@@ -99,8 +99,21 @@ int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
  * / PPU_NO_INLINE_STORES and provides its own out-of-line versions, so these
  * are not needed here, but the real header carries them and other lifted code
  * may reference the externs. */
+/*
+ * These four are defined by C TUs (host/host_main.c and host/host_stubs.c) and
+ * the real lifter header declares them inside its extern "C" block. Declaring
+ * them at C++ linkage here made project/main.cpp's own definition inside
+ * extern "C" a conflict -- "declaration of 'vm_base' has a different language
+ * linkage" -- only under this CI stub, so match the real header exactly.
+ */
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern uint8_t*  vm_base;
 extern int       vm_inline_ok;
 extern int       vm_inline_st_ok;
 extern uint32_t  ppu_vm_size;
 extern uint32_t  ppu_hle_inject_base;
+#ifdef __cplusplus
+}
+#endif

@@ -64,6 +64,17 @@
 #endif
 
 /*
+ * windows.h defines min() and max() as function-like macros, which corrupts
+ * every call written std::min/std::max (ds_boss_rush.cpp is full of them:
+ * "expected unqualified-id" at the argument). MSVC's and clang-cl's own STL
+ * both tell you to define this instead; the desktop build of this project sets
+ * it too (project/launcher/launcher.cpp).
+ */
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+
+/*
  * The codebase calls getenv / strcpy / sscanf throughout; MSVC marks every one
  * of them deprecated in favour of the _s forms. They are used exactly as C
  * intends, the desktop MSVC build has the same warnings switched off, and
