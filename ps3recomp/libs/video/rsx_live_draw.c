@@ -104,15 +104,31 @@ void ps3_overlay_image(const void* rgba, int w, int h, float cx, float bottom, f
  * does not have at all (neither the function nor the clock id). GetThreadTimes
  * is WINAPI_PARTITION_APP (processthreadsapi.h) and reports exactly that: user
  * plus kernel time for this thread, in FILETIME's 100 ns units.
+ *
+ * This block is the "no live-draw engine" branch, which UWP takes -- and UWP
+ * has no <windows.h> here, so it is asked for explicitly.
  */
+#ifdef PS3RECOMP_UWP
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 unsigned long long ps3_thread_cpu_us(void)
 {
+#ifdef PS3RECOMP_UWP
     FILETIME create, exit_t, kernel, user;
     if (!GetThreadTimes(GetCurrentThread(), &create, &exit_t, &kernel, &user))
         return 0;
     unsigned long long k = ((unsigned long long)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
     unsigned long long u = ((unsigned long long)user.dwHighDateTime) << 32 | user.dwLowDateTime;
     return (k + u) / 10ull;   /* 100 ns -> us */
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t))
+        return 0;
+    return (unsigned long long)t.tv_sec * 1000000ull + (unsigned long long)(t.tv_nsec / 1000);
+#endif
 }
 
 #else /* _WIN32 */
