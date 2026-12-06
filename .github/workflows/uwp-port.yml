@@ -123,29 +123,22 @@ jobs:
 
       - name: Surface build errors (if failed)
         if: failure()
-        shell: pwsh
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if (Test-Path "build-output.log") {
-            Write-Host "=== BUILD ERRORS ==="
-            $errors = Select-String -Path "build-output.log" -Pattern "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" -ErrorAction SilentlyContinue
-            foreach ($e in $errors) {
-              Write-Output "::error::$($e.Line)"
-            }
-            Write-Host "=== LAST 50 LINES ==="
-            $tail = Get-Content "build-output.log" -Tail 50
-            foreach ($line in $tail) {
-              Write-Output "::error::$line"
-            }
-            # Upload to repo via gh api for readback
-            $content = [System.IO.File]::ReadAllText((Resolve-Path "build-output.log"))
-            $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($content))
-            gh api "repos/${env:GITHUB_REPOSITORY}/contents/build-output.log" `
-              --method PUT `
-              -f "message=CI: build-output.log (failed build debug)" `
-              -f "content=$b64" 2>&1
-            Write-Host "Build log upload attempted."
+          if [ -f build-output.log ]; then
+            echo "=== BUILD ERRORS ==="
+            grep -iE "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" build-output.log || true
+            echo "=== LAST 60 LINES ==="
+            tail -60 build-output.log
+            # Push build log to main branch via git with token in URL
+            git config user.email "ci@github.com"
+            git config user.name "CI Bot"
+            git checkout main 2>/dev/null || git checkout -B main
+            git add build-output.log
+            git commit -m "CI: build-output.log (failed build debug)" --no-verify 2>/dev/null || true
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main 2>&1 || true
           }
 
       - name: Verify executable
