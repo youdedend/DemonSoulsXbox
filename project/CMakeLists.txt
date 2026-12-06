@@ -291,30 +291,72 @@ elseif(PS3RECOMP_UWP)
             message(FATAL_ERROR "CPPWINRT_ROOT is set but cppwinrt.exe is not at ${_cppwinrt_exe}")
         endif()
 
-        # The SDK's winmd set. CMAKE_SYSTEM_VERSION picks the union metadata.
-        if(CMAKE_SYSTEM_VERSION)
-            set(_sdk_ver "${CMAKE_SYSTEM_VERSION}")
-        else()
-            set(_sdk_ver "10.0.22621.0")
-        endif()
+        # The SDK's winmd set.
+        #
+        # CMAKE_SYSTEM_VERSION is the obvious source, but it is not trusted on
+        # its own: a caller can hand through an unexpanded token (that is how
+        # the first CI run asked for UnionMetadata/$env:SDK_VERSION), and a
+        # WindowsStore toolchain version does not always have the metadata
+        # directory of the same name. So: take the requested version only if
+        # its Windows.winmd is actually there, otherwise walk the installed
+        # SDKs newest-first and use the first one that has it.
         set(_sdk_root "$ENV{WindowsSdkDir}")
-        if(NOT _sdk_root)
+        if(NOT _sdk_root OR NOT EXISTS "${_sdk_root}/UnionMetadata")
             set(_sdk_root "C:/Program Files (x86)/Windows Kits/10")
         endif()
+
+        set(_sdk_ver "")
+        if(CMAKE_SYSTEM_VERSION AND
+           EXISTS "${_sdk_root}/UnionMetadata/${CMAKE_SYSTEM_VERSION}/Windows.winmd")
+            set(_sdk_ver "${CMAKE_SYSTEM_VERSION}")
+        else()
+            file(GLOB _sdk_versions RELATIVE "${_sdk_root}/UnionMetadata"
+                 "${_sdk_root}/UnionMetadata/10.*")
+            list(SORT _sdk_versions COMPARE NATURAL ORDER DESCENDING)
+            foreach(_v IN LISTS _sdk_versions)
+                if(EXISTS "${_sdk_root}/UnionMetadata/${_v}/Windows.winmd")
+                    set(_sdk_ver "${_v}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        if(NOT _sdk_ver)
+            message(FATAL_ERROR
+                "No Windows SDK with UnionMetadata/<ver>/Windows.winmd under ${_sdk_root}. "
+                "Install the Windows 10 SDK, or pass -DCMAKE_SYSTEM_VERSION=<ver> "
+                "matching an SDK that is installed.")
+        endif()
+        message(STATUS "  C++/WinRT SDK:  ${_sdk_root} (${_sdk_ver})")
+
         set(_sdk_union_winmd "${_sdk_root}/UnionMetadata/${_sdk_ver}/Windows.winmd")
-        set(_sdk_winmd_dir   "${_sdk_root}/References/${_sdk_ver}")
+
+        # The per-version References tree holds the split winmds (Windows.Foundation
+        # .winmd and friends). cppwinrt fails on a -ref path that does not exist,
+        # and older/newer SDKs do not always lay it out the same way, so only
+        # pass it when it is really there -- the union Windows.winmd above
+        # carries every namespace on its own anyway.
+        set(_sdk_winmd_dir "${_sdk_root}/References/${_sdk_ver}")
+        set(_sdk_ref_args "")
+        if(EXISTS "${_sdk_winmd_dir}")
+            list(APPEND _sdk_ref_args -ref "${_sdk_winmd_dir}")
+        endif()
 
         set(_cppwinrt_out "${CMAKE_CURRENT_BINARY_DIR}/cppwinrt_headers")
         file(MAKE_DIRECTORY "${_cppwinrt_out}")
+        # cppwinrt.exe unpacks its own dependencies into %TEMP%; point it at the
+        # build tree so a locked-down TEMP cannot break generation.
+        set(_cppwinrt_tmp "${CMAKE_CURRENT_BINARY_DIR}/cppwinrt_tmp")
+        file(MAKE_DIRECTORY "${_cppwinrt_tmp}")
 
         add_custom_command(
             OUTPUT "${_cppwinrt_out}/winrt/Windows.ApplicationModel.Core.h"
-            COMMAND "${_cppwinrt_exe}"
+            COMMAND "${CMAKE_COMMAND}" -E env "TMP=${_cppwinrt_tmp}" "TEMP=${_cppwinrt_tmp}"
+                    "${_cppwinrt_exe}"
                     # -base: no SDK Root dependency in generated code
                     -base
                     -out "${_cppwinrt_out}"
                     -ref "${_sdk_union_winmd}"
-                    -ref "${_sdk_winmd_dir}"
+                    ${_sdk_ref_args}
             DEPENDS "${_sdk_union_winmd}"
             COMMENT "cppwinrt: generating winrt/*.h projection headers"
             VERBATIM)

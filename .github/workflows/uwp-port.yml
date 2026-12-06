@@ -172,18 +172,33 @@ jobs:
       - name: Configure CMake (WindowsStore / clang-cl)
         shell: pwsh
         run: |
-          cmake -S xbox -B build -G Ninja `
-            -DCMAKE_C_COMPILER=clang-cl `
-            -DCMAKE_CXX_COMPILER=clang-cl `
-            -DCMAKE_SYSTEM_NAME=WindowsStore `
-            -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
-            -DCMAKE_PREFIX_PATH="C:/Program Files (x86)/Windows Kits/10" `
-            -DPS3RECOMP_DIR="$PWD/ps3recomp" `
-            -DRECOMP_DIR="$PWD/xbox/ci_stub_recomp" `
-            -DSPU_DIR="$PWD/project/spu" `
-            -DPORT_ENABLE_SPU=OFF `
-            -DCPPWINRT_ROOT="$env:CPPWINRT_ROOT" `
-            -DCMAKE_BUILD_TYPE=Release
+          # Build the argument list once and splat it: a backtick continuation
+          # with a trailing space (or with `$env:` interpolation on the line
+          # before the backtick) silently passes the literal "$env:SDK_VERSION"
+          # through to CMake, which is how the first run ended up looking for
+          # UnionMetadata/$env:SDK_VERSION/Windows.winmd.
+          if (-not $env:SDK_VERSION) { throw 'SDK_VERSION was not set by the Discover step' }
+          if (-not $env:CPPWINRT_ROOT) { throw 'CPPWINRT_ROOT was not set by the C++/WinRT step' }
+          Write-Host "CMAKE_SYSTEM_VERSION=$env:SDK_VERSION  CPPWINRT_ROOT=$env:CPPWINRT_ROOT"
+
+          $cmakeArgs = @(
+            '-S', 'xbox',
+            '-B', 'build',
+            '-G', 'Ninja',
+            '-DCMAKE_C_COMPILER=clang-cl',
+            '-DCMAKE_CXX_COMPILER=clang-cl',
+            '-DCMAKE_SYSTEM_NAME=WindowsStore',
+            "-DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION",
+            '-DCMAKE_PREFIX_PATH=C:/Program Files (x86)/Windows Kits/10',
+            "-DPS3RECOMP_DIR=$PWD/ps3recomp",
+            "-DRECOMP_DIR=$PWD/xbox/ci_stub_recomp",
+            "-DSPU_DIR=$PWD/project/spu",
+            '-DPORT_ENABLE_SPU=OFF',
+            "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT",
+            '-DCMAKE_BUILD_TYPE=Release'
+          )
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
 
       - name: Build (compile + link)
         shell: bash
