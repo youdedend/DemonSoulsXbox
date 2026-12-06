@@ -458,10 +458,18 @@ jobs:
           # A PASS has to mean "the imports were actually inspected". If dumpbin
           # produced no import table -- wrong file, truncated object, a tool from
           # the wrong architecture -- an empty string matches no forbidden name
-          # and the audit would happily report success. Require the markers
-          # dumpbin prints for a parseable PE before believing a clean result.
-          foreach ($marker in @('Import Address Table', 'DLL Name')) {
+          # and the audit would happily report success.
+          #
+          # Require the two markers dumpbin prints for a parseable PE, and note
+          # what they really are: it emits  "Section contains the following
+          # imports:"  above the table and then  DLL Name:  per imported module.
+          # ('Import Address Table' appears in the per-DLL detail listing, not in
+          # every dumpbin build, so it is not a safe gate on its own.)
+          foreach ($marker in @('Section contains the following imports', 'DLL Name')) {
             if ($importText -notmatch [regex]::Escape($marker)) {
+              Write-Host "--- imports.txt (first 40 lines) ---"
+              Get-Content (Join-Path $env:GITHUB_WORKSPACE 'imports.txt') -TotalCount 40 |
+                ForEach-Object { Write-Host $_ }
               throw "import audit inconclusive: dumpbin output has no '$marker'; cannot certify the import list"
             }
           }
