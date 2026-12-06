@@ -415,6 +415,25 @@ static int run_guest(uint32_t entry, uint32_t stack_top)
 static int run_guest(uint32_t entry, uint32_t stack_top) { return ppu_run(entry, stack_top); }
 #endif
 
+/* Under UWP this is the entry the C++/WinRT shell calls on a background
+ * thread, not the process entry: XboxShell.cpp's wmain is the only one.
+ *
+ * Two things have to hold for the link, and both were wrong:
+ *   1. the name is ds_boot_main, not main (the build passes
+ *      -Dmain=ds_boot_main for this file, which depends on a directory-scoped
+ *      source property actually applying -- spelling it out here is free);
+ *   2. the linkage is C. XboxShell.h declares ds_boot_main inside extern "C"
+ *      and this file is C++, so a plain definition is a different symbol and
+ *      lld-link reports it undefined.
+ * The #ifndef keeps the -Dmain=ds_boot_main path (desktop, Android) working: a
+ * macro would rewrite this name too.
+ */
+#if defined(PS3RECOMP_UWP) && !defined(main)
+#  define main ds_boot_main
+#endif
+#ifdef PS3RECOMP_UWP
+extern "C"
+#endif
 int main(int argc, char** argv)
 {
     if (argc < 2) {
