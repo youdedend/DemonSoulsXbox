@@ -1,0 +1,37 @@
+/*
+ * xbox/uwp_fs.h -- UWP filesystem shim declarations (implemented in uwp_fs.c).
+ *
+ * Under PS3RECOMP_UWP the filesystem sources (cellFs.c, ppu_fs.cpp) take their
+ * POSIX branch. For app-local paths the standard CRT fopen/open work fine.
+ * For USB-mounted game/save paths (E:\DemonsSouls etc.) the AppContainer
+ * token blocks the standard CRT, so uwp_fopen / uwp_open use CreateFile2FromAppW
+ * (AppContainer-compatible open) -> _open_osfhandle -> _fdopen.
+ *
+ * The shell calls uwp_fs_probe_usb() during setup to find a USB drive with the
+ * game folder; if found, the PS3_* env vars point there, with LocalFolder as
+ * the fallback.
+ */
+#pragma once
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Probe USB drives (E: through Z:) for a subfolder (e.g. "DemonsSouls").
+ * If found, writes the full path (e.g. "E:\\DemonsSouls") to out_buf.
+ * Otherwise out_buf is set to "". Never throws. */
+void uwp_fs_probe_usb(const char* subdir, char* out_buf, size_t cap);
+
+/* fopen that reaches USB paths via CreateFile2FromAppW. Falls back to the
+ * standard CRT fopen for app-local paths. */
+FILE* uwp_fopen(const char* path, const char* mode);
+
+/* open() that reaches USB paths via CreateFile2FromAppW. Falls back to the
+ * standard CRT open() for app-local paths. */
+int uwp_open(const char* path, int flags, int mode);
+
+#ifdef __cplusplus
+}
+#endif

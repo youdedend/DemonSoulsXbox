@@ -1,0 +1,124 @@
+# Demon's Souls Recomp — UWP / Xbox Series X|S Dev Mode port
+
+This directory is the UWP (Xbox Series X|S **Dev Mode**) port of
+`timboat/demons-souls-recomp`, a static recompile of Demon's Souls built on
+`sp00nznet/ps3recomp`. It wraps the PC port's boot path in a C++/WinRT
+`IFrameworkView` shell and adapts the runtime to an AppContainer process.
+
+## Wrap, don't fork
+
+`project/main.cpp` is compiled with `COMPILE_DEFINITIONS "main=ds_boot_main"`.
+The shell (`XboxShell.cpp`) is the only entry point: it calls `ds_boot_main`
+on a background thread. The guest, the frame clock, the RSX backends, the
+filesystem and the environment are all the PC port's own code — nothing is
+forked. The shell supplies only the UWP window, lifecycle and filesystem root.
+
+## Threading
+
+| Thread | Owned by | Job |
+| --- | --- | --- |
+| UI thread | `IFrameworkView` (`XboxShell`) | pumps the `CoreWindow` dispatcher for input / resize / lifecycle |
+| Boot thread | `XboxShell::Load` (`std::thread`) | runs `ds_boot_main`, which blocks in `ppu_run` until the guest exits |
+| Frame-clock thread | `CreateThread` inside `ds_boot_main` | ticks vblank/flip, drains the RSX FIFO, presents the swap chain |
+
+The `CoreWindow` is captured on the UI thread in `Initialize` and handed to the
+D3D12 backend (`rsx_d3d12_backend_set_core_window`). The backend binds the swap
+chain to it with `CreateSwapChainForCoreWindow`; the swap chain is presented
+from the frame-clock thread.
+
+## Files
+
+- `XboxShell.h` / `XboxShell.cpp` — the C++/WinRT `IFrameworkViewSource` +
+  `IFrameworkView` shell (the **only** C++/WinRT TU in the port). `wWinMain`
+  creates the `CoreApplication` and runs the shell.
+- `uwp_include/unistd.h`, `uwp_include/dirent.h` — POSIX header shims. MSVC's
+  UCRT ships neither, and the filesystem sources (`cellFs.c`, `ppu_fs.cpp`)
+  take their POSIX branch under UWP. The shims pull in the UCRT declarations
+  and add the few POSIX functions the UCRT lacks (`fseeko`, `ftello`,
+  `truncate`, `DIR`/`opendir`/`readdir`/`closedir`).
+- `uwp_fs.c` — implements those missing functions: `fseeko`/`ftello` over
+  `_fseeki64`/`_ftelli64`, `truncate` over `_open`+`_chsize_s`, and the dirent
+  set over `FindFirstFileFromAppW`/`FindNextFileFromAppW`.
+- `CMakeLists.txt` — top-level UWP entry point. Forces `PS3RECOMP_UWP`, points
+  at the vendored SDK and lifted output, and drops into `project/CMakeLists.txt`
+  (which handles the lifted PPU/SPU sources, the HLE NID table and the PC
+  port's `DS_SOURCES`).
+- `Package.appxmanifest` — UWP manifest (minimal capabilities: `internetClient`
+  for the co-op network path).
+- `SETUP_XBOX.bat` — build script.
+- `ci_check.py` — static integrity check run in CI (the lifted sources and the
+  game EBOOT are not in the repo, so a full compile is not a CI step).
+
+## Adaptations to the SDK (under `ps3recomp/`, `PS3RECOMP_UWP`-gated)
+
+- **Memory**: `VirtualAlloc`/`VirtualProtect` → `VirtualAllocFromApp`/
+  `VirtualProtectFromApp` (`runtime/memory/vm.h`, `project/main.cpp`).
+- **D3D12 backend** (`libs/video/rsx_d3d12_backend.c`): `CoreWindow` swap chain
+  via `CreateSwapChainForCoreWindow`; `pump_messages` is a no-op (the UI thread
+  owns the dispatcher); a `rsx_d3d12_backend_request_quit()` hook lets the
+  shell stop the frame-clock thread cleanly before shutdown.
+- **Input** (`libs/input/cellPad.c`): XInput via `xinputuap.lib` (direct link,
+  no `LoadLibrary`); `ps3_host_pad_is_xbox = 1`.
+- **Audio** (`libs/audio/cellAudio.c`): WASAPI COM is AppContainer-legal; the
+  `avrt`/MMCSS `AvSetMmThreadCharacteristicsW` block is desktop-only and
+  guarded off.
+- **Backtrace** (`runtime/platform/win32_backtrace.h`): dbghelp `Sym*` is
+  Store-blocked in UWP; a `CaptureStackBackTrace` shim replaces
+  `RtlCaptureStackBackTrace`, and `SymFromAddr` returns 0 (no in-app
+  symbolization — raw addresses print, matching the POSIX `dladdr`-no-name
+  path). `GetModuleHandleA`/`GetModuleHandleExA`/`GetModuleFileNameA` are
+  UWP-available and compile unchanged.
+- **Filesystem** (`libs/filesystem/cellFs.c`, `runtime/ppu/ppu_fs.cpp`,
+  `runtime/platform/win32_dirent.h`): the `_WIN32` guards are flipped so UWP
+  takes the POSIX branch, backed by the shim above. Paths resolve inside the
+  app's local folder (`PS3_VFS_ROOT`).
+- **Diagnostics** (`libs/video/rsx_live_draw.c`, `libs/misc/cellOskDialog.c`):
+  the Win32 window/overlay paths are guarded off under UWP (no-op stubs).
+- **PC port** (`project/`): `main.cpp` routes `VirtualAlloc`→`FromApp` and
+  guards `timeBeginPeriod`; `ds_coop.cpp` guards `GetAsyncKeyState`;
+  `ds_upnp.cpp` guards the vestigial `iphlpapi` include.
+
+## Build
+
+From a Visual Studio 2022 developer command prompt (x64):
+
+```
+xbox\SETUP_XBOX.bat [lifted_ppu_dir] [lifted_spu_dir]
+```
+
+Defaults: lifted PPU → `..\project\recompiled`, lifted SPU → `..\project\spu`
+(both written by the SDK's lifter). The executable lands at
+`xbox\build\project\Release\DemonSoulsXbox.exe`.
+
+Equivalent manual CMake:
+
+```
+cmake -S xbox -B xbox\build -G "Visual Studio 17 2022" -A x64 ^
+      -DPS3RECOMP_DIR=..\ps3recomp ^
+      -DRECOMP_DIR=<lifted ppu_recomp output> ^
+      -DSPU_DIR=<lifted SPU output>
+cmake --build xbox\build --config Release
+```
+
+## Deploy (Xbox Dev Mode)
+
+1. Enable **Dev Mode** on the console and pair your PC.
+2. Place the game in the app's local folder
+   (`...\LocalState\` for the package, or the Dev Mode app folder):
+   - `game\PS3_GAME\USRDIR\EBOOT.elf`
+   - `hdd0`, `hdd1`, `no_flash`, `gamedata` — created on first run.
+3. Deploy `DemonSoulsXbox.exe` and its DLLs to the Dev Mode app folder and
+   launch. `logs\last_run_out.txt` / `logs\last_run_err.txt` hold stdout/stderr.
+
+An optional `des.ini` in the local folder overrides the default environment
+(`PS3_HDD0_ROOT`, `DES_FPS`, …), as on Android.
+
+## Limitations
+
+- **No in-app symbolization**: dbghelp is unavailable to AppContainer processes,
+  so crash backtraces print raw addresses + module (no PDB symbol names).
+- **Diagnostic capture paths** (`RSX_CAP_DIR` texture/frame dumps) use the
+  non-`FromApp` ANSI file APIs; they compile and work for app-local paths but
+  are off by default.
+- The frame-clock thread is stopped via the backend's quit hook before shutdown;
+  an abnormal process kill relies on the OS reclaiming GPU resources.

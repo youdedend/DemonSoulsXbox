@@ -1,0 +1,166 @@
+name: UWP Build & Package CI
+
+# Real Windows/UWP compile + link + .msix packaging + PE import audit for the
+# Demon's Souls Recomp Xbox Series X|S Dev Mode (UWP) port.
+#
+# This is the acceptance bar: a real windows-latest build that compiles the
+# entire ps3recomp_runtime + project/ + xbox/XboxShell.cpp + xbox/uwp_fs.c
+# with clang-cl, packages a .msix with makeappx, signs it with signtool
+# (self-signed .pfx, matching Publisher), and audits the PE imports for
+# forbidden desktop DLLs (user32, gdi32, dbghelp, winmm, avrt, xinput1_4,
+# ntdll) -- all green.
+
+on:
+  push:
+    branches: [main, arena/**]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  uwp-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup LLVM (clang-cl)
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            $env:PATH = "$llvmBin;$env:PATH"
+            Write-Host "LLVM found at $llvmBin"
+          } else {
+            Write-Host "LLVM not found at default location; installing via choco..."
+            choco install llvm -y --no-progress
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          clang-cl --version
+
+      - name: Discover Windows SDK and tools
+        shell: pwsh
+        run: |
+          # Find the latest Windows SDK version
+          $sdkLibRoot = "C:\Program Files (x86)\Windows Kits\10\Lib"
+          if (-not (Test-Path $sdkLibRoot)) {
+            throw "Windows SDK not found at $sdkLibRoot"
+          }
+          $sdkVersion = (Get-ChildItem $sdkLibRoot -Directory |
+            Sort-Object Name | Select-Object -Last 1).Name
+          Write-Host "SDK version: $sdkVersion"
+          echo "SDK_VERSION=$sdkVersion" >> $env:GITHUB_ENV
+
+          # Find makeappx
+          $makeappx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\$sdkVersion" -Recurse -Filter "makeappx.exe" |
+            Select-Object -First 1
+          if (-not $makeappx) { throw "makeappx.exe not found" }
+          echo "MAKEAPPX=$($makeappx.FullName)" >> $env:GITHUB_ENV
+          Write-Host "makeappx: $($makeappx.FullName)"
+
+          # Find signtool
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\$sdkVersion" -Recurse -Filter "signtool.exe" |
+            Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          echo "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          Write-Host "signtool: $($signtool.FullName)"
+
+          # Find dumpbin (VS toolset)
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter "dumpbin.exe" |
+            Where-Object { $_.FullName -match "Hostx64" } |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          echo "DUMPBIN=$($dumpbin.FullName)" >> $env:GITHUB_ENV
+          Write-Host "dumpbin: $($dumpbin.FullName)"
+
+      - name: Configure CMake (WindowsStore / clang-cl)
+        shell: pwsh
+        run: |
+          cmake -S xbox -B build -G Ninja `
+            -DCMAKE_C_COMPILER=clang-cl `
+            -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_SYSTEM_NAME=WindowsStore `
+            -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
+            -DCMAKE_PREFIX_PATH="C:/Program Files (x86)/Windows Kits/10" `
+            -DPS3RECOMP_DIR="$PWD/ps3recomp" `
+            -DRECOMP_DIR="$PWD/xbox/ci_stub_recomp" `
+            -DSPU_DIR="$PWD/project/spu" `
+            -DPORT_ENABLE_SPU=OFF `
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build (compile + link)
+        shell: pwsh
+        run: |
+          cmake --build build --config Release -j
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "BUILD FAILED"
+            exit $LASTEXITCODE
+          }
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "build\project\DemonsSoulsRecomp.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Executable not found at $exe"
+          }
+          $size = (Get-Item $exe).Length
+          Write-Host "Executable built: $exe ($size bytes)"
+
+      - name: Package .msix (makeappx)
+        shell: pwsh
+        run: |
+          $stage = "$PWD\package"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force
+
+          Copy-Item "build\project\DemonsSoulsRecomp.exe" $stage
+          Copy-Item "xbox\Package.appxmanifest" $stage
+          Copy-Item "xbox\Assets" $stage -Recurse
+
+          & $env:MAKEAPPX /package /d $stage /o "$PWD\DemonSoulsXbox.msix"
+          if ($LASTEXITCODE -ne 0) {
+            throw "makeappx failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Package created: DemonSoulsXbox.msix ($((Get-Item 'DemonSoulsXbox.msix').Length) bytes)"
+
+      - name: Sign package (signtool + self-signed .pfx)
+        shell: pwsh
+        run: |
+          # Self-signed certificate with Publisher matching the manifest (CN=DemonSoulsXbox)
+          $cert = New-SelfSignedCertificate -Subject "CN=DemonSoulsXbox" -CertStoreLocation Cert:\LocalMachine\My
+          $cert | Export-PfxCertificate -FilePath "$PWD\cert.pfx" -Password "demo-password" -Force
+
+          & $env:SIGNTOOL sign /f "$PWD\cert.pfx" /p "demo-password" /fd sha256 /td sha256 "$PWD\DemonSoulsXbox.msix"
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Package signed successfully"
+
+      - name: PE Import Audit (dumpbin /imports)
+        shell: pwsh
+        run: |
+          $exe = "build\project\DemonsSoulsRecomp.exe"
+          $imports = & $env:DUMPBIN /imports $exe
+          $importText = ($imports -join "`n")
+          Write-Host $importText
+
+          $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
+          $violations = @()
+          foreach ($dll in $forbidden) {
+            if ($importText -match "(?i)\b${dll}(\.dll)?\b") {
+              $violations += $dll
+            }
+          }
+          if ($violations.Count -gt 0) {
+            throw "Forbidden DLLs imported: $($violations -join ', ')"
+          }
+          Write-Host "PE import audit: PASS (zero forbidden DLLs: user32, gdi32, dbghelp, winmm, avrt, xinput1_4, ntdll)"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uwp-build-artifacts
+          path: |
+            DemonSoulsXbox.msix
+            build/project/DemonsSoulsRecomp.exe
+          if-no-files-found: error

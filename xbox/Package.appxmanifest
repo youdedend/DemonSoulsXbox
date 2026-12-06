@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  xbox/Package.appxmanifest -- UWP manifest for the Demon's Souls Recomp port.
+
+  Xbox Series X|S Dev Mode runs the title as an AppContainer UWP app. The
+  capabilities are deliberately minimal: the game only touches its own local
+  folder (no capability needed), and the only external surface is the co-op
+  network path (Winsock), which needs internetClient. No broadFileSystemAccess
+  is requested -- the port keeps every path inside the app's own local folder.
+
+  For an unpackaged Dev Mode run the manifest is not strictly required (Dev
+  Mode registers the executable directly), but a packaged build consumes it.
+-->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/windows/10/windowsapp"
+         xmlns:res="http://schemas.microsoft.com/appx/manifest/resource/1.0/windowsapp"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:mp="http://schemas.microsoft.com/appx/manifest/mobile/windows10"
+         IgnorableNamespaces="uap mp res">
+
+  <Identity
+      Name="DemonSoulsXbox.DemonSoulsXbox"
+      Version="0.1.0.0"
+      Publisher="CN=DemonSoulsXbox"
+      ProcessorArchitecture="x64"
+      Language="en-US"
+      IsTargetedDeviceFamily="true" />
+
+  <Properties>
+    <DisplayName>Demon's Souls Recomp</DisplayName>
+    <PublisherDisplayName>DemonSoulsXbox</PublisherDisplayName>
+    <Logo>Assets\Logo.png</Logo>
+    <DefaultLanguage>en-US</DefaultLanguage>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Family.Device.Xbox"
+                        MinVersion="10.0.0.0"
+                        MaxVersionTest="10.0.0.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-US" QuotaId="Resources" />
+  </Resources>
+
+  <Application Id="DemonSoulsXbox"
+              Executable="DemonsSoulsRecomp.exe"
+              EntryPoint="DemonSoulsXbox.App">
+    <uap:Application>
+      <uap:ApplicationId>DemonSoulsXbox</uap:ApplicationId>
+    </uap:Application>
+  </Application>
+
+  <Capabilities>
+    <!-- Co-op host/join (ds_coop_server.cpp / ds_upnp.cpp) opens Winsock
+         sockets; UWP gates network access behind this capability. -->
+    <Capability Name="internetClient" />
+  </Capabilities>
+
+</Package>
