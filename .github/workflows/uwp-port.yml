@@ -264,6 +264,89 @@ jobs:
           cmake --build build --config Release -j 2>&1 | tee build-output.log
           exit ${PIPESTATUS[0]}
 
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "build\project\DemonsSoulsRecomp.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Executable not found at $exe"
+          }
+          $size = (Get-Item $exe).Length
+          Write-Host "Executable built: $exe ($size bytes)"
+
+      - name: Package .msix (makeappx)
+        shell: pwsh
+        run: |
+          $stage = "$PWD\package"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force
+
+          Copy-Item "build\project\DemonsSoulsRecomp.exe" $stage
+          Copy-Item "xbox\Package.appxmanifest" $stage
+          Copy-Item "xbox\Assets" $stage -Recurse
+
+          Write-Host "--- staged package contents ---"
+          Get-ChildItem $stage -Recurse | ForEach-Object {
+            Write-Host ("  {0}  {1}" -f $_.FullName.Substring($stage.Length + 1), $_.Length)
+          }
+
+          # Verb is "pack". Capture BOTH streams: makeappx writes manifest
+          # schema complaints to stdout and hard errors to stderr, and an
+          # uncaught throw() would leave only "exit code 1" in the annotation.
+          $out = & $env:MAKEAPPX pack /d $stage /o /p "$PWD\DemonSoulsXbox.msix" *>&1 |
+                   ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $out | Out-File -FilePath makeappx.log -Encoding utf8
+            throw "makeappx failed with exit code $code`n$($out -join "`n")"
+          }
+          Write-Host "Package created: DemonSoulsXbox.msix ($((Get-Item 'DemonSoulsXbox.msix').Length) bytes)"
+
+      - name: Sign package (signtool + self-signed .pfx)
+        shell: pwsh
+        run: |
+          # Self-signed certificate with Publisher matching the manifest (CN=DemonSoulsXbox)
+          $cert = New-SelfSignedCertificate -Subject "CN=DemonSoulsXbox" -CertStoreLocation Cert:\LocalMachine\My
+          $cert | Export-PfxCertificate -FilePath "$PWD\cert.pfx" -Password "demo-password" -Force
+
+          & $env:SIGNTOOL sign /f "$PWD\cert.pfx" /p "demo-password" /fd sha256 /td sha256 "$PWD\DemonSoulsXbox.msix"
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Package signed successfully"
+
+      - name: PE Import Audit (dumpbin /imports)
+        shell: pwsh
+        run: |
+          $exe = "build\project\DemonsSoulsRecomp.exe"
+          $imports = & $env:DUMPBIN /imports $exe
+          $importText = ($imports -join "`n")
+          Write-Host $importText
+
+          $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
+          $violations = @()
+          foreach ($dll in $forbidden) {
+            if ($importText -match "(?i)\b${dll}(\.dll)?\b") {
+              $violations += $dll
+            }
+          }
+          if ($violations.Count -gt 0) {
+            throw "Forbidden DLLs imported: $($violations -join ', ')"
+          }
+          Write-Host "PE import audit: PASS (zero forbidden DLLs: user32, gdi32, dbghelp, winmm, avrt, xinput1_4, ntdll)"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uwp-build-artifacts
+          path: |
+            DemonSoulsXbox.msix
+            build/project/DemonsSoulsRecomp.exe
+            build-output.log
+          if-no-files-found: ignore
+
       - name: Surface build errors (if failed)
         if: failure()
         uses: actions/github-script@v7
@@ -331,80 +414,3 @@ jobs:
               body
             });
             core.info('Issue created with build errors');
-
-      - name: Verify executable
-        shell: pwsh
-        run: |
-          $exe = "build\project\DemonsSoulsRecomp.exe"
-          if (-not (Test-Path $exe)) {
-            throw "Executable not found at $exe"
-          }
-          $size = (Get-Item $exe).Length
-          Write-Host "Executable built: $exe ($size bytes)"
-
-      - name: Package .msix (makeappx)
-        shell: pwsh
-        run: |
-          $stage = "$PWD\package"
-          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Path $stage -Force
-
-          Copy-Item "build\project\DemonsSoulsRecomp.exe" $stage
-          Copy-Item "xbox\Package.appxmanifest" $stage
-          Copy-Item "xbox\Assets" $stage -Recurse
-
-          # Verb is "pack" (/package is only accepted as an abbreviation in
-          # some SDK builds). Capture the output: makeappx reports manifest
-          # schema problems on stdout, and throw() alone would hide them.
-          $out = & $env:MAKEAPPX pack /d $stage /o /p "$PWD\DemonSoulsXbox.msix" 2>&1
-          $code = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host $_ }
-          if ($code -ne 0) {
-            $out | Out-File -FilePath makeappx.log -Encoding utf8
-            throw "makeappx failed with exit code $code"
-          }
-          Write-Host "Package created: DemonSoulsXbox.msix ($((Get-Item 'DemonSoulsXbox.msix').Length) bytes)"
-
-      - name: Sign package (signtool + self-signed .pfx)
-        shell: pwsh
-        run: |
-          # Self-signed certificate with Publisher matching the manifest (CN=DemonSoulsXbox)
-          $cert = New-SelfSignedCertificate -Subject "CN=DemonSoulsXbox" -CertStoreLocation Cert:\LocalMachine\My
-          $cert | Export-PfxCertificate -FilePath "$PWD\cert.pfx" -Password "demo-password" -Force
-
-          & $env:SIGNTOOL sign /f "$PWD\cert.pfx" /p "demo-password" /fd sha256 /td sha256 "$PWD\DemonSoulsXbox.msix"
-          if ($LASTEXITCODE -ne 0) {
-            throw "signtool failed with exit code $LASTEXITCODE"
-          }
-          Write-Host "Package signed successfully"
-
-      - name: PE Import Audit (dumpbin /imports)
-        shell: pwsh
-        run: |
-          $exe = "build\project\DemonsSoulsRecomp.exe"
-          $imports = & $env:DUMPBIN /imports $exe
-          $importText = ($imports -join "`n")
-          Write-Host $importText
-
-          $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
-          $violations = @()
-          foreach ($dll in $forbidden) {
-            if ($importText -match "(?i)\b${dll}(\.dll)?\b") {
-              $violations += $dll
-            }
-          }
-          if ($violations.Count -gt 0) {
-            throw "Forbidden DLLs imported: $($violations -join ', ')"
-          }
-          Write-Host "PE import audit: PASS (zero forbidden DLLs: user32, gdi32, dbghelp, winmm, avrt, xinput1_4, ntdll)"
-
-      - name: Upload artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: uwp-build-artifacts
-          path: |
-            DemonSoulsXbox.msix
-            build/project/DemonsSoulsRecomp.exe
-            build-output.log
-          if-no-files-found: ignore
