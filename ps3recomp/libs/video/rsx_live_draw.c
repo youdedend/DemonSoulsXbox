@@ -97,10 +97,23 @@ void ps3_overlay_set(int line, const char* text) { (void)line; (void)text; }
 void ps3_overlay_image(const void* rgba, int w, int h, float cx, float bottom, float height)
 { (void)rgba; (void)w; (void)h; (void)cx; (void)bottom; (void)height; }
 #endif
-#include <time.h>
+/*
+ * ps3_thread_cpu_us: CPU time consumed by the calling thread, in microseconds.
+ *
+ * The POSIX branch used clock_gettime(CLOCK_THREAD_CPUTIME_ID), which the UCRT
+ * does not have at all (neither the function nor the clock id). GetThreadTimes
+ * is WINAPI_PARTITION_APP (processthreadsapi.h) and reports exactly that: user
+ * plus kernel time for this thread, in FILETIME's 100 ns units.
+ */
 unsigned long long ps3_thread_cpu_us(void)
-{ struct timespec t; if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
-  return (unsigned long long)t.tv_sec * 1000000ull + (unsigned long long)(t.tv_nsec / 1000); }
+{
+    FILETIME create, exit_t, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &create, &exit_t, &kernel, &user))
+        return 0;
+    unsigned long long k = ((unsigned long long)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+    unsigned long long u = ((unsigned long long)user.dwHighDateTime) << 32 | user.dwLowDateTime;
+    return (k + u) / 10ull;   /* 100 ns -> us */
+}
 
 #else /* _WIN32 */
 

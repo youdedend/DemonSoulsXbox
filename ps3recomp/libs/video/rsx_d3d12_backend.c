@@ -915,9 +915,13 @@ static int init_d3d12(u32 width, u32 height)
      * CoreWindow is created and activated on the UI thread; the device and
      * swap chain are created here, on that same UI thread (fast -- well within
      * the activation watchdog), and Present runs from the frame-clock thread. */
+    /* Five parameters, not the Hwnd form's six: CreateSwapChainForCoreWindow
+     * takes (pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain) -- there
+     * is no fullscreen description, because the CoreWindow is always
+     * fullscreen. */
     hr = factory->lpVtbl->CreateSwapChainForCoreWindow(
         factory, (IUnknown*)s_d3d.cmd_queue,
-        s_d3d.core_window, &sc_desc, NULL, NULL, &swap_chain1);
+        s_d3d.core_window, &sc_desc, NULL, &swap_chain1);
 #else
     hr = factory->lpVtbl->CreateSwapChainForHwnd(
         factory, (IUnknown*)s_d3d.cmd_queue,
