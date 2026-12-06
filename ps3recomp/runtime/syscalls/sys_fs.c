@@ -12,13 +12,16 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
   #include <direct.h>
   #include <io.h>
   #define stat _stat64
   #define S_ISDIR(m) (((m) & _S_IFDIR) != 0)
   #define S_ISREG(m) (((m) & _S_IFREG) != 0)
 #else
+  /* POSIX branch. Under UWP <unistd.h>/<dirent.h> are the port's shims
+   * (xbox/uwp_include): they carry the UCRT's <sys/stat.h> and open family,
+   * the two-argument mkdir, and the FindFirstFileW directory scan. */
   #include <unistd.h>
   #include <dirent.h>
   #include <time.h>     /* nanosleep: the delay in the open-retry loop */
@@ -991,7 +994,7 @@ int64_t sys_fs_mkdir(ppu_context* ctx)
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     int rc = _mkdir(host_path);
 #else
     int rc = mkdir(host_path, 0755);
@@ -1000,7 +1003,7 @@ int64_t sys_fs_mkdir(ppu_context* ctx)
     if (rc != 0) {
         /* Check if it already exists */
         struct stat st;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         if (_stat64(host_path, (struct _stat64*)&st) == 0 && S_ISDIR(st.st_mode))
 #else
         if (stat(host_path, &st) == 0 && S_ISDIR(st.st_mode))

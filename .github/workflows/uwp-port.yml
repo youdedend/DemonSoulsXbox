@@ -27,6 +27,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Fetch C++/WinRT (Microsoft.Windows.CppWinRT)
+        shell: pwsh
+        run: |
+          # The shell is header-only C++/WinRT: cppwinrt.exe generates the
+          # winrt/*.h projection headers from the Windows SDK's winmd files.
+          # CMake wants the package laid out with its `include` and `build`
+          # folders at a known prefix, so unpack the .nupkg like one.
+          $ver = "2.0.240111.5"
+          $dst = "$PWD\cppwinrt"
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Invoke-WebRequest -UseBasicParsing `
+            -Uri "https://www.nuget.org/api/v2/package/Microsoft.Windows.CppWinRT/$ver" `
+            -OutFile "$dst\pkg.nupkg"
+          if ((Get-Item "$dst\pkg.nupkg").Length -lt 100000) { throw "cppwinrt download too small" }
+          Expand-Archive -Path "$dst\pkg.nupkg" -DestinationPath $dst -Force
+          if (-not (Test-Path "$dst\build\native\cppwinrt.exe")) {
+            throw "cppwinrt.exe not found after unpack"
+          }
+          Write-Host "cppwinrt: $dst\build\native\cppwinrt.exe"
+          echo "CPPWINRT_ROOT=$dst" >> $env:GITHUB_ENV
+
       - name: Setup LLVM (clang-cl)
         shell: pwsh
         run: |
@@ -113,6 +134,7 @@ jobs:
             -DRECOMP_DIR="$PWD/xbox/ci_stub_recomp" `
             -DSPU_DIR="$PWD/project/spu" `
             -DPORT_ENABLE_SPU=OFF `
+            -DCPPWINRT_ROOT="$env:CPPWINRT_ROOT" `
             -DCMAKE_BUILD_TYPE=Release
 
       - name: Build (compile + link)

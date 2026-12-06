@@ -1457,10 +1457,13 @@ static void eng_mod_scan(const char* dir, u32 pack, int depth, u32* files, u32* 
 #endif
 }
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <direct.h>
 #define ENG_MKDIR(d) _mkdir(d)
 #else
+/* Under UWP this <unistd.h> is the port's shim (xbox/uwp_include) and its mkdir
+ * is the two-argument POSIX one; the UCRT's <direct.h> mkdir() takes one. */
+#include <unistd.h>
 #define ENG_MKDIR(d) mkdir(d, 0755)
 #endif
 static void eng_mkdirs(const char* dir)

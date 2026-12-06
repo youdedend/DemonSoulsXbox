@@ -311,9 +311,12 @@ extern "C" void coop_export(const unsigned char* p, unsigned n, unsigned room_hi
     fwrite(&n, 4, 1, f);
     fwrite(p, 1, n, f);
     fclose(f);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     MoveFileExA(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING);
 #else
+    /* UWP: MoveFileExA is not part of the AppContainer import surface. The
+     * UCRT's rename() replaces an existing destination (it is MoveFileExW with
+     * MOVEFILE_REPLACE_EXISTING inside), which is exactly what this wants. */
     rename(tmp.c_str(), fin.c_str());
 #endif
     fprintf(stderr, "[coop] host key written: %u bytes, room %08X%08X\n", n, room_hi, room_lo);
@@ -357,10 +360,10 @@ extern "C" void coop_host_pos(int blk, const float* xyz)
     if (!f) return;
     fprintf(f, "%d %.4f %.4f %.4f\n", blk, (double)xyz[0], (double)xyz[1], (double)xyz[2]);
     fclose(f);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     MoveFileExA(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING);
 #else
-    rename(tmp.c_str(), fin.c_str());
+    rename(tmp.c_str(), fin.c_str());   /* UWP: see ds_coop_host_key_write above */
 #endif
 }
 

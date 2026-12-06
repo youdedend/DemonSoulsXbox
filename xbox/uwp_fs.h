@@ -14,6 +14,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdio.h>   /* FILE, for uwp_fopen */
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +32,12 @@ FILE* uwp_fopen(const char* path, const char* mode);
 /* open() that reaches USB paths via CreateFile2FromAppW. Falls back to the
  * standard CRT open() for app-local paths. */
 int uwp_open(const char* path, int flags, int mode);
+
+/* POSIX pauses and environment over the UCRT (xbox/uwp_fs.c). The runtime's
+ * POSIX-branch call sites spell these; the UCRT has only Sleep / _putenv_s. */
+int usleep(unsigned int usec);
+int setenv(const char* name, const char* value, int overwrite);
+int unsetenv(const char* name);
 
 #ifdef __cplusplus
 }

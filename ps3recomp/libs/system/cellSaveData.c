@@ -31,7 +31,7 @@
 #  undef st_ctime
 #endif
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #  include <windows.h>
 #  include <io.h>
 #  include <direct.h>
@@ -40,14 +40,20 @@
 #  define HOST_STAT_T   struct __stat64
 #  define HOST_STAT_MTIME(s) ((s).st_mtime)
 #else
+/* POSIX branch. Under UWP <unistd.h>/<dirent.h> are the port's shims
+ * (xbox/uwp_include): the two-argument mkdir this HOST_MKDIR spells, the
+ * S_ISDIR/S_ISREG classifiers and the FindFirstFileW directory scan. */
 #  include <unistd.h>
 #  include <dirent.h>
 #  include <sys/types.h>
 #  define HOST_MKDIR(p) mkdir(p, 0755)
 #  define HOST_STAT     stat
 #  define HOST_STAT_T   struct stat
-/* st_mtime is undefined above (it is a macro on macOS and glibc): the host's own field */
-#  ifdef __APPLE__
+/* st_mtime is undefined above (it is a macro on macOS and glibc): the host's own field.
+ * The UCRT's struct stat has plain st_mtime (time_t), no st_mtim. */
+#  if defined(PS3RECOMP_UWP)
+#    define HOST_STAT_MTIME(s) ((s).st_mtime)
+#  elif defined(__APPLE__)
 #    define HOST_STAT_MTIME(s) ((s).st_mtimespec.tv_sec)
 #  else
 #    define HOST_STAT_MTIME(s) ((s).st_mtim.tv_sec)

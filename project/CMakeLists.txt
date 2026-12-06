@@ -266,6 +266,75 @@ elseif(PS3RECOMP_UWP)
     # uwp_fs.h (in xbox/, parent of uwp_include/) for ppu_fs.cpp's USB-path opens.
     get_filename_component(_uwp_parent "${PS3RECOMP_UWP_INCLUDE_DIR}/.." ABSOLUTE)
     target_include_directories(${PROJECT_NAME} PRIVATE "${_uwp_parent}")
+
+    # Force-include the AppContainer names the runtime's diagnostics use
+    # (GetModuleHandle*, LoadLibrary*, GetProcAddress and
+    # AddVectoredExceptionHandler are DESKTOP-family, so APP gets no
+    # declaration at all). One -include covers every TU, including the files
+    # that never include <windows.h> themselves; see the header for why
+    # nothing is stubbed beyond the truthful answer.
+    target_compile_options(${PROJECT_NAME} PRIVATE
+        "-include" "${PS3RECOMP_DIR}/runtime/platform/uwp_win32_shim.h")
+
+    # ------------------------------------------------------------------
+    # C++/WinRT projection (xbox/XboxShell.cpp only -- the one C++/WinRT TU).
+    #
+    # cppwinrt.exe turns the SDK's winmd metadata into the winrt/*.h headers
+    # the shell includes. Consuming WinRT is header-only C++17: no /ZW, no
+    # Midl, no runtime .dll. The package is unpacked at a prefix
+    # (CPPWINRT_ROOT, set by CI from the Microsoft.Windows.CppWinRT .nupkg);
+    # cppwinrt.exe is under build/native/.
+    # ------------------------------------------------------------------
+    if(CPPWINRT_ROOT)
+        set(_cppwinrt_exe "${CPPWINRT_ROOT}/build/native/cppwinrt.exe")
+        if(NOT EXISTS "${_cppwinrt_exe}")
+            message(FATAL_ERROR "CPPWINRT_ROOT is set but cppwinrt.exe is not at ${_cppwinrt_exe}")
+        endif()
+
+        # The SDK's winmd set. CMAKE_SYSTEM_VERSION picks the union metadata.
+        if(CMAKE_SYSTEM_VERSION)
+            set(_sdk_ver "${CMAKE_SYSTEM_VERSION}")
+        else()
+            set(_sdk_ver "10.0.22621.0")
+        endif()
+        set(_sdk_root "$ENV{WindowsSdkDir}")
+        if(NOT _sdk_root)
+            set(_sdk_root "C:/Program Files (x86)/Windows Kits/10")
+        endif()
+        set(_sdk_union_winmd "${_sdk_root}/UnionMetadata/${_sdk_ver}/Windows.winmd")
+        set(_sdk_winmd_dir   "${_sdk_root}/References/${_sdk_ver}")
+
+        set(_cppwinrt_out "${CMAKE_CURRENT_BINARY_DIR}/cppwinrt_headers")
+        file(MAKE_DIRECTORY "${_cppwinrt_out}")
+
+        add_custom_command(
+            OUTPUT "${_cppwinrt_out}/winrt/Windows.ApplicationModel.Core.h"
+            COMMAND "${_cppwinrt_exe}"
+                    # -base: no SDK Root dependency in generated code
+                    -base
+                    -out "${_cppwinrt_out}"
+                    -ref "${_sdk_union_winmd}"
+                    -ref "${_sdk_winmd_dir}"
+            DEPENDS "${_sdk_union_winmd}"
+            COMMENT "cppwinrt: generating winrt/*.h projection headers"
+            VERBATIM)
+
+        add_custom_target(cppwinrt_headers DEPENDS
+            "${_cppwinrt_out}/winrt/Windows.ApplicationModel.Core.h")
+        add_dependencies(${PROJECT_NAME} cppwinrt_headers)
+
+        # The projection needs the SDK's winrt headers too (basis types).
+        target_include_directories(${PROJECT_NAME} PRIVATE
+            "${_cppwinrt_out}"
+            "${_sdk_root}/Include/${_sdk_ver}/cppwinrt"
+            "${_sdk_root}/Include/${_sdk_ver}/winrt")
+    else()
+        message(FATAL_ERROR
+            "PS3RECOMP_UWP needs C++/WinRT. Set CPPWINRT_ROOT to an unpacked "
+            "Microsoft.Windows.CppWinRT NuGet package (it must contain "
+            "build/native/cppwinrt.exe); CI fetches it in the "
+            "\"Fetch C++/WinRT\" step.")
+    endif()
 else()
     add_executable(${PROJECT_NAME} ${DS_SOURCES})
 endif()

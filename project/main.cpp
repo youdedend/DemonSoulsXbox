@@ -57,8 +57,12 @@
  * excludes the multimedia timer API, so it is asked for by name -- and after
  * windows.h, since timeapi.h uses UINT. No shim exists off Windows because
  * there is nothing to shim: the 15.6 ms default timer granularity this works
- * around is a Windows problem. */
+ * around is a Windows problem. Under UWP the header is not included at all:
+ * winmm is a desktop-only DLL and the AppContainer import audit forbids it
+ * (the timeBeginPeriod call in main() is skipped for the same reason). */
+#if !defined(PS3RECOMP_UWP)
 #include <timeapi.h>
+#endif
 /* VirtualAllocFromApp: the AppContainer form of VirtualAlloc (memoryapi.h).
  * Needed under UWP; harmless on desktop where the ordinary VirtualAlloc is
  * used instead. */

@@ -28,6 +28,37 @@ if "%~2"=="" ( set "SPU_DIR=%ROOT%\project\spu" )     else ( set "SPU_DIR=%~2" )
 
 set "BUILD_DIR=%SCRIPT_DIR%build"
 
+REM C++/WinRT (header-only). cppwinrt.exe generates winrt/*.h from the SDK
+REM winmd files, and project/CMakeLists.txt requires it under PS3RECOMP_UWP.
+REM Use %CPPWINRT_ROOT% if it is already set, else an unpacked copy in
+REM xbox\deps\cppwinrt, else fetch the NuGet package once into that folder.
+if not "%CPPWINRT_ROOT%"=="" goto :cppwinrt_ready
+
+set "CPPWINRT_LOCAL=%SCRIPT_DIR%deps\cppwinrt"
+if exist "%CPPWINRT_LOCAL%\build\native\cppwinrt.exe" (
+    set "CPPWINRT_ROOT=%CPPWINRT_LOCAL%"
+    goto :cppwinrt_ready
+)
+
+echo Fetching Microsoft.Windows.CppWinRT 2.0.240111.5...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$ErrorActionPreference='Stop';" ^
+  "$v='2.0.240111.5';" ^
+  "$d='%CPPWINRT_LOCAL%';" ^
+  "New-Item -ItemType Directory -Force -Path $d | Out-Null;" ^
+  "Invoke-WebRequest -UseBasicParsing -Uri (\"https://www.nuget.org/api/v2/package/Microsoft.Windows.CppWinRT/$v\") -OutFile (Join-Path $d 'pkg.nupkg');" ^
+  "Expand-Archive -Path (Join-Path $d 'pkg.nupkg') -DestinationPath $d -Force"
+if errorlevel 1 (
+    echo ERROR: could not fetch C++/WinRT. Download the nupkg from
+    echo        https://www.nuget.org/packages/Microsoft.Windows.CppWinRT/
+    echo        unpack it as %CPPWINRT_LOCAL%, or set CPPWINRT_ROOT to an
+    echo        unpacked copy, then re-run.
+    exit /b 1
+)
+set "CPPWINRT_ROOT=%CPPWINRT_LOCAL%"
+
+:cppwinrt_ready
+
 echo ==============================================================
 echo  Demon's Souls Recomp -- UWP / Xbox Dev Mode build
 echo ==============================================================
@@ -35,6 +66,7 @@ echo   SDK:         %PS3RECOMP_DIR%
 echo   Lifted PPU:  %RECOMP_DIR%
 echo   Lifted SPU:  %SPU_DIR%
 echo   Build dir:   %BUILD_DIR%
+echo   C++/WinRT:   %CPPWINRT_ROOT%
 echo.
 
 REM Locate Visual Studio. CMake's "Visual Studio 17 2022" generator needs the
@@ -51,14 +83,15 @@ REM by xbox/CMakeLists.txt; the UWP POSIX shim include dir is set there too.
 cmake -S "%SCRIPT_DIR%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 ^
       -DPS3RECOMP_DIR="%PS3RECOMP_DIR%" ^
       -DRECOMP_DIR="%RECOMP_DIR%" ^
-      -DSPU_DIR="%SPU_DIR%"
+      -DSPU_DIR="%SPU_DIR%" ^
+      -DCPPWINRT_ROOT="%CPPWINRT_ROOT%"
 if errorlevel 1 (
     echo.
     echo ERROR: CMake configure failed. Check the paths above.
     exit /b 1
 )
 
-REM Build. The UWP executable (DemonSoulsXbox.exe) and the runtime DLLs land in
+REM Build. The UWP executable (DemonsSoulsRecomp.exe) and the runtime DLLs land in
 REM %BUILD_DIR%\project\<Config>\ (Release by default).
 cmake --build "%BUILD_DIR%" --config Release
 if errorlevel 1 (
@@ -71,7 +104,7 @@ echo.
 echo ==============================================================
 echo  Build complete.
 echo ==============================================================
-echo  Executable: %BUILD_DIR%\project\Release\DemonSoulsXbox.exe
+echo  Executable: %BUILD_DIR%\project\Release\DemonsSoulsRecomp.exe
 echo.
 echo  Next steps (Dev Mode):
 echo   1. Enable Xbox Dev Mode on the console and pair your PC.

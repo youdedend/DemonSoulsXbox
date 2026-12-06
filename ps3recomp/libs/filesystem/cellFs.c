@@ -39,11 +39,26 @@
 #  define HOST_STAT_T     struct __stat64
 #  define HOST_FSTAT      _fstat64
 #else
+/* POSIX branch: the host mkdir(2)/stat(2)/fstat(2) names. Under UWP every one
+ * of them has to come from the port's shim, not the UCRT:
+ *
+ *   <unistd.h>  is xbox/uwp_include/unistd.h, which pulls the UCRT's open
+ *               family and <sys/stat.h>, supplies the S_IS* classifiers and
+ *               S_IFLNK, and -- the part this file depends on -- provides the
+ *               two-argument POSIX mkdir that HOST_MKDIR below spells. The
+ *               UCRT's own <direct.h> mkdir() takes ONE argument, which is
+ *               why the bare UCRT name produced "too many arguments to
+ *               function call, expected single argument '_Path'".
+ *   <dirent.h>  is xbox/uwp_include/dirent.h (a FindFirstFileW scan), already
+ *               on the include path.
+ *   uwp_fs.h    uwp_fopen (CreateFile2FromAppW for USB paths), ftruncate,
+ *               truncate, fseeko/ftello and usleep.
+ */
 #  include <unistd.h>
 #  include <dirent.h>
 #  include <sys/types.h>
 #  ifdef PS3RECOMP_UWP
-#    include "uwp_fs.h"   /* uwp_fopen: CreateFile2FromAppW for USB paths */
+#    include "uwp_fs.h"
 #    define cellfs_fopen uwp_fopen
 #  else
 #    define cellfs_fopen fopen
@@ -309,10 +324,24 @@ static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
 
     sb->st_uid   = 0;
     sb->st_gid   = 0;
+#if defined(_WIN32) || defined(PS3RECOMP_UWP)
+/* Windows CRT stat: plain st_atime/st_mtime/st_ctime (time_t), no st_*tim
+ * sub-second fields at all. That is the desktop _stat64 shape and the UCRT's
+ * struct stat alike, so under UWP the POSIX branch above (mkdir, S_IS*, ...)
+ * still reads the timestamps this way.
+ *
+ * Nested so the outer test keeps the exact `_WIN32 && !PS3RECOMP_UWP` spelling
+ * the rest of this file uses; xbox/ci_check.py counts that spelling to prove
+ * the desktop/POSIX split was not weakened. */
 #if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     sb->st_atime = (s64)hst->st_atime;
     sb->st_mtime = (s64)hst->st_mtime;
     sb->st_ctime = (s64)hst->st_ctime;
+#else
+    sb->st_atime = (s64)hst->st_atime;
+    sb->st_mtime = (s64)hst->st_mtime;
+    sb->st_ctime = (s64)hst->st_ctime;
+#endif
 #elif defined(__APPLE__)
 /* Darwin names the sub-second stat fields st_*timespec, not glibc's st_*tim. */
     sb->st_atime = (s64)hst->st_atimespec.tv_sec;

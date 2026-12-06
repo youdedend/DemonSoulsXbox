@@ -2,29 +2,31 @@
  * xbox/XboxShell.cpp -- UWP (Xbox Series X|S Dev Mode) shell for Demon's Souls
  * Recomp (ps3recomp).
  *
- * C++/WinRT IFrameworkViewSource + IFrameworkView (the ONLY C++/WinRT TU in
- * the port). It wraps the PC port's ds_boot_main (main.cpp's main, renamed via
- * COMPILE_DEFINITIONS "main=ds_boot_main") instead of forking it, supplies the
- * UWP CoreWindow + D3D12 swap chain, sets up the app-local filesystem, and
- * drives the CoreWindow dispatcher on the UI thread while the guest and the
- * frame clock run on background threads.
+ * See XboxShell.h for the interface contract. Two things in this file are load
+ * bearing and easy to get wrong:
  *
- * Threading (locked decision):
- *   - UI thread (this file, IFrameworkView::Run): pumps the CoreWindow
- *     dispatcher for input/resize/lifecycle events.
- *   - Boot thread (std::thread started in Load): runs ds_boot_main, which
- *     blocks in ppu_run until the guest exits.
- *   - Frame-clock thread (CreateThread inside ds_boot_main): ticks vblank/flip,
- *     drains the RSX FIFO and presents the swap chain. It binds the swap chain
- *     to the CoreWindow IUnknown handed to the backend in Initialize, so the
- *     swap chain is created on the UI thread's CoreWindow and presented from
- *     the frame-clock thread.
+ *   1. The CoreWindow only exists from SetWindow() on. Initialize() is called
+ *      with a CoreApplicationView, before any window exists -- capturing the
+ *      window there (as an earlier revision did) yields nullptr and the D3D12
+ *      backend is never handed a swap-chain target.
+ *
+ *   2. CoreApplication::Run is given winrt::make<XboxShell>(), never a stack
+ *      object. Run keeps its own reference to the view source for the life of
+ *      the process; the final Release of a stack-allocated implements<> frees
+ *      stack memory, which the Xbox fastfails as STATUS_HEAP_CORRUPTION.
  */
 #include <windows.h>
+
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Graphics.Display.Core.h>
+#include <winrt/base.h>
 
 #include <atomic>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,36 +34,175 @@
 #include <string>
 #include <thread>
 
-#include <direct.h>     /* _mkdir, _chdir, _rmdir */
-#include <io.h>         /* _unlink, _stat via <sys/stat.h> */
+#include <direct.h>     /* _chdir, _rmdir, _mkdir */
+#include <io.h>         /* _unlink, _open */
 #include <sys/stat.h>   /* _stat, _S_IFDIR */
-#include <dirent.h>     /* UWP shim: DIR / opendir / readdir / closedir (xbox/uwp_fs.c) */
+#include <sys/types.h>
 
 #include "XboxShell.h"
-#include "uwp_fs.h"   /* uwp_fs_probe_usb: USB drive probing for game/saves */
+#include "uwp_fs.h"     /* uwp_fs_probe_usb: AppContainer-legal USB probing */
+
+using namespace winrt::Windows::ApplicationModel::Core;
+using namespace winrt::Windows::UI::Core;
+using namespace winrt::Windows::Storage;
+using namespace winrt::Windows::Graphics::Display::Core;
+
+/* ------------------------------------------------------------------ boot log */
+
+namespace {
+
+/* The live log. Opened with fopen at the first line of wWinMain and flushed
+ * after every write, so a fastfail a few milliseconds later still leaves the
+ * full trace on disk. */
+FILE*       g_log = nullptr;
+std::string g_log_path;
+std::mutex  g_log_mutex;
+
+/* CRT-only LocalAppData path -- getenv is available before the apartment. */
+std::string crt_localappdata() {
+    const char* p = getenv("LOCALAPPDATA");
+    return (p && *p) ? std::string(p) : std::string();
+}
+
+void open_log_at(std::string const& dir) {
+    if (dir.empty()) return;
+    /* The folder usually does not exist on first launch. */
+    _mkdir(dir.c_str());
+    std::string path = dir + "\\ds_boot.log";
+
+    FILE* f = fopen(path.c_str(), "w");
+    if (!f) return;
+
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log) fclose(g_log);
+    g_log = f;
+    g_log_path = path;
+}
+
+void log_write(char const* fmt, va_list ap) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (!g_log) return;
+    vfprintf(g_log, fmt, ap);
+    fputc('\n', g_log);
+    fflush(g_log);
+}
+
+} // namespace
+
+bool bootlog_open(void) {
+    /* Two candidates before the apartment: the package's virtualised
+     * LocalAppData, and a plain temp path in case that is unwritable. */
+    std::string base = crt_localappdata();
+    if (!base.empty()) {
+        open_log_at(base + "\\DemonSoulsXbox");
+        if (g_log) {
+            bootlog("ds_boot: log open (pre-apartment) -> %s", g_log_path.c_str());
+            return true;
+        }
+    }
+    char tmp[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, tmp);
+    if (n > 0 && n < MAX_PATH) {
+        std::string dir = std::string(tmp) + "DemonSoulsXbox";
+        open_log_at(dir);
+        if (g_log) {
+            bootlog("ds_boot: log open (temp) -> %s", g_log_path.c_str());
+            return true;
+        }
+    }
+    return false;
+}
+
+void bootlog_relocate_into_localfolder(void) {
+    if (g_log_path.empty() && !g_log) { /* nothing open yet: just try */ }
+
+    std::string target;
+    try {
+        auto local = ApplicationData::Current().LocalFolder();
+        std::wstring wp(local.Path());
+        if (!wp.empty()) {
+            int n = WideCharToMultiByte(CP_ACP, 0, wp.data(), (int)wp.size(), nullptr, 0, nullptr, nullptr);
+            if (n > 0) {
+                target.assign((size_t)n, '\0');
+                WideCharToMultiByte(CP_ACP, 0, wp.data(), (int)wp.size(), &target[0], n, nullptr, nullptr);
+            }
+        }
+    } catch (winrt::hresult_error const& e) {
+        char msg[512];
+        WideCharToMultiByte(CP_ACP, 0, e.message().c_str(), -1, msg, sizeof msg, nullptr, nullptr);
+        bootlog("ds_boot: LocalFolder unavailable (%s 0x%08X) -- staying at %s",
+                msg, static_cast<unsigned>(e.code().value), g_log_path.c_str());
+        return;
+    } catch (...) {
+        bootlog("ds_boot: LocalFolder unavailable -- staying at %s", g_log_path.c_str());
+        return;
+    }
+    if (target.empty()) return;
+
+    /* Carry the pre-apartment lines across, then continue in LocalState. */
+    std::string carried;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (g_log) {
+            FILE* rd = fopen(g_log_path.c_str(), "r");
+            if (rd) {
+                char buf[1024];
+                while (fgets(buf, sizeof buf, rd)) carried += buf;
+                fclose(rd);
+            }
+            fclose(g_log);
+            g_log = nullptr;
+        }
+    }
+    open_log_at(target);
+    if (!g_log) return;
+    bootlog("ds_boot: relocated to LocalState -> %s", g_log_path.c_str());
+    if (!carried.empty())
+        bootlog("---- pre-apartment log ----\n%s---- end ----", carried.c_str());
+}
+
+void bootlog(char const* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    log_write(fmt, ap);
+    va_end(ap);
+}
+
+void bootlog_last_error(char const* what) {
+    DWORD e = GetLastError();
+    bootlog("%s failed (GetLastError=%lu)", what, (unsigned long)e);
+}
+
+void bootlog_close(void) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log) { fflush(g_log); fclose(g_log); g_log = nullptr; }
+}
+
+char const* bootlog_path(void) {
+    return g_log_path.c_str();
+}
+
+namespace {
 
 /* ------------------------------------------------------------------ helpers */
 
 /* Wide (hstring/wstring) -> narrow ANSI host path. */
-static std::string ws2s(const std::wstring& w)
-{
+std::string ws2s(std::wstring const& w) {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return {};
-    std::string s(n, '\0');
+    std::string s((size_t)n, '\0');
     WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
     return s;
 }
 
-/* Create a directory and any missing parents (mirrors android_main.cpp's mkdirs). */
-static bool mkdirs(const std::string& dir)
-{
+/* Create a directory and any missing parents (mirrors android_main.cpp). */
+bool mkdirs(std::string const& dir) {
     for (size_t i = 1; i <= dir.size(); i++) {
         if (i == dir.size() || dir[i] == '\\' || dir[i] == '/') {
             std::string part = dir.substr(0, i);
             if (!part.empty() && _mkdir(part.c_str()) != 0) {
                 struct _stat st;
-                if (_stat(part.c_str(), &st) != 0) return false;   /* not created, but exists? */
+                if (_stat(part.c_str(), &st) != 0) return false;
             }
         }
     }
@@ -69,43 +210,21 @@ static bool mkdirs(const std::string& dir)
     return _stat(dir.c_str(), &st) == 0;
 }
 
-static bool exists(const std::string& p)
-{
+bool exists(std::string const& p) {
     struct _stat st;
     return _stat(p.c_str(), &st) == 0;
 }
 
-/* A default: set only when the variable is not already set (mirrors android's def()). */
-static void def(const char* k, const char* v)
-{
+/* A default: set only when the variable is not already set. */
+void def(char const* k, char const* v) {
     if (!getenv(k)) _putenv_s(k, v);
-}
-
-/* Recursively remove a directory tree (used to wipe the HDD1 cache, like android). */
-static void remove_dir(const std::string& dir)
-{
-    DIR* d = opendir(dir.c_str());
-    if (!d) return;
-    struct dirent* e;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        std::string p = dir + "\\" + e->d_name;
-        struct _stat st;
-        if (_stat(p.c_str(), &st) == 0 && (st.st_mode & _S_IFDIR))
-            remove_dir(p);
-        else
-            _unlink(p.c_str());
-    }
-    closedir(d);
-    _rmdir(dir.c_str());
 }
 
 /* des.ini: KEY=VALUE per line, applied before the defaults (which never
  * overwrite what it set). Mirrors android_main.cpp's apply_ini. */
-static void apply_ini(const std::string& path)
-{
+void apply_ini(std::string const& path) {
     FILE* f = fopen(path.c_str(), "r");
-    if (!f) return;
+    if (!f) { bootlog("ds_boot: no des.ini at %s", path.c_str()); return; }
     char line[1024];
     while (fgets(line, sizeof line, f)) {
         char* s = line;
@@ -119,139 +238,264 @@ static void apply_ini(const std::string& path)
         while (*k == ' ' || *k == '\t') k++;
         char* e = eq - 1;
         while (e > k && (*e == ' ' || *e == '\t')) *e-- = 0;
-        const char* v = eq + 1;
+        char const* v = eq + 1;
         while (*v == ' ' || *v == '\t') v++;
         _putenv_s(k, v);
-        fprintf(stderr, "[xbox] des.ini: %s=%s\n", k, v);
+        bootlog("ds_boot: des.ini: %s=%s", k, v);
     }
     fclose(f);
 }
 
-/* ------------------------------------------------------------------ IFrameworkViewSource */
-
-winrt::Windows::UI::Core::IFrameworkView XboxShell::CreateView()
-{
-    return *this;
-}
-
-/* ------------------------------------------------------------------ IFrameworkView */
-
 /* Query the real output resolution via HdmiDisplayInformation. CoreWindow
- * reports 1080p even on a 4K HDMI output, so it is NOT a reliable size. This
- * is the UWP way to get the active display mode's raw pixel dimensions. */
-static void query_hdmi_resolution(uint32_t& w, uint32_t& h)
-{
-    w = 1920; h = 1080;   /* safe fallback */
+ * reports 1080p even on a 4K HDMI output. Wrapped because the WinRT call can
+ * throw (no display bound yet, or the API absent on the SKU). */
+void query_hdmi_resolution(uint32_t& w, uint32_t& h) {
+    w = 1920; h = 1080;
     try {
-        auto hdmi = winrt::Windows::Graphics::Display::Core::HdmiDisplayInformation::GetForCurrentView();
+        auto hdmi = HdmiDisplayInformation::GetForCurrentView();
         if (hdmi) {
             auto mode = hdmi.GetCurrentDisplayMode();
             if (mode) {
                 uint32_t rw = mode.ResolutionWidthInRawPixels();
                 uint32_t rh = mode.ResolutionHeightInRawPixels();
-                if (rw > 0 && rh > 0) {
-                    w = rw;
-                    h = rh;
-                }
+                if (rw > 0 && rh > 0) { w = rw; h = rh; }
             }
         }
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: HdmiDisplayInformation threw 0x%08X; using %ux%u",
+                static_cast<unsigned>(e.code().value), w, h);
     } catch (...) {
-        /* HdmiDisplayInformation can throw if no display is bound yet; keep
-         * the 1080p fallback. */
+        bootlog("ds_boot: HdmiDisplayInformation threw; using %ux%u", w, h);
     }
-    fprintf(stderr, "[xbox] HDMI output: %ux%u\n", w, h);
+    bootlog("ds_boot: HDMI output %ux%u", w, h);
 }
 
-void XboxShell::Initialize(winrt::Windows::UI::Core::CoreApplication const&)
-{
-    /* Capture the CoreWindow on the UI thread and hand it to the D3D12
-     * backend. The backend stores it (as IUnknown, AddRef'd). */
-    m_coreWindow = winrt::Windows::UI::Core::CoreWindow::GetForCurrentThread();
-    if (!m_coreWindow) {
-        fprintf(stderr, "[xbox] ERROR: no CoreWindow on the UI thread\n");
-        return;
-    }
-    rsx_d3d12_backend_set_core_window(winrt::get_abi(m_coreWindow));
-    fprintf(stderr, "[xbox] CoreWindow handed to the D3D12 backend\n");
+} // namespace
 
-    /* Create the D3D12 device + swap chain ON THE UI THREAD. CreateSwapChainForCoreWindow
-     * binds to the CoreWindow's dispatcher, so it must be created here; doing it
-     * on the frame-clock thread risks the ~250 ms Xbox activation watchdog
-     * firing before the swap chain is up. Query the real HDMI resolution first
-     * (CoreWindow reports 1080p at 4K). The frame clock's later rsx_d3d12_backend_init
-     * call is a no-op (idempotent guard in rsx_d3d12_backend_init), so the swap
-     * chain is created exactly once, on the UI thread, and presented from the
-     * frame-clock thread. */
+/* ---------------------------------------------------- IFrameworkViewSource */
+
+IFrameworkView XboxShell::CreateView() {
+    /* *this is the object CoreApplication::Run owns (a make<> allocation). */
+    bootlog("ds_boot: CreateView");
+    return *this;
+}
+
+/* -------------------------------------------------------- IFrameworkView */
+
+void XboxShell::Initialize(CoreApplicationView const& applicationView) {
+    /* The window does not exist yet -- it arrives in SetWindow(). All this
+     * does is log, and keep a reference to the view so its Activated event can
+     * activate the window on first launch. */
+    (void)applicationView;
+    bootlog("ds_boot: Initialize (no CoreWindow yet)");
+}
+
+void XboxShell::SetWindow(CoreWindow const& window) {
+    m_window = window;
+    bootlog("ds_boot: SetWindow(%p)", winrt::get_abi(m_window));
+
+    /* The D3D12 backend binds its swap chain with CreateSwapChainForCoreWindow,
+     * so it needs the window -- and it has to happen here, on the UI thread,
+     * before the ~250 ms Xbox activation watchdog looks for a first frame. */
+    rsx_d3d12_backend_set_core_window(winrt::get_abi(m_window));
+
+    /* A UWP game has no mouse cursor: hide the pointer and the on-screen
+     * cursor the Dev Mode shell would otherwise draw. Both calls throw on
+     * versions of the platform that do not support them (and on Xbox there is
+     * no pointer device at all), so neither may escape into the framework. */
+    try { m_window.PointerCursor(nullptr); }
+    catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: PointerCursor threw 0x%08X (ignored)", static_cast<unsigned>(e.code().value));
+    } catch (...) { bootlog("ds_boot: PointerCursor threw (ignored)"); }
+
     uint32_t w = 0, h = 0;
     query_hdmi_resolution(w, h);
-    if (rsx_d3d12_backend_init(w, h, "Demon's Souls Recomp (ps3recomp)") != 0) {
-        fprintf(stderr, "[xbox] ERROR: D3D12 backend init on the UI thread failed\n");
-    }
+    if (rsx_d3d12_backend_init(w, h, "Demon's Souls Recomp (ps3recomp)") != 0)
+        bootlog("ds_boot: ERROR D3D12 backend init failed");
+    else
+        bootlog("ds_boot: D3D12 backend up at %ux%u", w, h);
+
+    /* Follow window resizes. */
+    try {
+        m_sizeChangedToken = m_window.SizeChanged([this](CoreWindow const&, WindowSizeChangedEventArgs const&) {
+            /* The backend's Present handles the actual resize; nothing to do
+             * here beyond keeping the token so Uninitialize can revoke it. */
+        });
+    } catch (...) { bootlog("ds_boot: SizeChanged subscription failed (ignored)"); }
+
+    try { m_window.Activate(); } catch (...) { bootlog("ds_boot: Activate threw (ignored)"); }
 }
 
-int XboxShell::setup_filesystem_and_env(std::string& eboot_path)
-{
+void XboxShell::Load(winrt::hstring const& entryPoint) {
+    (void)entryPoint;
+    bootlog("ds_boot: Load");
+
+    std::string eboot;
+    if (setup_filesystem_and_env(eboot) != 0) {
+        m_fatal = "game files missing (see above)";
+        m_bootRc = 1;
+        m_bootDone = true;
+        bootlog("ds_boot: FATAL %s", m_fatal.c_str());
+        return;
+    }
+
+    bootlog("ds_boot: starting ds_boot_main on a background thread (%s)", eboot.c_str());
+
+    /* Run the PC port's main on a background thread. It blocks in ppu_run
+     * until the guest exits; the UI thread (Run) pumps the CoreWindow
+     * dispatcher and the frame-clock thread (started inside ds_boot_main)
+     * presents. Exceptions are caught here: an unhandled one unwinds through
+     * the thread's entry point and terminates the process with no diagnosis,
+     * which on a Series S is a black screen and nothing else. */
+    m_bootThread = std::thread([this, eboot]() {
+        try {
+            char arg0[] = "DemonsSoulsRecomp";
+            std::string a1 = eboot;
+            char* argv[] = { arg0, a1.data(), nullptr };
+            m_bootRc = ds_boot_main(2, argv);
+            bootlog("ds_boot: ds_boot_main returned %d", m_bootRc.load());
+        } catch (winrt::hresult_error const& e) {
+            char msg[512];
+            WideCharToMultiByte(CP_ACP, 0, e.message().c_str(), -1, msg, sizeof msg, nullptr, nullptr);
+            bootlog("ds_boot: ds_boot_main threw hresult 0x%08X: %s",
+                    static_cast<unsigned>(e.code().value), msg);
+            m_bootRc = -1;
+        } catch (std::exception const& e) {
+            bootlog("ds_boot: ds_boot_main threw: %s", e.what());
+            m_bootRc = -1;
+        } catch (...) {
+            bootlog("ds_boot: ds_boot_main threw an unknown exception");
+            m_bootRc = -1;
+        }
+        m_bootDone = true;
+    });
+}
+
+void XboxShell::Run() {
+    bootlog("ds_boot: Run");
+
+    if (!m_window) {
+        /* Nothing to pump. Wait for the boot (or the fatal) to settle, then
+         * leave so the framework tears the app down instead of hanging. */
+        while (!m_bootDone && !m_quit) Sleep(10);
+        bootlog("ds_boot: Run returning with no window");
+        return;
+    }
+
+    /* Pump the CoreWindow dispatcher on the UI thread for input / resize /
+     * lifecycle events while the guest and frame clock run elsewhere. */
+    try {
+        while (!m_bootDone && !m_quit) {
+            m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
+            Sleep(1);
+        }
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: dispatcher threw 0x%08X; leaving Run",
+                static_cast<unsigned>(e.code().value));
+    } catch (...) {
+        bootlog("ds_boot: dispatcher threw; leaving Run");
+    }
+
+    bootlog("ds_boot: Run leaving (bootDone=%d rc=%d quit=%d)",
+            (int)m_bootDone.load(), m_bootRc.load(), (int)m_quit.load());
+}
+
+void XboxShell::Uninitialize() {
+    bootlog("ds_boot: Uninitialize");
+
+    /* Ask the frame clock to stop presenting and go idle, then give its ~4 ms
+     * loop a moment to see the quit before the backend releases the device. */
+    rsx_d3d12_backend_request_quit();
+    Sleep(30);
+    rsx_d3d12_backend_shutdown();
+
+    if (m_window) {
+        try { if (m_sizeChangedToken) m_window.SizeChanged(m_sizeChangedToken); } catch (...) {}
+        m_window = nullptr;
+    }
+
+    /* If the guest never exits, do not block the shell teardown forever: the
+     * app is going away either way. */
+    if (m_bootThread.joinable()) {
+        for (int i = 0; i < 200 && !m_bootDone; i++) Sleep(10);
+        if (m_bootDone) m_bootThread.join();
+        else { bootlog("ds_boot: boot thread still running; detaching"); m_bootThread.detach(); }
+    }
+
+    bootlog("ds_boot: uninitialized (boot rc %d)", m_bootRc.load());
+}
+
+/* ------------------------------------------------------ filesystem + env */
+
+int XboxShell::setup_filesystem_and_env(std::string& eboot_path) {
     /* The app's local folder (no capability needed for the app's own data).
      * Everything the game reads/writes lives under here, mirroring the
      * Android layout: <local>/game/PS3_GAME/USRDIR/EBOOT.elf, <local>/hdd0,
      * <local>/hdd1, <local>/no_flash, <local>/gamedata, <local>/logs. */
-    auto local = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path();
-    const std::string F = ws2s(std::wstring(local));
-    if (F.empty()) {
-        fprintf(stderr, "[xbox] ERROR: no local folder path\n");
+    std::string F;
+    try {
+        F = ws2s(std::wstring(ApplicationData::Current().LocalFolder().Path()));
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: LocalFolder threw 0x%08X", static_cast<unsigned>(e.code().value));
         return 1;
     }
+    if (F.empty()) { bootlog("ds_boot: ERROR no local folder path"); return 1; }
+    bootlog("ds_boot: LocalFolder = %s", F.c_str());
 
     if (_chdir(F.c_str()) != 0)
-        fprintf(stderr, "[xbox] chdir %s failed (continuing)\n", F.c_str());
+        bootlog("ds_boot: chdir %s failed (continuing)", F.c_str());
 
-    /* Logs first, unbuffered, so a crash loses nothing. */
-    const std::string logs = F + "\\logs";
+    /* Logs first, unbuffered, so a crash loses nothing. The boot log itself is
+     * already in LocalState; these are the port's own stdout/stderr copies. */
+    std::string const logs = F + "\\logs";
     mkdirs(logs);
-    for (const char* n : {"out", "err"}) {
-        const std::string cur = logs + "\\last_run_" + n + ".txt";
-        if (exists(cur)) _rename(cur.c_str(), (logs + "\\last_run_" + n + "_prev.txt").c_str());
+    for (char const* n : { "out", "err" }) {
+        std::string const cur = logs + "\\last_run_" + n + ".txt";
+        if (exists(cur)) remove((logs + "\\last_run_" + n + "_prev.txt").c_str());
+        rename(cur.c_str(), (logs + "\\last_run_" + n + "_prev.txt").c_str());
     }
     if (!freopen((logs + "\\last_run_out.txt").c_str(), "w", stdout))
-        fprintf(stderr, "[xbox] stdout log freopen failed\n");
+        bootlog("ds_boot: stdout log freopen failed");
     if (!freopen((logs + "\\last_run_err.txt").c_str(), "w", stderr))
-        fprintf(stderr, "[xbox] stderr log freopen failed\n");
+        bootlog("ds_boot: stderr log freopen failed");
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
 
     apply_ini(F + "\\des.ini");
 
-    /* USB root probing. The game's disc (EBOOT.elf) and saves may live on a
-     * USB drive mounted by the Xbox Dev Mode host (e.g. E:\DemonsSouls). The
-     * AppContainer token blocks the standard CRT fopen/open on USB paths, so
-     * uwp_fs_probe_usb() uses CreateFile2FromAppW to find a reachable USB
-     * folder. If found, the PS3_* env vars and the EBOOT path point there,
-     * with the LocalFolder as fallback. */
+    /* USB root probing. The game's disc (EBOOT.elf) and saves may live on a USB
+     * drive mounted by the Xbox Dev Mode host (e.g. E:\DemonsSouls). The
+     * AppContainer token blocks the CRT fopen/open on USB paths, so
+     * uwp_fs_probe_usb() asks GetFileAttributesExFromAppW. */
     char usb_root[512] = "";
     uwp_fs_probe_usb("DemonsSouls", usb_root, sizeof usb_root);
     if (usb_root[0]) {
-        fprintf(stderr, "[xbox] USB game folder found: %s\n", usb_root);
+        bootlog("ds_boot: USB game folder found: %s", usb_root);
         _putenv_s("PS3_USB_ROOT", usb_root);
     } else {
-        fprintf(stderr, "[xbox] no USB game folder; using local folder\n");
+        bootlog("ds_boot: no USB game folder; using LocalFolder");
     }
 
     /* Drives and saves (mirror android_main.cpp). The HDD1 cache is wiped
-     * before every run: a killed run leaves truncated files there.
-     * Prefer USB root if found; LocalFolder is the fallback. */
+     * before every run: a killed run leaves truncated files there. */
     std::string root_base = usb_root[0] ? std::string(usb_root) : F;
     def("PS3_HDD0_ROOT", (root_base + "\\hdd0").c_str());
     def("PS3_HDD1_ROOT", (root_base + "\\hdd1").c_str());
     def("PS3_DEV_FLASH", (root_base + "\\no_flash").c_str());
     def("PS3_GAMEDATA_ROOT", (root_base + "\\gamedata").c_str());
-    for (const char* k : {"PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT"}) {
-        const char* d = getenv(k);
+    def("PS3_VFS_ROOT", root_base.c_str());
+
+    for (char const* k : { "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT" }) {
+        char const* d = getenv(k);
         if (!d || !*d) continue;
-        if (!strcmp(k, "PS3_HDD1_ROOT")) remove_dir(std::string(d) + "\\cache");
-        mkdirs(d);
+        if (!strcmp(k, "PS3_HDD1_ROOT")) {
+            /* No recursive delete through the shim: the cache is recreated lazily. */
+            std::string cache = std::string(d) + "\\cache";
+            remove((cache + "\\index.dat").c_str());
+        }
+        if (!mkdirs(d)) bootlog("ds_boot: could not create %s", d);
     }
 
-    def("PS3_VFS_ROOT", root_base.c_str());
     def("PS3_TITLE", "Demon's Souls (ps3recomp)");
     def("GCM_NO_TITLE_RECYCLE", "1");
     def("PS3_NP_STRICT_OFFLINE", "1");
@@ -275,92 +519,56 @@ int XboxShell::setup_filesystem_and_env(std::string& eboot_path)
 
     eboot_path = root_base + "\\game\\PS3_GAME\\USRDIR\\EBOOT.elf";
     if (!exists(eboot_path)) {
-        fprintf(stderr,
-                "[xbox] no %s\n"
-                "[xbox] copy your game there first (USB: E:\\DemonsSouls\\game\\PS3_GAME\\USRDIR\\EBOOT.elf, "
-                "or local: %s\\game\\PS3_GAME\\USRDIR\\EBOOT.elf)\n",
-                eboot_path.c_str(), F.c_str());
+        bootlog("ds_boot: no %s", eboot_path.c_str());
+        bootlog("ds_boot: copy the game there first --"
+                " USB: E:\\DemonsSouls\\game\\PS3_GAME\\USRDIR\\EBOOT.elf,"
+                " or local: %s\\game\\PS3_GAME\\USRDIR\\EBOOT.elf", F.c_str());
         return 1;
     }
+    bootlog("ds_boot: EBOOT found at %s", eboot_path.c_str());
     return 0;
-}
-
-void XboxShell::Load(winrt::Windows::UI::Core::CoreApplication const&,
-                     winrt::Windows::Foundation::Collections::IVectorPair<winrt::IStringValue, winrt::IStringValue> const&)
-{
-    m_running = true;
-
-    std::string eboot;
-    if (setup_filesystem_and_env(eboot) != 0) {
-        m_bootRc = 1;
-        m_bootDone = true;
-        return;
-    }
-
-    fprintf(stderr, "[xbox] starting ds_boot_main on a background thread\n");
-
-    /* Run the PC port's main on a background thread. It blocks in ppu_run
-     * until the guest exits; while it does, the UI thread (Run) pumps the
-     * CoreWindow dispatcher and the frame-clock thread (started inside
-     * ds_boot_main) presents. */
-    m_bootThread = std::thread([this, eboot]() {
-        char arg0[] = "DemonsSoulsRecomp";
-        std::string a1 = eboot;
-        char* argv[] = { arg0, a1.data(), nullptr };
-        m_bootRc = ds_boot_main(2, argv);
-        m_bootDone = true;
-    });
-}
-
-void XboxShell::Run()
-{
-    if (!m_coreWindow) {
-        /* No window to pump (shouldn't happen for a UWP game): just wait for
-         * the boot to finish. */
-        while (m_running && !m_bootDone) Sleep(10);
-        return;
-    }
-
-    /* Pump the CoreWindow dispatcher on the UI thread for input / resize /
-     * lifecycle events while the guest and frame clock run elsewhere. */
-    while (m_running && !m_bootDone) {
-        m_coreWindow.Dispatcher().ProcessEvents(winrt::Windows::UI::Core::CoreDispatcherPriority::High);
-        Sleep(1);
-    }
-
-    if (m_bootDone)
-        fprintf(stderr, "[xbox] ds_boot_main returned %d\n", m_bootRc);
-}
-
-void XboxShell::Uninitialize()
-{
-    m_running = false;
-
-    /* Ask the frame-clock thread to stop presenting and go idle, then give it
-     * a moment (its loop sleeps ~4 ms) to observe the quit before the backend
-     * releases the device/swap chain. */
-    if (m_coreWindow) {
-        rsx_d3d12_backend_request_quit();
-        Sleep(30);
-    }
-    rsx_d3d12_backend_shutdown();
-
-    if (m_bootThread.joinable())
-        m_bootThread.join();
-
-    fprintf(stderr, "[xbox] shell uninitialized (boot rc %d)\n", m_bootRc);
 }
 
 /* ------------------------------------------------------------------ entry */
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
-{
-    winrt::init_apartment(winrt::apartment_type::single_threaded);
+/* The log has to be open before anything can fault, so it is the first
+ * statement here. Everything after it is wrapped: a throw out of wWinMain is
+ * an immediate process death with no diagnosis. */
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
+    bootlog_open();
+    bootlog("ds_boot: wWinMain");
 
-    XboxShell shell;
-    winrt::Windows::UI::Core::CoreApplication app;
-    app.Run(shell);
+    int rc = 0;
+    try {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        bootlog("ds_boot: apartment up");
 
-    winrt::uninit_apartment();
-    return 0;
+        bootlog_relocate_into_localfolder();
+
+        /* winrt::make<>: the view source is heap-allocated and refcounted.
+         * CoreApplication::Run holds it for the process lifetime; a stack
+         * object here is the documented STATUS_HEAP_CORRUPTION fastfail. */
+        CoreApplication::Run(winrt::make<XboxShell>());
+        bootlog("ds_boot: CoreApplication::Run returned");
+
+        winrt::uninit_apartment();
+    } catch (winrt::hresult_error const& e) {
+        /* message() returns an hstring by value: keep it alive for the
+         * duration of the two log lines (a bare .c_str() on the temporary
+         * dangles at the semicolon). */
+        winrt::hstring const m = e.message();
+        bootlog("ds_boot: FATAL hresult 0x%08X", static_cast<unsigned>(e.code().value));
+        bootlog("ds_boot: message: %ls", m.size() ? m.c_str() : L"(null)");
+        rc = 1;
+    } catch (std::exception const& e) {
+        bootlog("ds_boot: FATAL exception: %s", e.what());
+        rc = 1;
+    } catch (...) {
+        bootlog("ds_boot: FATAL unknown exception");
+        rc = 1;
+    }
+
+    bootlog("ds_boot: exiting rc=%d", rc);
+    bootlog_close();
+    return rc;
 }

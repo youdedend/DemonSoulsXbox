@@ -15,7 +15,9 @@
 
 #ifdef _WIN32
 #  include <windows.h>
-#  include <sys/timeb.h>
+#  if !defined(PS3RECOMP_UWP)
+#    include <sys/timeb.h>   /* struct _timeb: non-ANSI, see get_host_time_usec */
+#  endif
 #else
 #  include <sys/time.h>
 #endif
@@ -33,7 +35,17 @@
 /* Get current Unix time in microseconds */
 static u64 get_host_time_usec(void)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && defined(PS3RECOMP_UWP)
+    /* UWP: _ftime_s / struct _timeb are the CRT's non-ANSI names and are only
+     * declared when _CRT_DECLARE_NONSTDC_NAMES is on. GetSystemTimeAsFileTime
+     * is WINAPI_PARTITION_APP (sysinfoapi.h) and is the same clock _ftime_s
+     * reads, with better resolution than its milliseconds. */
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    u64 ticks = ((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime;   /* 100ns, 1601 */
+    /* 11644473600 s between 1601-01-01 and 1970-01-01. */
+    return (ticks / 10ULL) - 11644473600000000ULL;
+#elif defined(_WIN32)
     struct _timeb tb;
     _ftime_s(&tb);
     return (u64)tb.time * USEC_PER_SEC + (u64)tb.millitm * 1000ULL;

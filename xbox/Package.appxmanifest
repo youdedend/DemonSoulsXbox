@@ -1,54 +1,72 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  xbox/Package.appxmanifest -- UWP manifest for the Demon's Souls Recomp port.
+  xbox/Package.appxmanifest — UWP manifest for the Demon's Souls Recomp port.
 
   Xbox Series X|S Dev Mode runs the title as an AppContainer UWP app. The
   capabilities are deliberately minimal: the game only touches its own local
   folder (no capability needed), and the only external surface is the co-op
   network path (Winsock), which needs internetClient. No broadFileSystemAccess
-  is requested -- the port keeps every path inside the app's own local folder.
+  is requested — the port keeps every path inside the app's own local folder.
 
-  For an unpackaged Dev Mode run the manifest is not strictly required (Dev
-  Mode registers the executable directly), but a packaged build consumes it.
+  This is a C++/WinRT CoreApplication app: the OS loads Executable and calls
+  its wWinMain, which drives CoreApplication::Run(winrt::make<XboxShell>()).
+  EntryPoint is therefore NOT an activatable class name — there is no /ZW
+  runtime class in this build — so it is the UWP app-container marker.
+  (A class name here makes activation fail with 0x80040154, REGDB_E_CLASSNOTREG.)
+
+  Identity.Publisher must match the signing certificate's subject exactly
+  (CN=DemonSoulsXbox), which is what the CI's signtool step does.
 -->
-<Package xmlns="http://schemas.microsoft.com/appx/manifest/windows/10/windowsapp"
-         xmlns:res="http://schemas.microsoft.com/appx/manifest/resource/1.0/windowsapp"
-         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-         xmlns:mp="http://schemas.microsoft.com/appx/manifest/mobile/windows10"
-         IgnorableNamespaces="uap mp res">
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    IgnorableNamespaces="uap mp rescap">
 
   <Identity
       Name="DemonSoulsXbox.DemonSoulsXbox"
       Version="0.1.0.0"
       Publisher="CN=DemonSoulsXbox"
-      ProcessorArchitecture="x64"
-      Language="en-US"
-      IsTargetedDeviceFamily="true" />
+      ProcessorArchitecture="x64" />
+
+  <mp:PhoneIdentity PhoneProductId="6f3c2a1e-9d4b-4c8a-9a1f-2e7b5c3d8a01"
+                    PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
   <Properties>
     <DisplayName>Demon's Souls Recomp</DisplayName>
     <PublisherDisplayName>DemonSoulsXbox</PublisherDisplayName>
-    <Logo>Assets\Logo.png</Logo>
-    <DefaultLanguage>en-US</DefaultLanguage>
+    <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Family.Device.Xbox"
-                        MinVersion="10.0.0.0"
-                        MaxVersionTest="10.0.0.0" />
+    <TargetDeviceFamily Name="Windows.Desktop"
+                        MinVersion="10.0.19041.0"
+                        MaxVersionTested="10.0.22621.0" />
   </Dependencies>
 
   <Resources>
-    <Resource Language="en-US" QuotaId="Resources" />
+    <Resource Language="en-US" />
   </Resources>
 
-  <Application Id="DemonSoulsXbox"
-              Executable="DemonsSoulsRecomp.exe"
-              EntryPoint="DemonSoulsXbox.App">
-    <uap:Application>
-      <uap:ApplicationId>DemonSoulsXbox</uap:ApplicationId>
-    </uap:Application>
-  </Application>
+  <Applications>
+    <Application Id="DemonSoulsXbox"
+                 Executable="DemonsSoulsRecomp.exe"
+                 EntryPoint="Windows.PartialTrustApplication">
+      <uap:VisualElements
+          DisplayName="Demon's Souls"
+          Description="Demon's Souls recompiled for Xbox"
+          BackgroundColor="#000000"
+          Square150x150Logo="Assets\TileLogo.png"
+          Square44x44Logo="Assets\SmallLogo.png">
+        <uap:DefaultTile
+            Wide310x150Logo="Assets\WideLogo.png"
+            Square71x71Logo="Assets\SmallLogo.png"
+            Square310x310Logo="Assets\LargeTileLogo.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
 
   <Capabilities>
     <!-- Co-op host/join (ds_coop_server.cpp / ds_upnp.cpp) opens Winsock

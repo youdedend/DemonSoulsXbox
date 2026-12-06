@@ -35,14 +35,18 @@ extern "C" void ydkj_host_bt(const char* tag);
 #include <fcntl.h>
 #if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <io.h>          /* open/close on MinGW */
+#elif defined(PS3RECOMP_UWP)
+/* UWP POSIX branch. <unistd.h> here is xbox/uwp_include/unistd.h: it brings
+ * the UCRT's open family and supplies the POSIX two-argument mkdir the
+ * HOST_MKDIR below spells, fseeko/ftello, ftruncate and the S_IS* / S_IFLNK
+ * classifiers. uwp_fs.h adds uwp_open (CreateFile2FromAppW for USB paths) and
+ * usleep/setenv. */
+#include <unistd.h>
+#include "uwp_fs.h"
+#  define ppurcfs_open uwp_open
 #else
 #include <unistd.h>
-#  ifdef PS3RECOMP_UWP
-#    include "uwp_fs.h"   /* uwp_open: CreateFile2FromAppW for USB paths */
-#    define ppurcfs_open uwp_open
-#  else
-#    define ppurcfs_open open
-#  endif
+#  define ppurcfs_open open
 #endif
 #ifndef O_BINARY
 #define O_BINARY 0       /* POSIX has no text/binary distinction */
@@ -842,6 +846,9 @@ static void cellFsClosedir(ppu_context* ctx)
 #include <direct.h>
 #define HOST_MKDIR(p) _mkdir(p)
 #else
+/* Under UWP the POSIX two-argument form comes from xbox/uwp_include/unistd.h
+ * (macro-mapped to uwp_mkdir, which honours the mode and is AppContainer-aware
+ * for USB destinations); on a POSIX host it is the system mkdir(2). */
 #define HOST_MKDIR(p) mkdir((p), 0777)
 #endif
 

@@ -25,7 +25,7 @@
 #elif defined(PS3RECOMP_UWP)
 
 /* UWP: the UCRT ships no <dirent.h>. Use the AppContainer dirent shim in
- * xbox/uwp_fs.c (FindFirstFileFromAppW / FindNextFileFromAppW), supplied by
+ * xbox/uwp_fs.c (a FindFirstFileW / FindNextFileW scan), supplied by
  * xbox/uwp_include/dirent.h on the UWP include path. The desktop FindFirstFileA
  * stand-in below is desktop-only and is skipped. */
 #include <dirent.h>

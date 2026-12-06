@@ -16,11 +16,19 @@
 #endif
 #include <errno.h>
 #include <sys/stat.h>   /* mkdir -- preparing the /dev_hdd1 cache directory */
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #  include <direct.h>
 #  ifndef mkdir
 #    define mkdir(p, m) _mkdir(p)
 #  endif
+#elif defined(PS3RECOMP_UWP)
+/* UWP: the POSIX two-argument mkdir below is the shim's (xbox/uwp_include/
+ * unistd.h macro-maps the name to uwp_mkdir, which honours the mode and is
+ * AppContainer-aware). Including it is what makes the two call sites in
+ * SysCacheMount compile; the UCRT's own <direct.h> mkdir() takes one
+ * argument. Defining the function-like macro here as well would be a
+ * redefinition of an object-like macro -- an error under clang-cl. */
+#  include <unistd.h>
 #endif
 
 /* Guest-memory stores — out-params from the recompiled title are guest VM

@@ -88,7 +88,7 @@ xbox\SETUP_XBOX.bat [lifted_ppu_dir] [lifted_spu_dir]
 
 Defaults: lifted PPU → `..\project\recompiled`, lifted SPU → `..\project\spu`
 (both written by the SDK's lifter). The executable lands at
-`xbox\build\project\Release\DemonSoulsXbox.exe`.
+`xbox\build\project\Release\DemonsSoulsRecomp.exe`.
 
 Equivalent manual CMake:
 
@@ -96,9 +96,15 @@ Equivalent manual CMake:
 cmake -S xbox -B xbox\build -G "Visual Studio 17 2022" -A x64 ^
       -DPS3RECOMP_DIR=..\ps3recomp ^
       -DRECOMP_DIR=<lifted ppu_recomp output> ^
-      -DSPU_DIR=<lifted SPU output>
+      -DSPU_DIR=<lifted SPU output> ^
+      -DCPPWINRT_ROOT=<unpacked Microsoft.Windows.CppWinRT nupkg>
 cmake --build xbox\build --config Release
 ```
+
+`CPPWINRT_ROOT` must contain `build\native\cppwinrt.exe` — that tool generates
+the `winrt\*.h` projection headers `xbox/XboxShell.cpp` includes. The shell is
+header-only C++/WinRT (no `/ZW`, no MIDL). `SETUP_XBOX.bat` fetches the package
+into `xbox\deps\cppwinrt` on first run if `CPPWINRT_ROOT` is not already set.
 
 ## Deploy (Xbox Dev Mode)
 
@@ -107,8 +113,24 @@ cmake --build xbox\build --config Release
    (`...\LocalState\` for the package, or the Dev Mode app folder):
    - `game\PS3_GAME\USRDIR\EBOOT.elf`
    - `hdd0`, `hdd1`, `no_flash`, `gamedata` — created on first run.
-3. Deploy `DemonSoulsXbox.exe` and its DLLs to the Dev Mode app folder and
+3. Deploy `DemonsSoulsRecomp.exe` and its DLLs to the Dev Mode app folder and
    launch. `logs\last_run_out.txt` / `logs\last_run_err.txt` hold stdout/stderr.
+
+### If it does not start
+
+There is no console in Dev Mode, so the shell writes a step-by-step boot log
+before it does anything else:
+
+```
+<LocalState>\ds_boot.log
+```
+
+It is opened as the first statement of `wWinMain` (pre-apartment, CRT-only) and
+every line is flushed immediately, so the last line in it is the step that ran
+before a hang or crash. Look for the `ds_boot: FATAL ...` line first: an
+`hresult 0x...`, a missing `EBOOT.elf` and a failed D3D12 init are all reported
+there with their reason. On a Series S this is the only first-launch
+diagnostic; see `xbox/XboxShell.cpp`'s `bootlog_*` helpers.
 
 An optional `des.ini` in the local folder overrides the default environment
 (`PS3_HDD0_ROOT`, `DES_FPS`, …), as on Android.

@@ -22,13 +22,15 @@
 /* HLE args arrive as guest effective addresses; translate before deref. */
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <direct.h>
 #include <io.h>
 #define mkdir_p(path) _mkdir(path)
 #define PATH_SEP '\\'
 #else
 #include <sys/stat.h>
+/* POSIX branch. Under UWP this is xbox/uwp_include/unistd.h: two-argument
+ * mkdir (the UCRT's own takes one) plus the S_IS* classifiers. */
 #include <unistd.h>
 #define mkdir_p(path) mkdir(path, 0755)
 #define PATH_SEP '/'

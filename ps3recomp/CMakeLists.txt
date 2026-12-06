@@ -163,6 +163,18 @@ if(WIN32)
             get_filename_component(_uwp_parent "${PS3RECOMP_UWP_INCLUDE_DIR}/.." ABSOLUTE)
             target_include_directories(ps3recomp_runtime PRIVATE "${_uwp_parent}")
         endif()
+
+        # Force-include the AppContainer stand-ins for the DESKTOP-family names
+        # the runtime's diagnostics use (GetModuleHandle*, LoadLibrary*,
+        # GetProcAddress, AddVectoredExceptionHandler -- libloaderapi.h has no
+        # APP declaration for any of them). This library is where most of those
+        # call sites are: runtime/syscalls/sys_timer.c, sys_event.c, sys_fs.c,
+        # runtime/spu/spu_channels.c and spu_coherency.c. Several of them never
+        # include <windows.h>, and one of them is compiled as C, so the stub has
+        # to arrive via -include rather than a per-file #include.
+        # public so the game target compiles the same way.
+        target_compile_options(ps3recomp_runtime PUBLIC
+            "-include" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/uwp_win32_shim.h")
     else()
         target_link_libraries(ps3recomp_runtime PRIVATE
             ws2_32      # Winsock for network modules

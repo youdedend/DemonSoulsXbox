@@ -794,7 +794,15 @@ static void tp_do_dump(const tp_job* j)
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     const int ok = stbi_write_png(tmp, (int)j->w, (int)j->h, 4, rgba, (int)j->w * 4);
     free(rgba);
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) { DeleteFileA(tmp); return; }
+#else
+    /* UWP: MoveFileExA is not in the AppContainer import surface (this is a
+     * debug texture dump, and the dump directory is app-local). rename() on
+     * the UCRT replaces an existing destination, which is the contract this
+     * relies on; DeleteFileA is APP-family and stays. */
+    if (!ok || rename(tmp, path) != 0) { DeleteFileA(tmp); return; }
+#endif
     EnterCriticalSection(&s_csv_lock);
     char csv[MAX_PATH];
     snprintf(csv, sizeof csv, "%s\\index.csv", s_dump_dir);

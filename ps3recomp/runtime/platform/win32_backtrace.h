@@ -1,11 +1,11 @@
 /*
- * ps3recomp - Win32 host-backtrace API on POSIX
+ * ps3recomp - Win32 host-backtrace API
  *
  * The PPU boot scaffold is dense with host-side backtrace diagnostics: when a
  * guest store lands somewhere impossible, or an OPD resolves to nothing, the
  * only useful question is which lifted function did it, and the answer is the
  * host call stack at that moment. Those probes are written against
- * RtlCaptureStackBackTrace and GetModuleHandleA, and they account for the
+ * RtlCaptureStackBackTrace and GetModuleHandleA/W, and they account for the
  * single largest block of Windows-only symbols in runtime/ppu/ -- around sixty
  * uses, none of them load-bearing for actually running a game.
  *
@@ -14,44 +14,52 @@
  * diagnose it. So, following runtime/platform/win32_compat.h: supply the names
  * on POSIX and let the call sites stand.
  *
- * The mapping is exact enough for what the probes print, which is always an
- * RVA -- a frame address minus the image base -- to be fed back through
- * llvm-symbolizer or addr2line:
+ * Three worlds, one set of names:
  *
- *   RtlCaptureStackBackTrace -> backtrace(3)
- *   GetModuleHandleA(NULL)   -> dladdr(3) on this image, giving its load base
- *   GetModuleHandleExA(..FROM_ADDRESS..) -> dladdr(3) on the queried address
- *   GetModuleFileNameA       -> the path dladdr(3) reports for that image
+ *   Desktop Windows  <windows.h> carries RtlCaptureStackBackTrace (winnt.h,
+ *                    Application/OneCore family) and the GetModuleHandle /
+ *                    GetModuleFileName family (libloaderapi.h), and the
+ *                    Sym* symbolizer comes from <dbghelp.h> (linked as
+ *                    dbghelp.lib).
  *
- * A returned HMODULE is therefore a load base, not a Win32 module handle, and
- * is only ever valid to subtract. That is all the scaffold does with it.
+ *   POSIX            RtlCaptureStackBackTrace is backtrace(3); the module
+ *                    queries are dladdr(3); the Sym* names resolve through the
+ *                    same dladdr. Mapped here.
  *
- * The W forms of those four are here as well, resolving through exactly the
- * same calls. A runner reaches for them not because it has wide strings but
- * because the W name is the one Win32 documents; the only place the character
- * type matters at all is GetModuleFileNameW's output, and the note on it says
- * what that conversion does and does not promise.
+ *   UWP / Xbox       RtlCaptureStackBackTrace is ALSO importable from an
+ *                    AppContainer process (winnt.h declares it under
+ *                    WINAPI_PARTITION_APP), so under UWP it needs no shim at
+ *                    all -- the call sites reach the real kernel32-forwarded
+ *                    import. That is worth stating plainly because an earlier
+ *                    revision of this header tried to supply "its public,
+ *                    UWP-allowed form" (CaptureStackBackTrace) and got it
+ *                    exactly backwards:
  *
- * The dbghelp names -- SymInitialize, SymFromAddr, SymCleanup -- are here too,
- * over the same dladdr, because a crash report that prints a raw RVA is worth
- * much less than one that prints a name. What dladdr can and cannot answer is
- * not the same thing dbghelp answers off a PDB, and the difference is worth
- * being exact about:
+ *                      - winbase.h defines
+ *                            #define CaptureStackBackTrace RtlCaptureStackBackTrace
+ *                        so a declaration of CaptureStackBackTrace in a source
+ *                        that includes <windows.h> is a redeclaration of
+ *                        RtlCaptureStackBackTrace -- and since our shim spelt
+ *                        its parameters (unsigned long, void**) while winnt.h
+ *                        spells them (DWORD, PVOID*), clang-cl rejected it
+ *                        with "conflicting types for 'RtlCaptureStackBackTrace'".
+ *                      - the recursive static inline of the same name shadowed
+ *                        the real function at every call site, so even had it
+ *                        compiled it would have called itself.
  *
- *   macOS: dyld resolves from the image's own symbol table, which for an
- *   unstripped build carries local symbols as well, so a file-static function
- *   usually does resolve. Strip the binary and nothing does.
+ *                    What IS blocked for UWP is the dbghelp Sym* family
+ *                    (dbghelp.h is DESKTOP-family only, and Store compliance
+ *                    rejects the import), so SymFromAddr returns 0 and the
+ *                    call sites print raw addresses, exactly as the POSIX
+ *                    dladdr shim does when it cannot resolve a name. Nothing
+ *                    in the runtime calls Sym* today; the declarations exist
+ *                    so a diagnostic path compiled for every host still
+ *                    builds.
  *
- *   Linux: dladdr sees the DYNAMIC symbol table only. A function is resolvable
- *   if it is exported -- which for an executable means linking -rdynamic
- *   (-Wl,--export-dynamic); without it SymFromAddr succeeds for library
- *   functions and fails for the program's own. A `static` function is never in
- *   that table and never resolves.
- *
- *   Neither: no line numbers, no inlined frames, no symbol size (SYMBOL_INFO's
- *   Size reads zero), and no way to load symbols from a separate file the way
- *   SymInitialize loads a PDB. SymInitialize therefore has nothing to do and
- *   succeeds; the name comes from whatever the loaded image already carries.
+ *                    GetModuleHandleA / GetModuleHandleW / GetModuleHandleExA
+ *                    / GetModuleHandleExW are DESKTOP-family only, so under
+ *                    UWP they are supplied here as image-base lookups.
+ *                    GetModuleFileNameA / W are APP-family and real.
  *
  * Kept out of win32_compat.h deliberately. That header is included by library
  * translation units (cellSpurs.c, cellGcmSys.c, spu_channels.c, lv2_register.c)
@@ -68,51 +76,37 @@
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-/* Desktop: RtlCaptureStackBackTrace and the Sym* symbolizer come from dbghelp
- * (declared via <dbghelp.h>, linked as dbghelp.lib by the project's CMake). */
+/* RtlCaptureStackBackTrace: <windows.h> (winnt.h). Sym*: <dbghelp.h>, linked
+ * as dbghelp.lib by the project's CMake. Nothing to add. */
 
 #elif defined(PS3RECOMP_UWP)
-/* UWP / AppContainer.
- *
- * GetModuleHandleA / GetModuleHandleExA / GetModuleFileNameA and the
- * GET_MODULE_HANDLE_EX_FLAG_* defines ARE available to a UWP app targeting
- * Windows 10 19H1+ / the Windows 11 SDK (FAMILY_APP partition), so those
- * call sites stand unchanged against <windows.h>.
- *
- * RtlCaptureStackBackTrace is replaced by CaptureStackBackTrace, its
- * public, UWP-allowed form. CaptureStackBackTrace is declared here rather
- * than via <dbghelp.h>: including <dbghelp.h> would also declare
- * SymFromAddr / SymInitialize / SymCleanup, which are BLOCKED for UWP (Store
- * compliance rejects the import). Symbolization is therefore unavailable on
- * Xbox: SymFromAddr returns 0 and the diagnostic call sites print raw
- * addresses, exactly as the POSIX dladdr shim does when it cannot resolve a
- * name. dbghelp.lib supplies the single CaptureStackBackTrace import. */
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
-ULONG CaptureStackBackTrace(ULONG FramesToSkip, ULONG FramesToCapture,
-                            PVOID* BackTrace, PULONG BackTraceHash);
-
-/* Win32 counts `skip` from the CALLER of RtlCaptureStackBackTrace;
- * CaptureStackBackTrace does the same, so no extra frame adjustment here. */
-static inline USHORT RtlCaptureStackBackTrace(unsigned long skip,
-                                             unsigned long count,
-                                             void** frames,
-                                             unsigned long* hash)
-{
-    if (hash) *hash = 0;
-    if (!frames || count == 0) return 0;
-    return (USHORT)CaptureStackBackTrace(skip + 1, count, frames, hash);
-}
+/* RtlCaptureStackBackTrace: real, from <windows.h> (winnt.h declares it under
+ * WINAPI_PARTITION_APP | WINAPI_PARTITION_SYSTEM). NO shim, NO macro: see the
+ * header comment for the self-shadowing declaration this replaces.
+ *
+ * GetModuleHandleA/W, GetModuleHandleExA/W, GetProcAddress and LoadLibrary*
+ * are DESKTOP-family -- no APP declaration at all. They are supplied by
+ * uwp_win32_shim.h, which project/CMakeLists.txt force-includes into every
+ * UWP TU. Including it here too is what makes this header self-contained for
+ * a TU built outside that target (and the include guard makes the second
+ * include a no-op inside it). Keeping ONE definition of these stubs matters:
+ * two `static inline` definitions of the same signature in one TU is a
+ * redefinition error, and this header was the previous home of them. */
+#include "uwp_win32_shim.h"
 
 /* SYMBOL_INFO keeps dbghelp's field order: callers size a raw buffer as
  * sizeof(SYMBOL_INFO) + N, set MaxNameLen to N - 1 and read Name back out, so
  * the trailing Name[1] and the fields before it have to sit where dbghelp puts
  * them. Unused under UWP (SymFromAddr never fills it) but defined so the
  * call sites compile unchanged. */
+#ifndef _SYMBOL_INFO_DEFINED
+#define _SYMBOL_INFO_DEFINED
 typedef struct {
     ULONG   SizeOfStruct;
     ULONG   TypeIndex;
@@ -131,6 +125,7 @@ typedef struct {
     CHAR    Name[1];
 } SYMBOL_INFO;
 typedef SYMBOL_INFO* PSYMBOL_INFO;
+#endif
 
 /* Sym* are blocked for UWP. SymInitialize/Cleanup succeed so a caller's error
  * path stays dead (as on POSIX); SymFromAddr fails so raw addresses print. */
@@ -138,7 +133,7 @@ static inline BOOL SymInitialize(HANDLE process, PCSTR search_path, BOOL invade)
 { (void)process; (void)search_path; (void)invade; return 1; }
 static inline BOOL SymCleanup(HANDLE process) { (void)process; return 1; }
 static inline BOOL SymFromAddr(HANDLE process, DWORD64 address,
-                               DWORD64* displacement, PSYMBOL_INFO symbol)
+                                 DWORD64* displacement, PSYMBOL_INFO symbol)
 { (void)process; (void)address; if (displacement) *displacement = 0; (void)symbol; return 0; }
 
 #else /* !_WIN32 */

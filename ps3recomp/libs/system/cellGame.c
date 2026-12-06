@@ -15,16 +15,23 @@
 #include <errno.h>
 #include <sys/stat.h>
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #  include <windows.h>
 #  include <direct.h>
 #  define HOST_MKDIR(p) _mkdir(p)
 #  define HOST_STAT     _stat64
 #  define HOST_STAT_T   struct __stat64
 #else
+/* POSIX branch. Under UWP <unistd.h> is xbox/uwp_include/unistd.h (two-argument
+ * mkdir with the mode honoured, S_IS* classifiers, the UCRT open family). There
+ * is no statvfs() in the UCRT, and content_free_kb's POSIX branch below needs
+ * it, so the UWP block below it takes the GetDiskFreeSpaceEx-style query in
+ * cellFsGetFreeSize's form instead. */
 #  include <unistd.h>
 #  include <sys/types.h>
-#  include <sys/statvfs.h>
+#  ifndef PS3RECOMP_UWP
+#    include <sys/statvfs.h>
+#  endif
 #  define HOST_MKDIR(p) mkdir(p, 0755)
 #  define HOST_STAT     stat
 #  define HOST_STAT_T   struct stat
@@ -136,7 +143,7 @@ static s32 content_free_kb(void)
     char path[CELL_GAME_PATH_MAX];
     snprintf(path, sizeof(path), "%s", s_content_path[0] ? s_content_path : ".");
     for (;;) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         ULARGE_INTEGER available;
         if (GetDiskFreeSpaceExA(path, &available, NULL, NULL)) {
             u64 kb = available.QuadPart / 1024;
@@ -144,6 +151,16 @@ static s32 content_free_kb(void)
         }
         DWORD error = GetLastError();
         if (error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND) break;
+#elif defined(PS3RECOMP_UWP)
+        /* UWP: the UCRT has no statvfs, and the AppContainer filesystem has no
+         * volume query that is not GetDiskFreeSpaceEx (an undisambiguated
+         * DESKTOP-family name here, hence the _WIN32 branch above is desktop
+         * only). The VFS is the app's own local/virtualised storage; report a
+         * fixed 1 GB, the same figure cellFsGetFreeSize reports under UWP, and
+         * stop the ancestor walk -- installation checks only compare it
+         * against the title's size estimate. */
+        (void)path;
+        return 1024 * 1024;   /* KB == 1 GB */
 #else
         struct statvfs info;
         if (statvfs(path, &info) == 0) {

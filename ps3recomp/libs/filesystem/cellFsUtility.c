@@ -11,10 +11,14 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <direct.h>
 #define mkdir_p(path, mode) _mkdir(path)
 #else
+/* POSIX branch. Under UWP <unistd.h> is xbox/uwp_include/unistd.h, whose mkdir
+ * is the two-argument shim (uwp_mkdir: mode honoured, AppContainer-aware for
+ * USB destinations); the UCRT's own <direct.h> mkdir() takes one argument and
+ * cannot be called this way. */
 #include <unistd.h>
 #define mkdir_p(path, mode) mkdir(path, mode)
 #endif
