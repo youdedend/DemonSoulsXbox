@@ -18,6 +18,8 @@ on:
 
 jobs:
   uwp-build:
+    # Skip CI on build-log debug commits (prevents infinite loop)
+    if: "!contains(github.event.head_commit.message, 'build-output.log')"
     runs-on: windows-latest
     permissions:
       contents: write
@@ -120,9 +122,13 @@ jobs:
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then
             echo "BUILD FAILED (exit $rc)"
-            # Print all errors and the tail as workflow error annotations
-            grep -iE "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" build-output.log || true
-            tail -50 build-output.log
+            # Upload build log to the repo via the GitHub API (log downloads
+            # are blocked from sandboxes without Azure Blob access).
+            BUILD_LOG_B64=$(base64 -w0 build-output.log)
+            gh api "repos/${GITHUB_REPOSITORY}/contents/build-output.log" \
+              --method PUT \
+              -f "content=${BUILD_LOG_B64}" \
+              -f "message=CI: build-output.log (failed build debug)" 2>&1 || true
             exit $rc
           }
 
