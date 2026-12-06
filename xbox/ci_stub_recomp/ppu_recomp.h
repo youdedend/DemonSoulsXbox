@@ -74,9 +74,18 @@ typedef struct {
     const char* name;
 } func_entry;
 
+/* Defined in ci_stub_recomp.c, a C TU, and referenced from C++ TUs
+ * (ppu_loader.cpp, stubs.cpp). At C++ linkage the two never meet at link time,
+ * hence "undefined symbol: function_table" -- the real lifter header emits
+ * these inside its extern "C" block. */
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern const func_entry function_table[];
 extern const uint64_t   function_table_count;
-
+#ifdef __cplusplus
+}
+#endif
 /* Memory access helpers (provided by the runtime / ppu_loader.cpp). */
 #ifdef __cplusplus
 extern "C" {

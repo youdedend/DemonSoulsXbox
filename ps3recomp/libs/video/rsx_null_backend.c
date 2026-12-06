@@ -523,7 +523,11 @@ int rsx_null_backend_pump_messages(void)
         if (rq > 4)
             snprintf(tb + strlen(tb), sizeof(tb) - strlen(tb), " x%g = %ux%u", rq / 4.0,
                      (s_state.width * rq + 2u) / 4u, (s_state.height * rq + 2u) / 4u);
-        SetWindowTextA(s_state.hwnd, tb);
+#ifndef PS3RECOMP_UWP
+        SetWindowTextA(s_state.hwnd, tb);   /* DESKTOP-family; see rsx_d3d12_backend.c */
+#else
+        (void)tb;
+#endif
         s_state.title_frames = s_state.frame_count;
         s_state.title_time = now;
     }

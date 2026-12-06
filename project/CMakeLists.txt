@@ -224,7 +224,11 @@ option(DS_AVX2 "Build the lifted SPU code for AVX2 (setup/build.py turns it off 
 if(DS_BOOT_HARNESS)
     set(DS_RUNNER "${PS3RECOMP_DIR}/runtime/ppu/tests/boot_main.cpp")
 else()
-    set(DS_RUNNER main.cpp)
+    # Absolute on purpose: set_source_files_properties() below is scoped to the
+    # directory the path was resolved in, so a bare "main.cpp" silently fails to
+    # apply the main=ds_boot_main rename and the UWP link then wants the symbol
+    # that was never defined.
+    set(DS_RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
 endif()
 
 # Android: a shared library (libmain.so, the name SDLActivity loads) instead of an executable, entered

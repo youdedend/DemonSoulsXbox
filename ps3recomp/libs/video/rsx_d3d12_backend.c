@@ -5966,7 +5966,14 @@ skip_dump_consider: ;
                      g_rsx_title_base,
                      s_tframes * 1000.0 / (double)(tnow - s_tt0),
                      s_dbg_last_draws, s_d3d.width, s_d3d.height);
+            /* SetWindowTextA is DESKTOP-family (windowstext.h is not part of
+             * the APP surface) and a UWP CoreWindow has no title bar to put a
+             * string in, so the FPS counter stays on the log there. */
+#ifndef PS3RECOMP_UWP
             SetWindowTextA(s_d3d.hwnd, tb);
+#else
+            (void)tb;
+#endif
             s_tframes = 0;
             s_tt0 = tnow;
         }
