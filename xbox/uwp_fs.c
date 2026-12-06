@@ -59,6 +59,7 @@
 
 #include "uwp_include/dirent.h"
 #include "uwp_include/unistd.h"
+#include <stdint.h>   /* int64_t: not something <stdio.h> is obliged to bring in */
 
 /* ------------------------------------------------------------------ fseeko */
 

@@ -17,6 +17,6 @@
 /* Empty function table: the CI build links but runs no lifted code. */
 const func_entry function_table[] = {
     /* sentinel terminator (not counted) */
-    { 0, nullptr, nullptr }
+    { 0, NULL, NULL }   /* this is C: nullptr is spelled NULL */
 };
 const uint64_t function_table_count = 0;
