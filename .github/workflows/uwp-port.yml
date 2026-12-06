@@ -435,6 +435,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          trap {
+            $m = "STEP FAILED: $($_.Exception.Message)"
+            Write-Host $m
+            $m | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'sign.log') -Append -Encoding utf8
+            exit 1
+          }
+          Write-Host "DUMPBIN=$env:DUMPBIN"
+          if (-not $env:DUMPBIN) { throw "DUMPBIN is not set (the Discover step did not resolve it)" }
           $exe = Join-Path $env:GITHUB_WORKSPACE 'build\project\DemonsSoulsRecomp.exe'
           if (-not (Test-Path -LiteralPath $exe)) { throw "exe missing: $exe" }
 
