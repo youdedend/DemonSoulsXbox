@@ -43,11 +43,36 @@ from the frame-clock thread.
   at the vendored SDK and lifted output, and drops into `project/CMakeLists.txt`
   (which handles the lifted PPU/SPU sources, the HLE NID table and the PC
   port's `DS_SOURCES`).
-- `Package.appxmanifest` — UWP manifest (minimal capabilities: `internetClient`
-  for the co-op network path).
+- `Package.appxmanifest` — UWP manifest. `EntryPoint="Windows.FullTrustApplication"`
+  with `rescap:runFullTrust` (a packaged Win32 title; the schema rejects any other
+  entry point for a build with no `/ZW` runtime class), plus `internetClient` for
+  the co-op network path.
 - `SETUP_XBOX.bat` — build script.
-- `ci_check.py` — static integrity check run in CI (the lifted sources and the
-  game EBOOT are not in the repo, so a full compile is not a CI step).
+- `ci_check.py` — static integrity check, run as its own gate.
+- `ci_stub_recomp/` — the stub the CI build links instead of the lifted game
+  sources (an empty `function_table` and the lifter's header). Not used by any
+  real build; `project/stubs.cpp` and the lifter's output take its place.
+
+## CI
+
+`.github/workflows/uwp-port.yml` on `windows-latest` is the acceptance bar, and
+it is a full build rather than a static check: it installs the LLVM release the
+MSVC STL requires, configures with `CMAKE_SYSTEM_NAME=WindowsStore` and
+clang-cl, compiles and **links** the whole runtime + `project/` + the C++/WinRT
+shell (against `ci_stub_recomp/` in place of the lifted sources), packages a
+`.msix` with `makeappx`, signs it with a self-signed certificate whose subject
+matches `Identity.Publisher`, and audits the PE's imports with `dumpbin` to
+prove no desktop-only DLL is reachable from an AppContainer:
+
+    forbidden: user32 gdi32 dbghelp winmm avrt xinput1_4 ntdll
+
+The audit fails closed: if `dumpbin` output cannot be parsed it reports the
+audit as inconclusive rather than passing on an empty import list.
+
+Because the run log is not reachable from the tooling used to triage this
+build, every failing step installs a `trap{}` that writes its own message to
+`makeappx.log` / `sign.log`, and a final job step files a GitHub issue quoting
+whichever of those exists.
 
 ## Adaptations to the SDK (under `ps3recomp/`, `PS3RECOMP_UWP`-gated)
 

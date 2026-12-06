@@ -434,10 +434,29 @@ jobs:
       - name: PE Import Audit (dumpbin /imports)
         shell: pwsh
         run: |
-          $exe = "build\project\DemonsSoulsRecomp.exe"
-          $imports = & $env:DUMPBIN /imports $exe
-          $importText = ($imports -join "`n")
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'build\project\DemonsSoulsRecomp.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "exe missing: $exe" }
+
+          $p = Start-Process -FilePath $env:DUMPBIN -NoNewWindow -Wait -PassThru `
+                 -ArgumentList @('/imports', "`"$exe`"") `
+                 -RedirectStandardOutput (Join-Path $env:GITHUB_WORKSPACE 'imports.txt') `
+                 -RedirectStandardError  (Join-Path $env:GITHUB_WORKSPACE 'imports.err')
+          $importText = Get-Content (Join-Path $env:GITHUB_WORKSPACE 'imports.txt') -Raw
+          if (-not $importText) { $importText = '' }
           Write-Host $importText
+          if ($p.ExitCode -ne 0) { throw "dumpbin exited $($p.ExitCode)" }
+
+          # A PASS has to mean "the imports were actually inspected". If dumpbin
+          # produced no import table -- wrong file, truncated object, a tool from
+          # the wrong architecture -- an empty string matches no forbidden name
+          # and the audit would happily report success. Require the markers
+          # dumpbin prints for a parseable PE before believing a clean result.
+          foreach ($marker in @('Import Address Table', 'DLL Name')) {
+            if ($importText -notmatch [regex]::Escape($marker)) {
+              throw "import audit inconclusive: dumpbin output has no '$marker'; cannot certify the import list"
+            }
+          }
 
           $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
           $violations = @()
@@ -449,6 +468,12 @@ jobs:
           if ($violations.Count -gt 0) {
             throw "Forbidden DLLs imported: $($violations -join ', ')"
           }
+
+          # Record which AppContainer DLLs the port does rely on, so the audit
+          # output is evidence rather than a bare PASS.
+          $expected = @('WindowsApp', 'xinputuap', 'xaudio2', 'bcrypt', 'mfplat', 'mfuuid', 'ws2_32')
+          $found = @($expected | Where-Object { $importText -match "(?i)\b$($_)(\.dll)?\b" })
+          Write-Host "AppContainer imports present: $($found -join ', ')"
           Write-Host "PE import audit: PASS (zero forbidden DLLs: user32, gdi32, dbghelp, winmm, avrt, xinput1_4, ntdll)"
 
       - name: Upload artifacts
@@ -463,6 +488,7 @@ jobs:
             makeappx.log
             makeappx.log.err
             sign.log
+            imports.txt
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
