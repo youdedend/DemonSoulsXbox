@@ -111,23 +111,21 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
 
       - name: Build (compile + link)
-        shell: pwsh
+        shell: bash
         run: |
-          cmake --build build --config Release -j *>&1 | Tee-Object -FilePath "$PWD\build-output.log"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "BUILD FAILED (exit $LASTEXITCODE)"
-            # Surface the errors as workflow annotations so they're visible
-            # even when log downloads are unavailable.
-            $errors = Select-String -Path "$PWD\build-output.log" -Pattern "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" -ErrorAction SilentlyContinue
-            foreach ($e in $errors) {
-              Write-Host "::error::$($e.Line)"
-            }
-            # Also print the last 30 lines for context
-            $tail = Get-Content "$PWD\build-output.log" -Tail 30
-            foreach ($line in $tail) {
-              Write-Host "::error::$line"
-            }
-            exit $LASTEXITCODE
+          set -o pipefail
+          cmake --build build --config Release -j 2>&1 | tee build-output.log
+          if [ $? -ne 0 ]; then
+            echo "BUILD FAILED"
+            # Surface errors as workflow annotations
+            grep -iE "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" build-output.log | while read -r line; do
+              echo "::error::$line"
+            done
+            # Last 40 lines for context
+            tail -40 build-output.log | while read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
           }
 
       - name: Verify executable
