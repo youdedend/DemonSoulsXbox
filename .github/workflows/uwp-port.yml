@@ -193,38 +193,71 @@ jobs:
           Write-Host "SDK version: $sdkVersion"
           echo "SDK_VERSION=$sdkVersion" >> $env:GITHUB_ENV
 
-          # --- Find makeappx: search all SDK bin dirs, fall back to full recurse ---
-          $makeappx = Get-ChildItem "$sdkRoot\bin" -Recurse -Filter "makeappx.exe" -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-          if (-not $makeappx) { throw "makeappx.exe not found in $sdkRoot\bin" }
-          echo "MAKEAPPX=$($makeappx.FullName)" >> $env:GITHUB_ENV
-          Write-Host "makeappx: $($makeappx.FullName)"
+          # --- Find makeappx / signtool: pin the architecture ---
+          #
+          # $sdkRoot\bin\<ver>\ holds x86, x64 and arm64 subdirectories with
+          # the same executables. -Recurse | Select-Object -First 1 took
+          # whatever sorted first -- x86 or arm64 -- and running that gave
+          # "This version of %1 is not compatible with the version of Windows
+          # you're running", which reads like a broken SDK rather than a
+          # wrong-arch binary. The runner is x64, so ask for x64 explicitly.
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+            throw "expected an x64 runner, PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE"
+          }
+          function Find-SdkTool([string]$name) {
+            $c = @(
+              (Join-Path $sdkRoot "bin\$sdkVersion\x64\$name"),   # 10.0.16299+ layout
+              (Join-Path $sdkRoot "bin\x64\$name")                # older layout
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $c) {
+              # Last resort: any x64 copy under bin, newest SDK first.
+              $c = Get-ChildItem "$sdkRoot\bin" -Recurse -Filter $name -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Directory.Name -eq 'x64' } |
+                     Sort-Object FullName -Descending | Select-Object -First 1 |
+                     ForEach-Object { $_.FullName }
+            }
+            if (-not $c) { throw "$name not found for x64 under $sdkRoot\bin" }
+            return $c
+          }
 
-          # --- Find signtool: same approach ---
-          $signtool = Get-ChildItem "$sdkRoot\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-          if (-not $signtool) { throw "signtool.exe not found in $sdkRoot\bin" }
-          echo "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
-          Write-Host "signtool: $($signtool.FullName)"
+          $makeappx = Find-SdkTool 'makeappx.exe'
+          echo "MAKEAPPX=$makeappx" >> $env:GITHUB_ENV
+          $signtool = Find-SdkTool 'signtool.exe'
+          echo "SIGNTOOL=$signtool" >> $env:GITHUB_ENV
+          Write-Host "makeappx: $makeappx"
+          Write-Host "signtool: $signtool"
 
           # --- Find dumpbin (VS toolset) ---
-          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "Hostx64" } |
-            Select-Object -First 1
-          if (-not $dumpbin) {
-            # Fallback: try the VS install root or vswhere
-            $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-            if (Test-Path $vswhere) {
-              $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-              if ($vsPath) {
-                $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
-                  Where-Object { $_.FullName -match "Hostx64" } | Select-Object -First 1
-              }
+          #
+          # Ask vswhere rather than globbing "Microsoft Visual Studio\2022":
+          # this image has VS 18 under "Microsoft Visual Studio\18\Enterprise",
+          # so a hardcoded year found nothing. Hostx64\x64 in the path is what
+          # makes it the x64 host tool rather than the arm64 or x86 one.
+          $dumpbin = $null
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC') -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                           Where-Object { $_.Directory.Name -eq 'x64' -and $_.Directory.Parent.Name -eq 'Hostx64' } |
+                           Sort-Object FullName -Descending | Select-Object -First 1 |
+                           ForEach-Object { $_.FullName }
             }
           }
-          if (-not $dumpbin) { throw "dumpbin.exe not found" }
-          echo "DUMPBIN=$($dumpbin.FullName)" >> $env:GITHUB_ENV
-          Write-Host "dumpbin: $($dumpbin.FullName)"
+          if (-not $dumpbin) {
+            # Fall back to any VS install, any year, still requiring the x64 host.
+            foreach ($base in @("C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Microsoft Visual Studio")) {
+              if ($dumpbin) { break }
+              if (-not (Test-Path -LiteralPath $base)) { continue }
+              $dumpbin = Get-ChildItem $base -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                           Where-Object { $_.Directory.Name -eq 'x64' -and $_.Directory.Parent.Name -eq 'Hostx64' } |
+                           Sort-Object FullName -Descending | Select-Object -First 1 |
+                           ForEach-Object { $_.FullName }
+            }
+          }
+          if (-not $dumpbin) { throw "dumpbin.exe (Hostx64\x64) not found under any Visual Studio install" }
+          echo "DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
+          Write-Host "dumpbin: $dumpbin"
 
       - name: Configure CMake (WindowsStore / clang-cl)
         shell: pwsh
