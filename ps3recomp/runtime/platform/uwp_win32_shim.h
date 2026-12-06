@@ -62,6 +62,22 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
+
+/*
+ * The codebase calls getenv / strcpy / sscanf throughout; MSVC marks every one
+ * of them deprecated in favour of the _s forms. They are used exactly as C
+ * intends, the desktop MSVC build has the same warnings switched off, and
+ * leaving them on produces ~13,000 lines per run -- which is how a single real
+ * error gets lost. Defined before any CRT header is reached, which is the only
+ * place it can be set.
+ */
+#ifndef _CRT_SECURE_NO_WARNINGS
+#  define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef _CRT_SECURE_NO_DEPRECATE
+#  define _CRT_SECURE_NO_DEPRECATE
+#endif
+
 #include <windows.h>
 
 /* winbase.h aliases this to RtlCaptureStackBackTrace; repeating the flag
@@ -122,6 +138,19 @@ static inline HMODULE LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
 { (void)name; (void)file; (void)flags; return NULL; }
 
 static inline BOOL FreeLibrary(HMODULE mod) { (void)mod; return 1; }
+
+/*
+ * MAKEFOURCC is wingdi.h's, and that header is DESKTOP-family (and excluded by
+ * WIN32_LEAN_AND_MEAN as well), so an AppContainer build has no such macro.
+ * Two codec/video files pack a FOURCC into a DWORD with it, so it is supplied
+ * here once rather than redefined per file: the definition is the standard
+ * one, byte-for-byte.
+ */
+#ifndef MAKEFOURCC
+#  define MAKEFOURCC(ch0, ch1, ch2, ch3)                  \
+     ((DWORD)(BYTE)(ch0) | ((DWORD)(BYTE)(ch1) << 8) |    \
+      ((DWORD)(BYTE)(ch2) << 16) | ((DWORD)(BYTE)(ch3) << 24))
+#endif
 
 /* DESKTOP-family; the caller's handler would never fire under an AppContainer
  * anyway, so report "not installed" rather than pretending. */
