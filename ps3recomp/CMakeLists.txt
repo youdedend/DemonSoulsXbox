@@ -392,6 +392,12 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
             "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu/spu_coherency.c"
             PROPERTIES COMPILE_OPTIONS "/GS-")
     endif()
+    # UWP compile definition must be set in the clang-cl branch too (clang-cl
+    # reports CMAKE_CXX_COMPILER_ID=Clang, so it never reaches the elseif(MSVC)
+    # branch below where PS3RECOMP_UWP was previously set).
+    if(PS3RECOMP_UWP)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_UWP)
+    endif()
 elseif(MSVC)
     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
     #
