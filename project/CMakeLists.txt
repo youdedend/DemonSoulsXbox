@@ -274,7 +274,7 @@ elseif(PS3RECOMP_UWP)
     # that never include <windows.h> themselves; see the header for why
     # nothing is stubbed beyond the truthful answer.
     target_compile_options(${PROJECT_NAME} PRIVATE
-        "-include" "${PS3RECOMP_DIR}/runtime/platform/uwp_win32_shim.h")
+        "/FI${PS3RECOMP_DIR}/runtime/platform/uwp_win32_shim.h")
 
     # ------------------------------------------------------------------
     # C++/WinRT projection (xbox/XboxShell.cpp only -- the one C++/WinRT TU).

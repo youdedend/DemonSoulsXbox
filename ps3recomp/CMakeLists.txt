@@ -173,8 +173,14 @@ if(WIN32)
         # include <windows.h>, and one of them is compiled as C, so the stub has
         # to arrive via -include rather than a per-file #include.
         # public so the game target compiles the same way.
+        # /FI, not -include: this is clang-cl (the MSVC-style driver), where
+        # -include is an unknown argument that clang-cl ignores -- and because
+        # it was ignored, the header path itself was left in the command line
+        # and clang-cl read it as a SECOND input file, failing with
+        # "cannot specify /Fofoo.obj when compiling multiple source files".
+        # /FI is understood by clang-cl and cl.exe alike.
         target_compile_options(ps3recomp_runtime PUBLIC
-            "-include" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/uwp_win32_shim.h")
+            "/FI${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/uwp_win32_shim.h")
     else()
         target_link_libraries(ps3recomp_runtime PRIVATE
             ws2_32      # Winsock for network modules
