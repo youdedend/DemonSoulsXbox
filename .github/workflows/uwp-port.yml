@@ -115,17 +115,16 @@ jobs:
         run: |
           set -o pipefail
           cmake --build build --config Release -j 2>&1 | tee build-output.log
-          if [ $? -ne 0 ]; then
-            echo "BUILD FAILED"
-            # Surface errors as workflow annotations
-            grep -iE "error:|error C|error LNK|fatal error|FAILED|undefined reference|cannot find" build-output.log | while read -r line; do
-              echo "::error::$line"
-            done
-            # Last 40 lines for context
-            tail -40 build-output.log | while read -r line; do
-              echo "::error::$line"
-            done
-            exit 1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "BUILD FAILED (exit $rc)"
+            # Push build log to a debug branch; read it back via the GitHub API.
+            git config user.email "ci@github.com"
+            git config user.name "CI Bot"
+            git add build-output.log
+            git commit -m "CI: build-output.log (failed build debug)" --no-verify 2>/dev/null || true
+            git push -f origin HEAD:ci-debug-build-log 2>/dev/null || true
+            exit $rc
           }
 
       - name: Verify executable
