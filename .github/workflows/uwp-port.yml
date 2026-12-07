@@ -697,6 +697,10 @@ jobs:
             foreach ($line in $out) { Write-Host "::error::$line" }
             exit 1
           }
+          # Evidence for hardware triage: the exe's imported modules, on every run.
+          $dlls = @(Get-Content -LiteralPath $imports | ForEach-Object {
+                      if ($_ -match '^\s+([A-Za-z0-9_\-\.]+\.dll)\s*$') { $Matches[1] } } | Sort-Object -Unique)
+          Write-Host "::notice::exe imports $($dlls.Count) modules: $($dlls -join ', ')"
 
       - name: Upload release package (signed .msix + certificate only)
         if: always()
