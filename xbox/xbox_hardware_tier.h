@@ -5,16 +5,18 @@
 // and frame target before the first frame instead of shipping one compromise
 // setting to a 4 TFLOPS Series S and a 12 TFLOPS Series X alike.
 //
-// SDK note: only the Xbox One device ids are in the base
-// `gamingdeviceinformation.h` through SDK 10.0.16299. The Series S/X ids are
-// declared by newer SDK revisions, and this project builds against whatever
-// SDK the machine has, so the two constants are defined here when the header
-// does not provide them. The values are the documented
-// GAMING_DEVICE_DEVICE_ID hardware ids; a definition only takes effect when
-// the header left the name undeclared, so there is no conflict on a new SDK.
+// The device ids below are the documented GAMING_DEVICE_DEVICE_ID values:
+//   Xbox One / One S / One X / One X dev kit: 0x768BAE26 / 0x2A7361D9 /
+//     0x5AD617C7 / 0x10F7CDE3 (Microsoft Learn, gamingdeviceinformation.h).
+//   Series S 0x1D27FABB, Series X 0x2F7A3DFF, Series X dev kit 0xDE8A5661
+//     (Microsoft DirectX-on-Xbox blog, April 2022 Xbox recovery; the same
+//     values are used by microsoft/Xbox-ATG-Samples SystemInfo.cpp).
+// No documented Series S dev-kit id was found, so a Series S dev kit reports
+// as an unrecognised Microsoft device and gets the safe Series S preset.
 //
-// Derived from templates/xbox_hardware_tier.h in youdedend/xbox-uwp-playbook,
-// extended for header-version portability and wired into XboxShell.
+// The ids are compared as uint32_t, not as the SDK enum, so the header does
+// not depend on which SDK revision is installed. An id that is not in the
+// table is reported as XboxUnknown, never as XboxOne.
 #pragma once
 
 #include <cstdint>
@@ -27,26 +29,23 @@
 #include <gamingdeviceinformation.h>
 #endif
 
-#ifndef GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_S
-#define GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_S 0x26D3A3F0
-#endif
-#ifndef GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_S_DEVKIT
-#define GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_S_DEVKIT 0x1BCCB2F0
-#endif
-#ifndef GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X
-#define GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X 0x61D682F0
-#endif
-#ifndef GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X_DEVKIT
-#define GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X_DEVKIT 0x21B2F1F0
-#endif
+/* Documented GAMING_DEVICE_DEVICE_ID values (see the header comment). */
+constexpr uint32_t kDeviceIdXboxOne           = 0x768BAE26u;
+constexpr uint32_t kDeviceIdXboxOneS          = 0x2A7361D9u;
+constexpr uint32_t kDeviceIdXboxOneX          = 0x5AD617C7u;
+constexpr uint32_t kDeviceIdXboxOneXDevkit    = 0x10F7CDE3u;
+constexpr uint32_t kDeviceIdXboxSeriesS       = 0x1D27FABBu;
+constexpr uint32_t kDeviceIdXboxSeriesX       = 0x2F7A3DFFu;
+constexpr uint32_t kDeviceIdXboxSeriesXDevkit = 0xDE8A5661u;
 
 namespace xbox::hw {
 
 enum class ConsoleTier {
-    DesktopOrUnknown,
+    DesktopOrUnknown,   /* not a Microsoft console, or the query failed */
     XboxOne,
     SeriesS,
-    SeriesX
+    SeriesX,
+    XboxUnknown         /* Microsoft console with a device id not in the table */
 };
 
 enum class QualityPreset {
@@ -69,28 +68,45 @@ inline const char* TierName(ConsoleTier t) noexcept {
     case ConsoleTier::SeriesS: return "Xbox Series S";
     case ConsoleTier::SeriesX: return "Xbox Series X";
     case ConsoleTier::XboxOne: return "Xbox One";
+    case ConsoleTier::XboxUnknown: return "Xbox (unrecognised device id)";
     default:                   return "Desktop/Unknown";
     }
 }
 
-inline ConsoleTier DetectConsoleTier() noexcept {
+/* Detects the console. The optional out-parameters carry the raw query result
+ * for the boot log: the HRESULT, and the vendor and device ids as returned. */
+inline ConsoleTier DetectConsoleTier(uint32_t* vendorOut = nullptr,
+                                     uint32_t* deviceOut = nullptr,
+                                     long* hrOut = nullptr) noexcept {
 #if defined(_WIN32)
     GAMING_DEVICE_MODEL_INFORMATION info{};
-    if (FAILED(GetGamingDeviceModelInformation(&info)) ||
-        info.vendorId != GAMING_DEVICE_VENDOR_ID_MICROSOFT) {
+    HRESULT const hr = GetGamingDeviceModelInformation(&info);
+    if (hrOut) *hrOut = static_cast<long>(hr);
+    if (FAILED(hr)) return ConsoleTier::DesktopOrUnknown;
+
+    uint32_t const vendor = static_cast<uint32_t>(info.vendorId);
+    uint32_t const device = static_cast<uint32_t>(info.deviceId);
+    if (vendorOut) *vendorOut = vendor;
+    if (deviceOut) *deviceOut = device;
+    if (vendor != static_cast<uint32_t>(GAMING_DEVICE_VENDOR_ID_MICROSOFT))
         return ConsoleTier::DesktopOrUnknown;
-    }
-    switch (info.deviceId) {
-    case GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_S:
-    case GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_S_DEVKIT:
+
+    switch (device) {
+    case kDeviceIdXboxSeriesS:
         return ConsoleTier::SeriesS;
-    case GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X:
-    case GAMING_DEVICE_DEVICE_ID_XBOX_SERIES_X_DEVKIT:
+    case kDeviceIdXboxSeriesX:
+    case kDeviceIdXboxSeriesXDevkit:
         return ConsoleTier::SeriesX;
-    default:
+    case kDeviceIdXboxOne:
+    case kDeviceIdXboxOneS:
+    case kDeviceIdXboxOneX:
+    case kDeviceIdXboxOneXDevkit:
         return ConsoleTier::XboxOne;
+    default:
+        return ConsoleTier::XboxUnknown;
     }
 #else
+    (void)vendorOut; (void)deviceOut; (void)hrOut;
     return ConsoleTier::DesktopOrUnknown;
 #endif
 }

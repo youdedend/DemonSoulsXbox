@@ -24,6 +24,7 @@
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Graphics.Display.Core.h>
+#include <winrt/Windows.UI.Popups.h>
 #include <winrt/base.h>
 
 #include <atomic>
@@ -35,6 +36,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
+#include <cwchar>
 
 #include <direct.h>     /* _chdir, _rmdir, _mkdir */
 #include <io.h>         /* _unlink, _open */
@@ -233,12 +236,9 @@ void bootlog_relocate_into_localfolder(void) {
     else       bootlog("ds_boot: LocalState open failed -- staying in temp");
 }
 
-void bootlog(char const* fmt, ...) {
+static void bootlog_va(char const* fmt, va_list ap) {
     char text[1024];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(text, sizeof text, fmt, ap);
-    va_end(ap);
 
     char line[1100];
     int n = snprintf(line, sizeof line, "[%llu ms] %s\r\n",
@@ -249,6 +249,26 @@ void bootlog(char const* fmt, ...) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (g_log != INVALID_HANDLE_VALUE) write_locked(std::string(line, (size_t)n));
     else if (g_pending.size() < kPendingCap) g_pending.append(line, (size_t)n);
+}
+
+void bootlog(char const* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    bootlog_va(fmt, ap);
+    va_end(ap);
+}
+
+/* C entry point for the D3D12 backend (rsx_d3d12_backend.c, UWP build), so its
+ * step-by-step init log lands in ds_boot.log instead of a stdout copy. */
+extern "C" void ds_boot_log_c(char const* fmt, ...) {
+    char text[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    size_t n = strlen(text);
+    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = '\0';
+    bootlog("%s", text);
 }
 
 void bootlog_last_error(char const* what) {
@@ -286,19 +306,21 @@ std::string ws2s(std::wstring const& w) {
     return s;
 }
 
-/* Create a directory and any missing parents (mirrors android_main.cpp). */
+std::wstring s2w(std::string const& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+/* Creates a directory and its missing parents, leaf first, through
+ * CreateDirectoryFromAppW (make_dirs_leaf_first, Landmine Rule #6). The old
+ * _mkdir walk began at the drive root, which the AppContainer denies, so every
+ * LocalState subfolder failed. */
 bool mkdirs(std::string const& dir) {
-    for (size_t i = 1; i <= dir.size(); i++) {
-        if (i == dir.size() || dir[i] == '\\' || dir[i] == '/') {
-            std::string part = dir.substr(0, i);
-            if (!part.empty() && _mkdir(part.c_str()) != 0) {
-                struct _stat st;
-                if (_stat(part.c_str(), &st) != 0) return false;
-            }
-        }
-    }
-    struct _stat st;
-    return _stat(dir.c_str(), &st) == 0;
+    return make_dirs_leaf_first(s2w(dir));
 }
 
 bool exists(std::string const& p) {
@@ -361,6 +383,115 @@ void query_hdmi_resolution(uint32_t& w, uint32_t& h) {
     bootlog("ds_boot: HDMI output %ux%u", w, h);
 }
 
+/* ----------------------------------------------------- EBOOT discovery */
+
+/* Image names relative to a game root. Retail dumps ship PS3_GAME\USRDIR\
+ * EBOOT.BIN; EBOOT.elf is still accepted. The game\ prefix is the LocalState
+ * layout the port has always used. */
+wchar_t const* const kEbootRel[] = {
+    L"PS3_GAME\\USRDIR\\EBOOT.BIN",
+    L"PS3_GAME\\USRDIR\\EBOOT.elf",
+    L"game\\PS3_GAME\\USRDIR\\EBOOT.BIN",
+    L"game\\PS3_GAME\\USRDIR\\EBOOT.elf",
+};
+constexpr int kEbootMaxDepth = 3;      /* a root is depth 0 */
+constexpr int kEbootDirCap   = 1500;   /* bounds the walk over a large USB drive */
+
+struct EbootHit {
+    std::wstring path;
+    bool elf  = false;   /* 7F 'E' 'L' 'F': loadable by the PPU loader */
+    bool self = false;   /* 'S' 'C' 'E' 00: encrypted SELF, not loadable here */
+};
+
+struct EbootScan {
+    int dirsVisited = 0;
+    std::vector<EbootHit> hits;
+};
+
+/* The AppContainer token blocks the CRT stat on USB paths; these are the
+ * FromApp variants that reach them. */
+bool app_path_info(std::wstring const& p, bool& isDir) {
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!GetFileAttributesExFromAppW(p.c_str(), GetFileExInfoStandard, &d)) return false;
+    isDir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return true;
+}
+
+bool app_read_head4(std::wstring const& p, unsigned char out[4]) {
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE const h = CreateFile2FromAppW(p.c_str(), GENERIC_READ,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                         OPEN_EXISTING, &params);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD got = 0;
+    BOOL const ok = ReadFile(h, out, 4, &got, nullptr);
+    CloseHandle(h);
+    return ok && got == 4;
+}
+
+void eboot_scan_dir(std::wstring const& dir, int depth, EbootScan& s) {
+    if (s.dirsVisited >= kEbootDirCap) return;
+    ++s.dirsVisited;
+
+    for (wchar_t const* rel : kEbootRel) {
+        std::wstring const p = dir + L"\\" + rel;
+        bool isDir = false;
+        if (!app_path_info(p, isDir) || isDir) continue;
+
+        unsigned char m[4] = { 0, 0, 0, 0 };
+        if (!app_read_head4(p, m)) {
+            bootlog("ds_boot: EBOOT candidate %ls exists but cannot be read (GetLastError=%lu)",
+                    p.c_str(), (unsigned long)GetLastError());
+            continue;
+        }
+        EbootHit h;
+        h.path = p;
+        h.elf  = (m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F');
+        h.self = (m[0] == 'S' && m[1] == 'C' && m[2] == 'E' && m[3] == 0x00);
+        bootlog("ds_boot: EBOOT candidate %ls magic %02X %02X %02X %02X (%s)",
+                p.c_str(), m[0], m[1], m[2], m[3],
+                h.elf ? "ELF" : (h.self ? "SELF, encrypted" : "unknown format"));
+        s.hits.push_back(h);
+    }
+
+    if (depth >= kEbootMaxDepth) return;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE const hf = FindFirstFileExFromAppW((dir + L"\\*").c_str(), FindExInfoBasic, &fd,
+                                              FindExSearchLimitToDirectories, nullptr, 0);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        eboot_scan_dir(dir + L"\\" + fd.cFileName, depth + 1, s);
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+/* Walks each root and returns the first ELF image. An encrypted SELF is never
+ * launched; it is reported through `encrypted` so the screen can say why. */
+bool locate_eboot(std::vector<std::wstring> const& roots, std::wstring& out, bool& encrypted) {
+    EbootScan s;
+    for (auto const& r : roots) {
+        bool isDir = false;
+        bool const reachable = app_path_info(r + L"\\", isDir) && isDir;
+        bootlog("ds_boot: EBOOT search root %ls -- %s", r.c_str(),
+                reachable ? "reachable" : "not reachable");
+        if (reachable) eboot_scan_dir(r, 0, s);
+    }
+    bootlog("ds_boot: EBOOT search done -- %d folder(s) visited, %zu candidate(s)",
+            s.dirsVisited, s.hits.size());
+    for (auto const& h : s.hits) {
+        if (h.elf) { out = h.path; return true; }
+    }
+    for (auto const& h : s.hits) {
+        if (h.self) encrypted = true;
+    }
+    return false;
+}
+
 } // namespace
 
 /* ---------------------------------------------------- IFrameworkViewSource */
@@ -382,7 +513,11 @@ void XboxShell::Initialize(CoreApplicationView const& applicationView) {
 
     /* Which console is this? Decides the internal-resolution preset before the
      * first frame, and labels every later log line / support report. */
-    m_tier = xbox::hw::DetectConsoleTier();
+    uint32_t vendorId = 0, deviceId = 0;
+    long hr = 0;
+    m_tier = xbox::hw::DetectConsoleTier(&vendorId, &deviceId, &hr);
+    bootlog("ds_boot: GetGamingDeviceModelInformation hr=0x%08lX vendorId=0x%08X deviceId=0x%08X",
+            (unsigned long)hr, vendorId, deviceId);
     bootlog("ds_boot: hardware tier = %s", xbox::hw::TierName(m_tier));
 
     /* Crash-loop safe mode. LocalState is known here (the apartment is up), so
@@ -517,10 +652,11 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
 
     std::string eboot;
     if (setup_filesystem_and_env(eboot) != 0) {
-        m_fatal = "game files missing (see above)";
+        /* setup_filesystem_and_env logged the reason and set m_fatal. The
+         * window stays up and Run() shows it; the process does not exit. */
+        if (m_fatal.empty()) m_fatal = "game setup failed (see ds_boot.log)";
         m_bootRc = 1;
         m_bootDone = true;
-        bootlog("ds_boot: FATAL %s", m_fatal.c_str());
         return;
     }
 
@@ -564,13 +700,29 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
     });
 }
 
+void XboxShell::show_fatal_dialog() {
+    m_fatalShown = true;
+    bootlog("ds_boot: showing the setup message on screen");
+    try {
+        std::wstring const body = s2w(m_fatal);
+        winrt::Windows::UI::Popups::MessageDialog dlg(winrt::hstring{ body },
+                                                      winrt::hstring{ L"Demon's Souls -- cannot start" });
+        (void)dlg.ShowAsync();   /* fire and forget: the window keeps pumping */
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: message dialog unavailable (0x%08X); the reason is in this log",
+                static_cast<unsigned>(e.code().value));
+    } catch (...) {
+        bootlog("ds_boot: message dialog unavailable; the reason is in this log");
+    }
+}
+
 void XboxShell::Run() {
     bootlog("ds_boot: Run");
 
     if (!m_window) {
-        /* Nothing to pump. Wait for the boot (or the fatal) to settle, then
-         * leave so the framework tears the app down instead of hanging. */
-        while (!m_bootDone && !m_quit) Sleep(10);
+        /* Nothing to pump. Wait for the boot to settle. A fatal setup error
+         * keeps the process up as well: it must not exit without a screen. */
+        while (!m_quit && (!m_bootDone || !m_fatal.empty())) Sleep(10);
         bootlog("ds_boot: Run returning with no window");
         return;
     }
@@ -578,7 +730,10 @@ void XboxShell::Run() {
     /* Pump the CoreWindow dispatcher on the UI thread for input / resize /
      * lifecycle events while the guest and frame clock run elsewhere. */
     try {
-        while (!m_bootDone && !m_quit) {
+        /* A fatal setup error keeps the window up until the player closes the
+         * app; it is never a silent exit. */
+        while ((!m_bootDone || !m_fatal.empty()) && !m_quit) {
+            if (!m_fatal.empty() && !m_fatalShown) show_fatal_dialog();
             m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
 
             /* Disarm the crash-loop guard once the title has survived long
@@ -698,9 +853,14 @@ int XboxShell::setup_filesystem_and_env(std::string& eboot_path) {
         F = ws2s(std::wstring(ApplicationData::Current().LocalFolder().Path()));
     } catch (winrt::hresult_error const& e) {
         bootlog("ds_boot: LocalFolder threw 0x%08X", static_cast<unsigned>(e.code().value));
+        m_fatal = "the app's LocalState folder is unavailable";
         return 1;
     }
-    if (F.empty()) { bootlog("ds_boot: ERROR no local folder path"); return 1; }
+    if (F.empty()) {
+        bootlog("ds_boot: ERROR no local folder path");
+        m_fatal = "the app's LocalState folder path is empty";
+        return 1;
+    }
     bootlog("ds_boot: LocalFolder = %s", F.c_str());
 
     if (_chdir(F.c_str()) != 0)
@@ -709,7 +869,7 @@ int XboxShell::setup_filesystem_and_env(std::string& eboot_path) {
     /* Logs first, unbuffered, so a crash loses nothing. The boot log itself is
      * already in LocalState; these are the port's own stdout/stderr copies. */
     std::string const logs = F + "\\logs";
-    mkdirs(logs);
+    if (!mkdirs(logs)) bootlog("ds_boot: could not create %s", logs.c_str());
     for (char const* n : { "out", "err" }) {
         std::string const cur = logs + "\\last_run_" + n + ".txt";
         if (exists(cur)) remove((logs + "\\last_run_" + n + "_prev.txt").c_str());
@@ -778,16 +938,33 @@ int XboxShell::setup_filesystem_and_env(std::string& eboot_path) {
     def("SPU_DISPQ_WAIT", "1");
     def("PS3_VERBOSE", "0");
 
-    eboot_path = root_base + "\\game\\PS3_GAME\\USRDIR\\EBOOT.elf";
-    if (!exists(eboot_path)) {
-        bootlog("ds_boot: no %s", eboot_path.c_str());
-        bootlog("ds_boot: copy the game there first --"
-                " USB: E:\\DemonsSouls\\game\\PS3_GAME\\USRDIR\\EBOOT.elf,"
-                " or local: %s\\game\\PS3_GAME\\USRDIR\\EBOOT.elf", F.c_str());
-        return 1;
+    /* Game image: the USB game folder, LocalState, then the two sideload
+     * locations Dev Mode exposes. Depth-limited (kEbootMaxDepth). */
+    std::vector<std::wstring> roots;
+    if (usb_root[0]) roots.push_back(s2w(std::string(usb_root)));
+    roots.push_back(s2w(F));
+    roots.push_back(L"E:");
+    roots.push_back(L"D:\\DevelopmentFiles");
+
+    std::wstring found;
+    bool encrypted = false;
+    if (locate_eboot(roots, found, encrypted)) {
+        eboot_path = ws2s(found);
+        bootlog("ds_boot: EBOOT (ELF) -> %s", eboot_path.c_str());
+        return 0;
     }
-    bootlog("ds_boot: EBOOT found at %s", eboot_path.c_str());
-    return 0;
+    if (encrypted) {
+        m_fatal = "The game image is an encrypted SELF (its first bytes are 'SCE'). "
+                  "This port needs the decrypted ELF: decrypt EBOOT.BIN to EBOOT.elf "
+                  "(RPCS3, rpcs3 --decrypt), then copy EBOOT.elf to " +
+                  F + "\\game\\PS3_GAME\\USRDIR\\.";
+    } else {
+        m_fatal = "No EBOOT.BIN or EBOOT.elf was found. Copy PS3_GAME\\USRDIR\\EBOOT.BIN to " +
+                  F + "\\game\\PS3_GAME\\USRDIR\\, or to E:\\ or D:\\DevelopmentFiles "
+                  "(up to three folders deep).";
+    }
+    bootlog("ds_boot: FATAL %s", m_fatal.c_str());
+    return 1;
 }
 
 /* ------------------------------------------------------------------ entry */

@@ -117,6 +117,9 @@ private:
     void on_resuming();
     void zero_rumble();
 
+    /* Shows m_fatal as a message on screen (once). The window stays up. */
+    void show_fatal_dialog();
+
     CoreWindow              m_window{ nullptr };
     winrt::event_token      m_sizeChangedToken{};
     winrt::event_token      m_suspendingToken{};
@@ -125,7 +128,8 @@ private:
     std::atomic<bool>       m_bootDone{ false };
     std::atomic<bool>       m_quit{ false };
     std::atomic<int>        m_bootRc{ 0 };
-    std::string             m_fatal;   /* non-empty: setup failed, see Run() */
+    std::string             m_fatal;   /* non-empty: setup failed; Run() keeps the window up and shows it */
+    bool                    m_fatalShown{ false };
 
     /* Detected once at Initialize(), used for the preset and the OSD. */
     xbox::hw::ConsoleTier   m_tier{ xbox::hw::ConsoleTier::DesktopOrUnknown };

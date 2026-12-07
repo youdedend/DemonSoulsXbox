@@ -288,6 +288,30 @@ check("apartment_type::single_threaded" not in _shell_cpp,
 check("apartment_type::multi_threaded" in _shell_cpp,
       "apartment is multi-threaded (matches Microsoft C++/WinRT samples)")
 
+# Series S instant exit follow-up (hardware report on 5f35211): the tier was
+# wrong (Series S read as Xbox One), the EBOOT was not found, the mkdirs walk
+# failed under AppContainer, and the D3D12 init failure had no HRESULT on disk.
+print()
+print("== Device ids, EBOOT discovery, mkdirs, D3D12 init log ==")
+_tier_h = read(os.path.join(XBOX, "xbox_hardware_tier.h"))
+check("0x1D27FABB" in _tier_h and "0x2F7A3DFF" in _tier_h,
+      "Series S / Series X device ids are the documented values")
+check("0x26D3A3F0" not in _tier_h and "0x61D682F0" not in _tier_h,
+      "undocumented Series S/X device ids are gone")
+check("XboxUnknown" in _tier_h and "return ConsoleTier::XboxOne;\n    }" not in _tier_h,
+      "an unrecognised Microsoft device id is not reported as Xbox One")
+check("GetFileAttributesExFromAppW" in _shell_cpp and "FindFirstFileExFromAppW" in _shell_cpp,
+      "EBOOT search uses the FromApp file APIs")
+check("EBOOT.BIN" in _shell_cpp and "SCE" in _shell_cpp,
+      "EBOOT.BIN is accepted, and an encrypted SELF is reported, not launched")
+check("return make_dirs_leaf_first(s2w(dir));" in _shell_cpp and "_mkdir(part" not in _shell_cpp,
+      "mkdirs is leaf-first through CreateDirectoryFromAppW (no _mkdir walk)")
+check("GetGamingDeviceModelInformation hr=0x%08lX vendorId=0x%08X deviceId=0x%08X" in _shell_cpp,
+      "boot log records the raw vendor and device ids")
+_d3d_src = read(os.path.join(SDK, "libs/video/rsx_d3d12_backend.c"))
+check("ds_boot_log_c" in _d3d_src and "#define D3D_LOG(...)    ds_boot_log_c" in _d3d_src,
+      "D3D12 init diagnostics reach ds_boot.log on UWP")
+
 check("Arm(" in _shell_cpp, "boot guard is armed before guest code")
 check("TickHealthyFrame" in _shell_cpp or "Clear()" in _shell_cpp,
       "boot guard can disarm after a healthy run")
