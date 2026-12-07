@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  xbox/Package.appxmanifest - UWP manifest for the Demon's Souls Recomp port.
+
+  Xbox Series X|S Dev Mode runs the title as a UWP app in an AppContainer, so
+  every activation attribute below has to be the AppContainer form. A package
+  built for Windows.Desktop with Windows.FullTrustApplication and
+  rescap:runFullTrust is a Desktop Bridge (packagedClassicApp + mediumIL)
+  package: makeappx accepts it on a Windows desktop and Xbox Dev Mode rejects
+  it at install. That is what this manifest used to be, and it is why the
+  port could not be installed even though CI was green.
+
+  Activation shape:
+    TargetDeviceFamily  Windows.Universal, MinVersion 10.0.19041.0
+    EntryPoint          DemonSoulsXbox.App
+    Capabilities        internetClient, codeGeneration, uap:removableStorage,
+                        rescap:broadFileSystemAccess, rescap:expandedResources
+
+  EntryPoint names an App class, as the C++/WinRT templates and the Microsoft
+  UWP game tutorial do. It is not a class the package registers at run time:
+  a C++/WinRT CoreApplication app is entered through the Executable's
+  wWinMain, which calls CoreApplication::Run(winrt::make<XboxShell>()) - there
+  is no /ZW runtime class and no .winmd for this binary, and none is needed.
+  Any value other than the two windows.*TrustApplication markers declares a
+  UWP (windowsApp) activation, which is what an AppContainer title needs.
+
+  Capabilities, in schema order (standard and uap before rescap):
+    internetClient          co-op host/join opens Winsock sockets
+    codeGeneration          VirtualProtectFromApp: guest PPU code becomes
+                            executable pages (the W^X helper in vm.h)
+    uap:removableStorage    USB drives under the app's own removable-storage
+                            folder (D:\DevelopmentFiles auto-discovery)
+    rescap:broadFileSystemAccess  reads the game data from wherever it lives,
+                            including a USB drive outside the app folder
+    rescap:expandedResources       the 5,120 MiB Game Mode memory budget; a
+                            title without it is capped at the small app limit
+
+  Identity.Publisher must match the signing certificate's subject exactly
+  (CN=DemonSoulsXbox), which is what the CI's signtool step uses.
+-->
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    IgnorableNamespaces="uap mp rescap">
+
+  <Identity
+      Name="DemonSoulsXbox.DemonSoulsXbox"
+      Version="0.1.0.0"
+      Publisher="CN=DemonSoulsXbox"
+      ProcessorArchitecture="x64" />
+
+  <mp:PhoneIdentity PhoneProductId="6f3c2a1e-9d4b-4c8a-9a1f-2e7b5c3d8a01"
+                    PhonePublisherId="00000000-0000-0000-0000-000000000000" />
+
+  <Properties>
+    <DisplayName>Demon's Souls Recomp</DisplayName>
+    <PublisherDisplayName>DemonSoulsXbox</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal"
+                        MinVersion="10.0.19041.0"
+                        MaxVersionTested="10.0.22621.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="DemonSoulsXbox"
+                 Executable="DemonsSoulsRecomp.exe"
+                 EntryPoint="DemonSoulsXbox.App">
+      <uap:VisualElements
+          DisplayName="Demon's Souls"
+          Description="Demon's Souls recompiled for Xbox"
+          BackgroundColor="#0E1014"
+          Square150x150Logo="Assets\TileLogo.png"
+          Square44x44Logo="Assets\SmallLogo.png">
+        <uap:DefaultTile
+            Wide310x150Logo="Assets\WideLogo.png"
+            Square71x71Logo="Assets\SmallLogo.png"
+            Square310x310Logo="Assets\LargeTileLogo.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <!-- Order is schema-enforced: every standard and uap: capability must come
+       before the first rescap: one. -->
+  <Capabilities>
+    <!-- Co-op host/join (ds_coop_server.cpp / ds_upnp.cpp) opens Winsock
+         sockets; UWP gates network access behind this capability. -->
+    <Capability Name="internetClient" />
+    <!-- JIT: the guest PPU code becomes executable pages through
+         VirtualProtectFromApp (ps3recomp/runtime/memory/vm.h). Microsoft
+         documents codeGeneration as the capability that grants exactly that,
+         plus CreateFileMappingFromApp/MapViewOfFileFromApp. Without it the
+         W^X path is denied and no guest code can ever run. -->
+    <Capability Name="codeGeneration" />
+    <!-- USB drives: D:\DevelopmentFiles auto-discovery reads a stick plugged
+         in on the console. -->
+    <uap:Capability Name="removableStorage" />
+    <!-- Game data may sit outside the app's own local folder (a USB drive, or
+         D:\DevelopmentFiles); this is the AppContainer grant for that. -->
+    <rescap:Capability Name="broadFileSystemAccess" />
+    <!-- The 5,120 MiB Game Mode budget. Without this the title is capped at the
+         small app memory limit and the emulator cannot allocate guest RAM. -->
+    <rescap:Capability Name="expandedResources" />
+  </Capabilities>
+
+</Package>

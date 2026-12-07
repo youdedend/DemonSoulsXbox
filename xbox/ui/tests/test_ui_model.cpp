@@ -1,0 +1,526 @@
+// Unit tests for the 10-foot shell's state: tab and focus navigation, input
+// routing, EBOOT and storage-root classification, PARAM.SFO parsing, the
+// File Scanner and System rows, and the Install Guide content.
+//
+// Run by xbox/ci_check.py, and by hand:
+//   g++ -std=c++17 -I<repo> xbox/ui/tests/test_ui_model.cpp -o t && ./t
+#include "xbox/ui/ui_model.h"
+
+#include <cstdio>
+#include <cstring>
+
+using namespace xbox::ui;
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond, what)                                                   \
+    do {                                                                    \
+        ++checks;                                                           \
+        if (!(cond)) {                                                      \
+            ++failures;                                                     \
+            std::printf("  [FAIL] %s  (%s:%d)\n", what, __FILE__, __LINE__); \
+        } else {                                                            \
+            std::printf("  [PASS] %s\n", what);                             \
+        }                                                                   \
+    } while (0)
+
+static EbootCandidate Cand(std::string path, uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint64_t size = 1234) {
+    EbootCandidate e;
+    e.path = std::move(path);
+    e.size = size;
+    e.magic[0] = a; e.magic[1] = b; e.magic[2] = c; e.magic[3] = d;
+    e.verdict = ClassifyMagic(e.magic);
+    return e;
+}
+
+static EbootCandidate Elf(std::string p)  { return Cand(std::move(p), 0x7F, 'E', 'L', 'F'); }
+static EbootCandidate Self(std::string p) { return Cand(std::move(p), 'S', 'C', 'E', 0x00); }
+
+/* ---------------------------------------------------------- tab state */
+static void TestTabs() {
+    std::printf("tabs and focus:\n");
+    UiModel m;
+    CHECK(m.tab() == Tab::Home, "starts on Home");
+    CHECK(m.focus() == 0, "Home starts focused on the primary action");
+
+    m.Apply(Action::TabNext);
+    CHECK(m.tab() == Tab::Guide, "RB moves Home -> Install Guide");
+    m.Apply(Action::TabNext); m.Apply(Action::TabNext);
+    CHECK(m.tab() == Tab::Settings, "RB twice more reaches Options");
+    m.Apply(Action::TabNext);
+    CHECK(m.tab() == Tab::Logs, "RB reaches Debug & Logs");
+    m.Apply(Action::TabNext);
+    CHECK(m.tab() == Tab::Home, "RB wraps from the last tab to Home");
+    m.Apply(Action::TabPrev);
+    CHECK(m.tab() == Tab::Logs, "LB wraps from Home back to Debug & Logs");
+
+    m.Apply(Action::Back);
+    CHECK(m.tab() == Tab::Home, "B returns to Home from any tab");
+    m.Apply(Action::Back);
+    CHECK(m.tab() == Tab::Home, "B on Home stays on Home");
+
+    CHECK(std::strcmp(TabTitle(Tab::Home), "1. Home") == 0, "tab 1 label");
+    CHECK(std::strcmp(TabTitle(Tab::Guide), "2. Install Guide") == 0, "tab 2 label");
+    CHECK(std::strcmp(TabTitle(Tab::Scanner), "3. USB Browser") == 0, "tab 3 label");
+    CHECK(std::strcmp(TabTitle(Tab::Settings), "4. Options") == 0, "tab 4 label");
+    CHECK(std::strcmp(TabTitle(Tab::Logs), "5. Debug & Logs") == 0, "tab 5 label");
+    CHECK(std::strstr(HintBar(), "Y Choose Folder / Flush Logs") != nullptr,
+          "hint bar documents Y folder selection and log export");
+}
+
+static void TestHomeFocusAndSelect() {
+    std::printf("home focus and select:\n");
+    UiModel m;
+    m.Apply(Action::Down);
+    CHECK(m.focus() == 1, "D-Pad down moves focus to the Install Guide card");
+    m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
+    CHECK(m.focus() == 4, "focus reaches the fourth quick-nav card");
+    m.Apply(Action::Down);
+    CHECK(m.focus() == 4, "focus stops at the last card");
+    m.Apply(Action::Up); m.Apply(Action::Up); m.Apply(Action::Up); m.Apply(Action::Up); m.Apply(Action::Up);
+    CHECK(m.focus() == 0, "focus stops at the primary action");
+
+    /* READY: A launches. */
+    ScanResult ready;
+    ready.candidates = { Elf("E:\\PS3_GAME\\USRDIR\\EBOOT.BIN") };
+    ClassifyScan(ready);
+    m.SetScan(ready);
+    CHECK(m.status() == GameStatus::Ready, "one ELF candidate makes the status READY");
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::Launch, "READY: A on the primary action launches");
+    CHECK(m.PrimaryLabel() == "[A] Launch Demon's Souls", "READY: primary label is Launch");
+    CHECK(m.StatusHeadline() == "READY", "READY headline");
+
+    /* NOT FOUND: A opens the guide, not a launch. */
+    ScanResult none;
+    ClassifyScan(none);
+    m.SetScan(none);
+    CHECK(m.PrimaryLabel() == "[A] Open Step-by-Step Setup Guide", "NOT FOUND: primary label opens the guide");
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::None, "NOT FOUND: A does not launch");
+    CHECK(m.tab() == Tab::Guide, "NOT FOUND: A opens the Install Guide");
+    CHECK(m.chapter() == 0, "NOT FOUND: the guide opens on chapter 1");
+
+    /* ENCRYPTED: the guide opens on chapter 2 (Decrypt). */
+    ScanResult enc;
+    enc.candidates = { Self("E:\\PS3_GAME\\USRDIR\\EBOOT.BIN") };
+    ClassifyScan(enc);
+    m.SetScan(enc);
+    CHECK(m.status() == GameStatus::Encrypted, "a SELF candidate makes the status ENCRYPTED");
+    CHECK(m.StatusHeadline() == "ENCRYPTED", "ENCRYPTED headline");
+    m.Apply(Action::Back);
+    m.Apply(Action::Select);
+    CHECK(m.tab() == Tab::Guide && m.chapter() == 1, "ENCRYPTED: A opens the guide on chapter 2 (Decrypt)");
+
+    /* Quick-nav cards: from the top of Home, D-Pad down n times, then A. */
+    auto goCard = [&](int n) {
+        m.Apply(Action::Back);
+        for (int i = 0; i < 4; i++) m.Apply(Action::Up);
+        for (int i = 0; i < n; i++) m.Apply(Action::Down);
+    };
+    goCard(1); m.Apply(Action::Select);
+    CHECK(m.tab() == Tab::Guide, "card 2 opens Install Guide");
+    goCard(2); m.Apply(Action::Select);
+    CHECK(m.tab() == Tab::Scanner, "card 3 opens File Scanner");
+    goCard(3); m.Apply(Action::Select);
+    CHECK(m.tab() == Tab::Settings, "card 4 opens Options / Settings");
+    goCard(4); m.Apply(Action::Select);
+    CHECK(m.tab() == Tab::Logs, "card 5 opens Debug & Logs");
+    goCard(0);
+    CHECK(m.tab() == Tab::Home && m.focus() == 0, "B returns to the primary action after a card visit");
+}
+
+static void TestRescanEffect() {
+    std::printf("rescan:\n");
+    UiModel m;
+    CHECK(m.Apply(Action::Rescan) == UiModel::Effect::Rescan, "X asks the shell to rescan, from any tab");
+    m.Apply(Action::TabNext);
+    CHECK(m.Apply(Action::Rescan) == UiModel::Effect::Rescan, "X rescans from the guide too");
+    CHECK(m.tab() == Tab::Guide, "rescan does not change the tab");
+}
+
+static void TestGuideColumns() {
+    std::printf("install guide columns:\n");
+    UiModel m;
+    m.Apply(Action::TabNext);
+    CHECK(m.guideColumn() == 0 && m.chapter() == 0, "guide starts on chapter 1, list column");
+    m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
+    CHECK(m.chapter() == 4, "D-Pad down over the list reaches chapter 5");
+    m.Apply(Action::Down);
+    CHECK(m.chapter() == 4, "chapter selection clamps at chapter 5");
+    m.Apply(Action::Right);
+    CHECK(m.guideColumn() == 1, "D-Pad right moves into the panel");
+    CHECK(m.ringIndex() == -1, "no focus ring is drawn inside the scrolling panel");
+    m.Apply(Action::Left);
+    CHECK(m.guideColumn() == 0 && m.ringIndex() == 4, "D-Pad left returns to the chapter list");
+
+    /* Select on the list also enters the panel. */
+    m.Apply(Action::Select);
+    CHECK(m.guideColumn() == 1, "A on a chapter opens the panel");
+}
+
+static void TestScrollClamp() {
+    std::printf("scrolling:\n");
+    UiModel m;
+    m.SetViewport(Tab::Logs, 10);
+    std::vector<std::string> lines;
+    for (int i = 0; i < 100; i++) lines.push_back("line " + std::to_string(i));
+    m.SetLogTail(lines);
+    CHECK(m.logTail().size() == 40, "log tail is capped at the last 40 lines");
+    CHECK(m.scroll(Tab::Logs) == 30, "log panel opens scrolled to the tail (40 - 10 visible)");
+    for (int i = 0; i < 4; i++) m.Apply(Action::TabNext); /* Logs */
+    m.Apply(Action::Right); /* log panel */
+    m.Apply(Action::Down);
+    CHECK(m.scroll(Tab::Logs) == 30, "scroll down at the bottom stays clamped");
+    m.Apply(Action::Up);
+    CHECK(m.scroll(Tab::Logs) == 29, "scroll up moves one line");
+    for (int i = 0; i < 100; i++) m.Apply(Action::Up);
+    CHECK(m.scroll(Tab::Logs) == 0, "scroll up clamps at the top");
+
+    /* Guide panel scroll, bounded by the chapter's line count. */
+    UiModel g;
+    g.SetViewport(Tab::Guide, 5);
+    g.Apply(Action::TabNext);
+    g.Apply(Action::Right);
+    for (int i = 0; i < 500; i++) g.Apply(Action::Down);
+    const int lines0 = (int)GuideChapters()[0].lines.size();
+    CHECK(g.scroll(Tab::Guide) == lines0 - 5, "guide panel scroll clamps at the last line");
+}
+
+static void TestInputRouter() {
+    std::printf("input routing:\n");
+    InputRouter r;
+    CHECK(r.Update(kBtnA, 0) == kBtnA, "a press is reported once on the leading edge");
+    CHECK(r.Update(kBtnA, 16) == 0, "a held non-direction button does not repeat");
+    CHECK(r.Update(0, 32) == 0, "release produces nothing");
+
+    InputRouter d;
+    CHECK(d.Update(kBtnDown, 0) == kBtnDown, "D-Pad down press");
+    CHECK(d.Update(kBtnDown, 300) == 0, "held D-Pad waits 400 ms before repeating");
+    CHECK(d.Update(kBtnDown, 420) == kBtnDown, "held D-Pad repeats after 400 ms");
+    CHECK(d.Update(kBtnDown, 480) == 0, "repeats are 120 ms apart");
+    CHECK(d.Update(kBtnDown, 545) == kBtnDown, "second repeat lands at 120 ms");
+
+    CHECK(ActionForBit(kBtnLB) == Action::TabPrev && ActionForBit(kBtnRB) == Action::TabNext, "LB/RB map to tabs");
+    CHECK(ActionForBit(kBtnX) == Action::Rescan, "X maps to rescan");
+    CHECK(ActionForBit(kBtnB) == Action::Back, "B maps to back");
+    CHECK(ActionForBit(kBtnA) == Action::Select, "A maps to select");
+
+    CHECK(StickToMask(0.0f, 0.9f) == kBtnUp, "stick up past the threshold is D-Pad up");
+    CHECK(StickToMask(0.0f, -0.9f) == kBtnDown, "stick down past the threshold is D-Pad down");
+    CHECK(StickToMask(0.3f, 0.3f) == 0, "small stick deflection is ignored");
+}
+
+/* ------------------------------------------------- EBOOT classification */
+static void TestEbootClassification() {
+    std::printf("EBOOT classification:\n");
+    const uint8_t elf[4] = { 0x7F, 0x45, 0x4C, 0x46 };
+    const uint8_t self[4] = { 0x53, 0x43, 0x45, 0x00 };
+    const uint8_t junk[4] = { 0x00, 0x00, 0x00, 0x00 };
+    CHECK(ClassifyMagic(elf) == EbootVerdict::ValidElf, "7F 45 4C 46 is a valid ELF");
+    CHECK(ClassifyMagic(self) == EbootVerdict::EncryptedSelf, "53 43 45 00 is an encrypted SELF");
+    CHECK(ClassifyMagic(junk) == EbootVerdict::Unknown, "other bytes are unknown");
+
+    ScanResult elfOnly;
+    elfOnly.candidates = { Elf("D:\\DevelopmentFiles\\a\\PS3_GAME\\USRDIR\\EBOOT.elf") };
+    ClassifyScan(elfOnly);
+    CHECK(elfOnly.status == GameStatus::Ready && !elfOnly.readyPath.empty(), "ELF alone is READY");
+
+    ScanResult mixed;
+    mixed.candidates = { Self("E:\\a\\EBOOT.BIN"), Elf("E:\\b\\EBOOT.elf") };
+    ClassifyScan(mixed);
+    CHECK(mixed.status == GameStatus::Ready && mixed.readyPath == "E:\\b\\EBOOT.elf",
+          "a decrypted ELF beats an encrypted SELF in the same scan");
+
+    ScanResult selfOnly;
+    selfOnly.candidates = { Self("E:\\a\\EBOOT.BIN") };
+    ClassifyScan(selfOnly);
+    CHECK(selfOnly.status == GameStatus::Encrypted && selfOnly.encryptedPath == "E:\\a\\EBOOT.BIN",
+          "SELF alone is ENCRYPTED with its path");
+
+    ScanResult unknownOnly;
+    unknownOnly.candidates = { Cand("E:\\a\\EBOOT.BIN", 0, 0, 0, 0) };
+    ClassifyScan(unknownOnly);
+    CHECK(unknownOnly.status == GameStatus::NotFound, "an unrecognised image is NOT FOUND, not READY");
+
+    ScanResult none;
+    ClassifyScan(none);
+    CHECK(none.status == GameStatus::NotFound, "no candidates is NOT FOUND");
+}
+
+static void TestRootVerdicts() {
+    std::printf("storage roots:\n");
+    CHECK(RootVerdictFromError(0) == RootVerdict::Accessible, "no error: Accessible");
+    CHECK(RootVerdictFromError(2) == RootVerdict::NotFound, "ERROR_FILE_NOT_FOUND: Not Found");
+    CHECK(RootVerdictFromError(3) == RootVerdict::NotFound, "ERROR_PATH_NOT_FOUND: Not Found");
+    CHECK(RootVerdictFromError(5) == RootVerdict::AccessDenied, "ERROR_ACCESS_DENIED (5): Access Denied");
+    CHECK(RootVerdictFromError(1450) == RootVerdict::Unknown, "other errors: Unknown");
+
+    ScanResult s;
+    RootProbe denied; denied.label = "E:\\"; denied.path = "E:\\"; denied.verdict = RootVerdict::AccessDenied; denied.error = 5;
+    s.roots = { denied };
+    auto rows = BuildScannerRows(s);
+    bool hasDenied = false, hasFix = false;
+    for (auto const& r : rows) {
+        if (r.text.find("Access Denied (GetLastError=5)") != std::string::npos) hasDenied = true;
+        if (r.text.find("ALL APPLICATION PACKAGES") != std::string::npos) hasFix = true;
+    }
+    CHECK(hasDenied, "scanner shows Access Denied (GetLastError=5)");
+    CHECK(hasFix, "scanner gives the ACL fix next to Access Denied");
+}
+
+static void TestScannerRows() {
+    std::printf("file scanner rows:\n");
+    ScanResult s;
+    RootProbe ok; ok.label = "LocalState"; ok.path = "C:\\ls"; ok.verdict = RootVerdict::Accessible;
+    RootProbe nf; nf.label = "D:\\DevelopmentFiles"; nf.path = "D:\\DevelopmentFiles"; nf.verdict = RootVerdict::NotFound; nf.error = 3;
+    s.roots = { ok, nf };
+    s.candidates = { Elf("C:\\ls\\game\\PS3_GAME\\USRDIR\\EBOOT.elf"), Self("E:\\x\\EBOOT.BIN") };
+    ClassifyScan(s);
+    auto rows = BuildScannerRows(s);
+    bool accessible = false, notFound = false, validElf = false, encrypted = false;
+    for (auto const& r : rows) {
+        if (r.text.find("Accessible") != std::string::npos && r.tone == Tone::Good) accessible = true;
+        if (r.text.find("Not Found") != std::string::npos && r.tone == Tone::Muted) notFound = true;
+        if (r.text.find("VALID ELF") != std::string::npos && r.tone == Tone::Good) validElf = true;
+        if (r.text.find("ENCRYPTED SELF") != std::string::npos && r.tone == Tone::Warn) encrypted = true;
+    }
+    CHECK(accessible, "a reachable root reads Accessible (green)");
+    CHECK(notFound, "an absent root reads Not Found (muted)");
+    CHECK(validElf, "an ELF candidate reads VALID ELF (green)");
+    CHECK(encrypted, "a SELF candidate reads ENCRYPTED SELF (amber)");
+
+    ScanResult empty;
+    ClassifyScan(empty);
+    auto er = BuildScannerRows(empty);
+    bool none = false;
+    for (auto const& r : er) if (r.text.find("No EBOOT") != std::string::npos) none = true;
+    CHECK(none, "with no candidates the scanner says so");
+}
+
+static void TestHomeDetail() {
+    std::printf("home status card copy:\n");
+    UiModel m;
+    ScanResult enc;
+    enc.candidates = { Self("E:\\PS3_GAME\\USRDIR\\EBOOT.BIN") };
+    ClassifyScan(enc);
+    m.SetScan(enc);
+    auto rows = m.HomeDetail();
+    CHECK(rows.size() >= 2 && rows[1].text.find("53 43 45 00") != std::string::npos,
+          "ENCRYPTED summary names the SCE magic");
+    CHECK(rows.size() >= 3 && rows[2].text.find("EBOOT.elf") != std::string::npos,
+          "ENCRYPTED summary says to decrypt to EBOOT.elf");
+
+    ScanResult nf;
+    RootProbe a; a.label = "E:\\"; a.path = "E:\\";
+    RootProbe b; b.label = "D:\\DevelopmentFiles"; b.path = "D:\\DevelopmentFiles";
+    RootProbe c; c.label = "LocalState"; c.path = "C:\\ls";
+    nf.roots = { a, b, c };
+    ClassifyScan(nf);
+    m.SetScan(nf);
+    rows = m.HomeDetail();
+    bool scanned = false;
+    for (auto const& r : rows)
+        if (r.text.find("E:\\") != std::string::npos && r.text.find("LocalState") != std::string::npos) scanned = true;
+    CHECK(rows.size() >= 3 && rows[1].text.find("Choose any game folder") != std::string::npos,
+          "NOT FOUND directs players to the flexible USB folder browser");
+}
+
+/* A synthetic PARAM.SFO with one TITLE_ID entry. */
+static std::vector<uint8_t> MakeSfo(std::string const& titleId) {
+    std::vector<uint8_t> b;
+    auto le32 = [&](uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); };
+    auto le16 = [&](uint16_t v) { b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); };
+    const std::string key = "TITLE_ID";
+    const uint32_t keyTable = 20 + 16;               /* header + one index entry */
+    const uint32_t dataTable = keyTable + (uint32_t)key.size() + 1;
+    b = { 0x00, 'P', 'S', 'F', 0x01, 0x01, 0x00, 0x00 };
+    le32(keyTable); le32(dataTable); le32(1);
+    le16(0); le16(0x0204); le32((uint32_t)titleId.size() + 1); le32(16); le32(0);
+    for (char c : key) b.push_back((uint8_t)c);
+    b.push_back(0);
+    for (char c : titleId) b.push_back((uint8_t)c);
+    b.push_back(0);
+    return b;
+}
+
+static void TestParamSfo() {
+    std::printf("PARAM.SFO and paths:\n");
+    CHECK(ParseSfoTitleId(MakeSfo("BLUS30443")) == "BLUS30443", "TITLE_ID is read from a PARAM.SFO");
+    CHECK(ParseSfoTitleId(std::vector<uint8_t>(4, 0)) == "", "a bad header yields no title id");
+    CHECK(ParseSfoTitleId(std::vector<uint8_t>()) == "", "an empty file yields no title id");
+    auto truncated = MakeSfo("BLUS30443");
+    truncated.resize(30);
+    CHECK(ParseSfoTitleId(truncated) == "", "a truncated file yields no title id, without reading past the end");
+
+    CHECK(ParamSfoPathFor("E:\\PS3_GAME\\USRDIR\\EBOOT.BIN") == "E:\\PS3_GAME\\PARAM.SFO",
+          "PARAM.SFO sits two folders above the image");
+    CHECK(ParamSfoPathFor("E:/PS3_GAME/USRDIR/EBOOT.elf") == "E:/PS3_GAME\\PARAM.SFO",
+          "forward slashes are accepted");
+    CHECK(ParamSfoPathFor("EBOOT.elf") == "", "a bare name has no PARAM.SFO");
+}
+
+static void TestSystemRows() {
+    std::printf("system & logs:\n");
+    HardwareInfo h;
+    h.tier = "Xbox Series S";
+    h.adapter = "SraKmd_arden";
+    h.width = 3840; h.height = 2160; h.refreshHz = 120;
+    h.ramBudgetMiB = 5120;
+    h.logPath = "C:\\LocalState\\ds_boot.log";
+    auto rows = BuildSystemRows(h);
+    bool tier = false, adapter = false, ram = false, log = false, res = false;
+    for (auto const& r : rows) {
+        if (r.text.find("Xbox Series S") != std::string::npos) tier = true;
+        if (r.text.find("SraKmd_arden") != std::string::npos) adapter = true;
+        if (r.text.find("5120 MiB") != std::string::npos) ram = true;
+        if (r.text.find("ds_boot.log") != std::string::npos) log = true;
+        if (r.text.find("3840 x 2160") != std::string::npos && r.text.find("120 Hz") != std::string::npos) res = true;
+    }
+    CHECK(tier && adapter && ram && log && res, "system rows show tier, adapter, RAM budget, log path, output");
+    /* A tier with no measured RAM figure says so, rather than showing a guess. */
+    {
+        HardwareInfo u;
+        u.ramBudgetMiB = 0;
+        bool notReported = false, noGuess = true;
+        for (auto const& r : BuildSystemRows(u)) {
+            if (r.text.find("not reported") != std::string::npos) notReported = true;
+            if (r.text.find(" MiB") != std::string::npos) noGuess = false;
+        }
+        CHECK(notReported && noGuess, "an unmeasured RAM budget reads 'not reported', never a guessed figure");
+    }
+    /* With no refresh rate the output row says so too. */
+    {
+        HardwareInfo u;
+        u.refreshHz = 0;
+        bool shown = false;
+        for (auto const& r : BuildSystemRows(u))
+            if (r.text.find("refresh not reported") != std::string::npos) shown = true;
+        CHECK(shown, "an unknown refresh rate is labelled, not blank");
+    }
+}
+
+
+static void TestGate2SettingsAndBrowser() {
+    std::printf("Gate 2 settings and browser:\n");
+    CHECK(NormalizeFolderPath("E:/Games/Demon\\") == "E:\\Games\\Demon",
+          "selected folder paths normalize slashes and trailing separators");
+    CHECK(ParentFolderPath("E:\\Games\\Demon") == "E:\\Games",
+          "browser parent path is computed without a fixed folder-name assumption");
+    const auto paths = ResolveEbootPathsForFolder("E:\\Games\\Demon");
+    CHECK(paths.size() == 6 && paths[0].find("PS3_GAME\\USRDIR") != std::string::npos &&
+          paths[2].find("USRDIR\\EBOOT") != std::string::npos,
+          "folder validation checks game root, PS3_GAME, and USRDIR candidates");
+    CHECK(ResolveEbootPathsForFolder("E:\\")[0] == "E:\\PS3_GAME\\USRDIR\\EBOOT.elf",
+          "drive-root selections do not generate a doubled separator");
+    CHECK(ParseSavedGamePath(SerializeSavedGamePath("E:/Games/Demon")) == "E:\\Games\\Demon",
+          "saved custom folder path round-trips");
+
+    UiModel m;
+    for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
+    CHECK(m.tab() == Tab::Settings, "Options is reachable through tab navigation");
+    const auto settingRows = m.SettingsRows();
+    CHECK(settingRows.size() == 17, "Options presents the complete settings and storage rows");
+    CHECK(settingRows[1].readOnly && settingRows[2].readOnly && settingRows[3].readOnly &&
+          settingRows[4].readOnly && settingRows[5].readOnly && settingRows[7].readOnly,
+          "UWP-fixed output, frame pacing, renderer controls, and Xbox system volume are read-only");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SettingsChanged,
+          "right adjusts the performance profile and returns a persistence effect");
+    CHECK(m.settings().performancePreset == 2, "performance profile advances to Favor Performance");
+    for (int i = 0; i < 9; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 9, "controller settings are reachable from the list");
+    m.Apply(Action::Right);
+    CHECK(m.settings().deadzone == 25, "stick deadzone adjusts within its supported range");
+    const std::string encoded = SerializeSettings(m.settings());
+    const PortSettings decoded = ParseSettings(encoded);
+    CHECK(decoded.deadzone == 25 && decoded.performancePreset == 2,
+          "settings serialize and parse persisted values");
+
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::SettingsChanged,
+          "A adjusts a controller setting and returns a persistence effect");
+    m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 14, "Current Game Folder is reachable");
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::BrowserOpen,
+          "Current Game Folder opens the built-in browser");
+    CHECK(m.browserMode() && m.tab() == Tab::Scanner, "browser opens as a scanner subview");
+    m.SetBrowserState("E:\\Games", { {"Demon", "E:\\Games\\Demon", true} }, {});
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::BrowserEnter,
+          "A enters the selected directory");
+    CHECK(m.BrowserEntryPath() == "E:\\Games\\Demon", "browser entry selection is preserved");
+    CHECK(m.Apply(Action::SelectFolder) == UiModel::Effect::ChooseFolder,
+          "Y chooses the current folder without requiring special folder names");
+    m.CompleteBrowserSelection();
+    CHECK(!m.browserMode() && m.tab() == Tab::Settings,
+          "folder selection returns to the settings page");
+}
+
+static void TestGate2DebugControls() {
+    std::printf("Gate 2 debug controls:\n");
+    UiModel m;
+    for (int i = 0; i < 4; ++i) m.Apply(Action::TabNext);
+    CHECK(m.tab() == Tab::Logs, "Debug & Logs is a dedicated tab");
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::SettingsChanged && m.verboseLogging(),
+          "A toggles verbose logging on the debug panel");
+    m.Apply(Action::Down);
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::SettingsChanged && m.forceSafeModeNextBoot(),
+          "A toggles one-shot safe mode on the debug panel");
+    m.Apply(Action::Down);
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::ExportLogs,
+          "A exports logs when the export action is focused");
+    m.Apply(Action::Right);
+    m.Apply(Action::Up);
+    CHECK(m.debugColumn() == 1, "right column focuses the scrollable live log");
+}
+
+static void TestGuide() {
+    std::printf("install guide content:\n");
+    auto const& ch = GuideChapters();
+    CHECK(ch.size() == 5, "five chapters");
+    auto hasText = [&](int chapter, const char* needle) {
+        for (auto const& l : ch[(size_t)chapter].lines)
+            if (std::strstr(l.text, needle)) return true;
+        return false;
+    };
+    CHECK(hasText(0, "BLUS30443") && hasText(0, "BLES00932") && hasText(0, "BCJS30022"),
+          "chapter 1 lists the US, EU and JP editions");
+    CHECK(hasText(0, "PS3_GAME\\USRDIR\\EBOOT.BIN") && hasText(0, "PARAM.SFO") && hasText(0, "TROPDIR"),
+          "chapter 1 has the file tree");
+    CHECK(hasText(0, "Extract it to a folder first"), "chapter 1 has the .iso note");
+    CHECK(hasText(1, "53 43 45 00") && hasText(1, "7F 45 4C 46"), "chapter 2 explains SELF and ELF magic");
+    CHECK(hasText(1, "File -> Decrypt PS3 Binaries") && hasText(1, "rpcs3 --decrypt"), "chapter 2 names both RPCS3 routes");
+    CHECK(hasText(2, "NTFS") && hasText(2, "ALL APPLICATION PACKAGES") && hasText(2, "Full Control"),
+          "chapter 3 has NTFS and the ACL grant");
+    CHECK(hasText(2, "E:\\") && hasText(2, "D:\\DevelopmentFiles"), "chapter 3 lists every auto-scanned path");
+    CHECK(hasText(3, "App type: Game") && hasText(3, "hdd0\\home\\00000001\\savedata") && hasText(3, "ds_boot.log"),
+          "chapter 4 covers Dev Home, save data and the boot log");
+    CHECK(hasText(4, "Cross (X)") && hasText(4, "Xbox Series X|S") && hasText(4, "Start"),
+          "chapter 5 has the DualShock 3 to Xbox table");
+    for (auto const& c : ch)
+        for (auto const& l : c.lines)
+            if (std::strlen(l.text) > 78) { CHECK(false, "a guide line is wider than 78 characters"); return; }
+    CHECK(true, "every guide line fits a 78-column panel");
+}
+
+int main() {
+    TestTabs();
+    TestHomeFocusAndSelect();
+    TestRescanEffect();
+    TestGuideColumns();
+    TestScrollClamp();
+    TestInputRouter();
+    TestEbootClassification();
+    TestRootVerdicts();
+    TestScannerRows();
+    TestHomeDetail();
+    TestParamSfo();
+    TestSystemRows();
+    TestGate2SettingsAndBrowser();
+    TestGate2DebugControls();
+    TestGuide();
+
+    if (failures) {
+        std::printf("\nUI MODEL TEST FAILED (%d of %d)\n", failures, checks);
+        return 1;
+    }
+    std::printf("\nUI MODEL TEST PASSED (%d checks)\n", checks);
+    return 0;
+}
