@@ -1,0 +1,797 @@
+name: UWP Build & Package CI
+
+# Real Windows/UWP compile + link + .msix packaging + PE import audit for the
+# Demon's Souls Recomp Xbox Series X|S Dev Mode (UWP) port.
+#
+# This is the acceptance bar: a real windows-latest build that compiles the
+# entire ps3recomp_runtime + project/ + xbox/XboxShell.cpp + xbox/uwp_fs.c
+# with clang-cl, packages a .msix with makeappx, signs it with signtool
+# (self-signed .pfx, matching Publisher), and audits the PE imports for
+# forbidden desktop DLLs (user32, gdi32, dbghelp, winmm, avrt, xinput1_4,
+# ntdll) -- all green.
+
+on:
+  push:
+    branches: [main, arena/**]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  uwp-build:
+    # Skip CI on the debug commits that publish the build log back to the repo
+    # (prevents an infinite loop). Anchored to the subject line so ordinary
+    # prose mentioning the log file -- e.g. a commit that fixes the reporter --
+    # does not silently skip the whole job.
+    if: "!startsWith(github.event.head_commit.message, 'DEBUG: build-log')"
+
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Gates A/B/C + the 15 hardware landmines, and the 0-100% scorecard.
+      # Runs before anything expensive: a W^X or manifest-order regression is
+      # a five-second failure here instead of a twelve-minute build that ends
+      # in a package nobody can install.
+      - name: Xbox pre-flight audit (Gates A/B/C)
+        shell: pwsh
+        run: |
+          python scripts/xbox_preflight_audit.py --root . --manifest xbox/Package.appxmanifest --scorecard
+          if ($LASTEXITCODE -ne 0) { throw "xbox_preflight_audit.py failed (exit $LASTEXITCODE)" }
+
+      - name: Fetch C++/WinRT (Microsoft.Windows.CppWinRT)
+        shell: pwsh
+        run: |
+          # C++/WinRT is header-only: cppwinrt.exe generates the winrt/*.h
+          # projection headers from the Windows SDK's winmd files. It ships in
+          # the Microsoft.Windows.CppWinRT NuGet package; CMake wants that
+          # package unpacked at a prefix (CPPWINRT_ROOT) with its build/native
+          # layout intact.
+          #
+          # Order of preference, cheapest first:
+          #   1. a cppwinrt.exe already on the image (VS / NuGet cache / SDK)
+          #   2. the .nupkg from nuget.org, via curl.exe (binary-safe, real exit
+          #      code) across the three endpoints that serve it
+          $ErrorActionPreference = 'Stop'
+          $ver = "2.0.240111.5"
+          $dst = "$PWD\cppwinrt"
+
+          $existing = @(
+            "$env:USERPROFILE\.nuget\packages\microsoft.windows.cppwinrt",
+            'C:\Program Files (x86)\Microsoft Visual Studio\Shared\NuGetPackages\microsoft.windows.cppwinrt'
+          ) | Where-Object { Test-Path $_ } |
+            ForEach-Object { Get-ChildItem $_ -Recurse -Filter cppwinrt.exe -ErrorAction SilentlyContinue } |
+            Select-Object -First 1
+          if (-not $existing) {
+            $existing = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse `
+                          -Filter cppwinrt.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if ($existing) {
+            Write-Host "cppwinrt.exe already on the image: $($existing.FullName)"
+            New-Item -ItemType Directory -Path "$dst\build\native" -Force | Out-Null
+            Copy-Item $existing.FullName "$dst\build\native\cppwinrt.exe" -Force
+            echo "CPPWINRT_ROOT=$dst" >> $env:GITHUB_ENV
+            exit 0
+          }
+
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          $nupkg = "$dst\pkg.nupkg"
+          $urls = @(
+            "https://www.nuget.org/api/v2/package/Microsoft.Windows.CppWinRT/$ver",
+            "https://api.nuget.org/v3-flatcontainer/microsoft.windows.cppwinrt/$ver/microsoft.windows.cppwinrt.$ver.nupkg",
+            "https://globalcdn.nuget.org/packages/microsoft.windows.cppwinrt.$ver.nupkg"
+          )
+          $ok = $false
+          foreach ($u in $urls) {
+            Write-Host "curl $u"
+            & curl.exe -sSL --fail --retry 3 --retry-delay 2 --max-time 180 -o $nupkg $u
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $nupkg) -and (Get-Item $nupkg).Length -gt 100000) {
+              Write-Host "downloaded $((Get-Item $nupkg).Length) bytes"
+              $ok = $true
+              break
+            }
+            Write-Host "  curl exit $LASTEXITCODE; trying the next endpoint"
+          }
+          if (-not $ok) {
+            throw "Could not download Microsoft.Windows.CppWinRT $ver. Endpoints tried: $($urls -join ' | ')"
+          }
+
+          Expand-Archive -Path $nupkg -DestinationPath $dst -Force
+          if (-not (Test-Path "$dst\build\native\cppwinrt.exe")) {
+            Write-Host "unpacked top level:"; Get-ChildItem $dst | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.Name)" }
+            throw "cppwinrt.exe not found after unpack"
+          }
+          Write-Host "cppwinrt: $dst\build\native\cppwinrt.exe"
+          echo "CPPWINRT_ROOT=$dst" >> $env:GITHUB_ENV
+
+      - name: Setup LLVM (clang-cl)
+        shell: pwsh
+        run: |
+          # The MSVC STL that ships on this image now hard-errors with
+          #   STL1000: Unexpected compiler version, expected Clang 22 or newer
+          # when it is reached by anything older, so the image's preinstalled
+          # "C:\Program Files\LLVM" (currently clang 20) cannot compile a
+          # single C++ TU. Nothing here needs a bleeding-edge compiler, so pin
+          # a known-good official release explicitly instead of inheriting the
+          # image's copy; bump $want when the STL moves again.
+          $want = 23
+          $installed = $null
+          $probe = "C:\Program Files\LLVM\bin\clang-cl.exe"
+          if (Test-Path $probe) {
+            $ver = (& $probe --version 2>$null | Out-String)
+            if ($ver -match 'clang version (\d+)') {
+              $installed = [int]$Matches[1]
+              Write-Host "Preinstalled clang-cl major: $installed"
+            }
+          }
+
+          if ($installed -eq $null -or $installed -lt $want) {
+            $llvmRoot = "C:\Program Files\LLVM"
+            if (Test-Path $llvmRoot) { Remove-Item $llvmRoot -Recurse -Force -ErrorAction SilentlyContinue }
+
+            # Pick the newest stable release whose major is >= $want. Do the
+            # filtering with an explicit loop rather than a Where-Object script
+            # block: $Matches is reset by every -match, so a chained match inside
+            # the pipeline compares against the wrong capture group.
+            $tag = $null
+            try {
+              $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/llvm/llvm-project/releases?per_page=20" -Headers @{ 'User-Agent' = 'uwp-ci' }
+              foreach ($r in $rels) {
+                if ($r.prerelease) { continue }
+                if ($r.tag_name -notmatch '^llvmorg-(\d+)\.') { continue }
+                $major = [int]$Matches[1]
+                if ($major -ge $want) { $tag = $r.tag_name; break }
+              }
+            } catch {
+              Write-Host "release lookup failed: $_"
+            }
+            if (-not $tag) { $tag = "llvmorg-$want.1.0"; Write-Host "Falling back to $tag" }
+            $ver = $tag -replace '^llvmorg-', ''
+
+            # The .tar.xz assets need an xz-capable tar and carry '+'/'=' in the
+            # file name; the .msi installs to the standard location unattended
+            # and is what a Windows user would run anyway.
+            $url = "https://github.com/llvm/llvm-project/releases/download/$tag/LLVM-$ver-win64.msi"
+            Write-Host "Downloading $url"
+
+            $msi = "$env:RUNNER_TEMP\llvm.msi"
+            curl.exe -sS -L --retry 3 --retry-delay 5 -o $msi $url
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $msi)) { throw "LLVM download failed ($url)" }
+            Write-Host ("Downloaded {0:N1} MB" -f ((Get-Item $msi).Length / 1MB))
+
+            $log = "$env:RUNNER_TEMP\llvm-msi.log"
+            $p = Start-Process msiexec.exe -ArgumentList @(
+              '/i', "`"$msi`"", '/qn', '/norestart', 'ALLUSERS=1',
+              'ADDLOCAL=ALL', '/l*v', "`"$log`""
+            ) -Wait -PassThru
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+              Get-Content $log -Tail 40 | ForEach-Object { Write-Host $_ }
+              throw "LLVM msi install failed with exit code $($p.ExitCode)"
+            }
+            Write-Host "Installed LLVM $tag (msiexec exit $($p.ExitCode))"
+          }
+
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          clang-cl --version
+
+      - name: Discover Windows SDK and tools
+        shell: pwsh
+        run: |
+          # --- Find the Windows SDK root ---
+          $sdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          if (-not (Test-Path $sdkRoot)) {
+            throw "Windows SDK not found at $sdkRoot"
+          }
+
+          # --- Find SDK version: the highest version that has both Lib and bin ---
+          $sdkVersions = Get-ChildItem "$sdkRoot\Lib" -Directory | Sort-Object Name
+          $sdkVersion = $null
+          foreach ($v in $sdkVersions) {
+            if (Test-Path "$sdkRoot\bin\$($v.Name)") {
+              $sdkVersion = $v.Name
+            }
+          }
+          if (-not $sdkVersion) {
+            # Fallback: just use the last Lib version
+            $sdkVersion = $sdkVersions | Select-Object -Last 1
+            if (-not $sdkVersion) { throw "No SDK versions found" }
+            $sdkVersion = $sdkVersion.Name
+          }
+          Write-Host "SDK version: $sdkVersion"
+          echo "SDK_VERSION=$sdkVersion" >> $env:GITHUB_ENV
+
+          # --- Find makeappx / signtool: pin the architecture ---
+          #
+          # $sdkRoot\bin\<ver>\ holds x86, x64 and arm64 subdirectories with
+          # the same executables. -Recurse | Select-Object -First 1 took
+          # whatever sorted first -- x86 or arm64 -- and running that gave
+          # "This version of %1 is not compatible with the version of Windows
+          # you're running", which reads like a broken SDK rather than a
+          # wrong-arch binary. The runner is x64, so ask for x64 explicitly.
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+            throw "expected an x64 runner, PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE"
+          }
+          function Find-SdkTool([string]$name) {
+            $c = @(
+              (Join-Path $sdkRoot "bin\$sdkVersion\x64\$name"),   # 10.0.16299+ layout
+              (Join-Path $sdkRoot "bin\x64\$name")                # older layout
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $c) {
+              # Last resort: any x64 copy under bin, newest SDK first.
+              $c = Get-ChildItem "$sdkRoot\bin" -Recurse -Filter $name -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Directory.Name -eq 'x64' } |
+                     Sort-Object FullName -Descending | Select-Object -First 1 |
+                     ForEach-Object { $_.FullName }
+            }
+            if (-not $c) { throw "$name not found for x64 under $sdkRoot\bin" }
+            return $c
+          }
+
+          $makeappx = Find-SdkTool 'makeappx.exe'
+          echo "MAKEAPPX=$makeappx" >> $env:GITHUB_ENV
+          $signtool = Find-SdkTool 'signtool.exe'
+          echo "SIGNTOOL=$signtool" >> $env:GITHUB_ENV
+          Write-Host "makeappx: $makeappx"
+          Write-Host "signtool: $signtool"
+
+          # --- Find dumpbin (VS toolset) ---
+          #
+          # Ask vswhere rather than globbing "Microsoft Visual Studio\2022":
+          # this image has VS 18 under "Microsoft Visual Studio\18\Enterprise",
+          # so a hardcoded year found nothing. Hostx64\x64 in the path is what
+          # makes it the x64 host tool rather than the arm64 or x86 one.
+          $dumpbin = $null
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC') -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                           Where-Object { $_.Directory.Name -eq 'x64' -and $_.Directory.Parent.Name -eq 'Hostx64' } |
+                           Sort-Object FullName -Descending | Select-Object -First 1 |
+                           ForEach-Object { $_.FullName }
+            }
+          }
+          if (-not $dumpbin) {
+            # Fall back to any VS install, any year, still requiring the x64 host.
+            foreach ($base in @("C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Microsoft Visual Studio")) {
+              if ($dumpbin) { break }
+              if (-not (Test-Path -LiteralPath $base)) { continue }
+              $dumpbin = Get-ChildItem $base -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                           Where-Object { $_.Directory.Name -eq 'x64' -and $_.Directory.Parent.Name -eq 'Hostx64' } |
+                           Sort-Object FullName -Descending | Select-Object -First 1 |
+                           ForEach-Object { $_.FullName }
+            }
+          }
+          if (-not $dumpbin) { throw "dumpbin.exe (Hostx64\x64) not found under any Visual Studio install" }
+          echo "DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
+          Write-Host "dumpbin: $dumpbin"
+
+      - name: Discover Store CRT libs and bundled runtime DLLs
+        shell: pwsh
+        # The exe must bind to the MSVC Store CRT (VCRUNTIME140_APP.dll and
+        # friends) and the AppContainer must find those DLLs beside the package.
+        # Every path is resolved here, and a missing one fails with a
+        # ::error:: annotation, which is readable through the check-run API.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Fail([string]$msg) { Write-Host "::error::$msg"; throw $msg }
+          $sdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) { Fail "vswhere.exe not found at $vswhere" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { Fail "no Visual Studio install with VC tools" }
+
+          $msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+          $toolset = Get-ChildItem -LiteralPath $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $toolset) { Fail "no MSVC toolset under $msvcRoot" }
+          $storeLib = Join-Path $toolset.FullName 'lib\x64\store'
+          if (-not (Test-Path -LiteralPath $storeLib)) { Fail "MSVC Store lib dir missing: $storeLib" }
+          $storeLibs = @(Get-ChildItem -LiteralPath $storeLib -Filter '*.lib' | ForEach-Object { $_.Name })
+          Write-Host "store lib dir: $storeLib"
+          Write-Host "store libs: $($storeLibs -join ', ')"
+          foreach ($need in @('vcruntime.lib', 'msvcrt.lib')) {
+            if ($storeLibs -notcontains $need) { Fail "store CRT lib dir lacks $need (has: $($storeLibs -join ', '))" }
+          }
+          "VC_STORE_LIB=$storeLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # Store-CRT redistributables. The x64 onecore copies are the *_APP
+          # builds; a desktop copy would not match the imports we are binding to.
+          $rtDir = Join-Path $env:GITHUB_WORKSPACE 'runtime-dlls'
+          if (Test-Path -LiteralPath $rtDir) { Remove-Item -LiteralPath $rtDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $rtDir -Force | Out-Null
+          $wanted = @('vcruntime140_app.dll', 'vcruntime140_1_app.dll', 'msvcp140_app.dll')
+          $found = @{}
+          # 1) The VS redist tree, if this toolset ships the *_APP builds there.
+          $redistRoot = Join-Path $vsPath 'VC\Redist\MSVC'
+          foreach ($dll in $wanted) {
+            $hits = @(Get-ChildItem -LiteralPath $redistRoot -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch '\\x86\\' })
+            if ($hits.Count -gt 0) {
+              $found[$dll] = ($hits | Sort-Object @{ Expression = { if ($_.FullName -match 'onecore') { 0 } else { 1 } } }, FullName | Select-Object -First 1).FullName
+            }
+          }
+          # 2) The UWP VCLibs package in the Windows SDK. It is a zip-format .appx
+          #    that carries the *_APP runtime DLLs for Store/AppContainer apps.
+          $missing = @($wanted | Where-Object { -not $found.ContainsKey($_) })
+          if ($missing.Count -gt 0) {
+            $srcDirs = @()
+            # 2) The UWP VCLibs appx in the Windows SDK ExtensionSDKs (not on every image).
+            $ext = Join-Path $sdkRoot 'ExtensionSDKs'
+            if (Test-Path -LiteralPath $ext) {
+              $vclibs = @(Get-ChildItem -LiteralPath $ext -Recurse -Filter 'Microsoft.VCLibs.x64.14.00.appx' -ErrorAction SilentlyContinue |
+                          Where-Object { $_.FullName -notmatch 'Desktop' })
+              if ($vclibs.Count -gt 0) {
+                $pkg = $vclibs | Sort-Object @{ Expression = { if ($_.FullName -match '\\Retail\\') { 0 } else { 1 } } }, FullName | Select-Object -First 1
+                $zip = Join-Path $env:RUNNER_TEMP 'vclibs-x64.zip'
+                $x = Join-Path $env:RUNNER_TEMP 'vclibs-x64'
+                if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Recurse -Force }
+                Copy-Item -LiteralPath $pkg.FullName -Destination $zip -Force
+                Expand-Archive -LiteralPath $zip -DestinationPath $x -Force
+                $srcDirs += $x
+                Write-Host "::notice::VCLibs appx source: $($pkg.FullName)"
+              }
+            }
+            # 3) The Store VCLibs framework package installed on the image.
+            $fw = @(Get-AppxPackage -AllUsers -Name 'Microsoft.VCLibs.140.00*' -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Architecture -eq 'X64' })
+            foreach ($p in $fw) {
+              Write-Host "::notice::VCLibs framework package: $($p.PackageFullName) at $($p.InstallLocation)"
+              $srcDirs += $p.InstallLocation
+            }
+            # Bounded diagnostic of where vcruntime140 DLLs actually sit on this image.
+            $cand = @(Get-ChildItem -LiteralPath @('C:\Program Files (x86)', 'C:\Program Files') -Recurse -Filter 'vcruntime140*.dll' -ErrorAction SilentlyContinue |
+                      Select-Object -First 40 | ForEach-Object { $_.FullName })
+            Write-Host "::notice::vcruntime140 candidates on image: $($cand -join '; ')"
+
+            foreach ($dll in @($missing)) {
+              $h = $null
+              foreach ($d in $srcDirs) {
+                $h = Get-ChildItem -LiteralPath $d -Recurse -Filter $dll -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($h) { break }
+              }
+              if (-not $h) { Fail "$dll not found in any source (sources: $($srcDirs -join '; '))" }
+              $found[$dll] = $h.FullName
+            }
+          }
+          foreach ($dll in $wanted) {
+            Copy-Item -LiteralPath $found[$dll] -Destination $rtDir
+            Write-Host "bundled $dll <- $($found[$dll])"
+          }
+
+          # The exe imports D3DCOMPILER_47.dll: rsx_d3d12_backend.c calls
+          # D3DCompile at run time. Bundle the SDK redistributable so it resolves
+          # inside the package rather than on the console.
+          $d3dc = Join-Path $sdkRoot 'Redist\D3D\x64\d3dcompiler_47.dll'
+          if (-not (Test-Path -LiteralPath $d3dc)) { Fail "d3dcompiler_47.dll not found at $d3dc" }
+          Copy-Item -LiteralPath $d3dc -Destination $rtDir
+          Write-Host "bundled d3dcompiler_47.dll <- $d3dc"
+
+          "RUNTIME_DLL_DIR=$rtDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem -LiteralPath $rtDir | ForEach-Object { Write-Host ("  runtime dll: {0}  {1} bytes" -f $_.Name, $_.Length) }
+
+      - name: Configure CMake (WindowsStore / clang-cl)
+        shell: pwsh
+        run: |
+          # Build the argument list once and splat it: a backtick continuation
+          # with a trailing space (or with `$env:` interpolation on the line
+          # before the backtick) silently passes the literal "$env:SDK_VERSION"
+          # through to CMake, which is how the first run ended up looking for
+          # UnionMetadata/$env:SDK_VERSION/Windows.winmd.
+          if (-not $env:SDK_VERSION) { throw 'SDK_VERSION was not set by the Discover step' }
+          if (-not $env:CPPWINRT_ROOT) { throw 'CPPWINRT_ROOT was not set by the C++/WinRT step' }
+          if (-not $env:VC_STORE_LIB) { throw 'VC_STORE_LIB was not set by the Store CRT step' }
+          Write-Host "CMAKE_SYSTEM_VERSION=$env:SDK_VERSION  CPPWINRT_ROOT=$env:CPPWINRT_ROOT"
+
+          $cmakeArgs = @(
+            '-S', 'xbox',
+            '-B', 'build',
+            '-G', 'Ninja',
+            '-DCMAKE_C_COMPILER=clang-cl',
+            '-DCMAKE_CXX_COMPILER=clang-cl',
+            '-DCMAKE_SYSTEM_NAME=WindowsStore',
+            "-DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION",
+            '-DCMAKE_PREFIX_PATH=C:/Program Files (x86)/Windows Kits/10',
+            "-DPS3RECOMP_DIR=$PWD/ps3recomp",
+            "-DRECOMP_DIR=$PWD/xbox/ci_stub_recomp",
+            "-DSPU_DIR=$PWD/project/spu",
+            '-DPORT_ENABLE_SPU=OFF',
+            # Store CRT lib dir, searched before the desktop one (see project/CMakeLists.txt).
+            "-DPS3RECOMP_VC_STORE_LIBDIR=$env:VC_STORE_LIB",
+            # UWP umbrella instead of the desktop kernel32/user32/... defaults.
+            '-DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib',
+            '-DCMAKE_CXX_STANDARD_LIBRARIES=WindowsApp.lib',
+            "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT",
+            '-DCMAKE_BUILD_TYPE=Release'
+          )
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
+
+      - name: Build (compile + link)
+        shell: bash
+        run: |
+          set -o pipefail
+          # -k 0 (keep going) surfaces EVERY failing translation unit in one
+          # run. Without it Ninja stops at the first error and each CI round
+          # reveals one more file, which is how a 40-error port costs 40 runs.
+          cmake --build build --config Release -- -k 0 2>&1 | tee build-output.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "build\project\DemonsSoulsRecomp.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Executable not found at $exe"
+          }
+          $size = (Get-Item $exe).Length
+          Write-Host "Executable built: $exe ($size bytes)"
+
+      - name: Package .msix (makeappx)
+        shell: pwsh
+        # Make the step's own output readable when it fails: the run log is not
+        # reachable from the tooling that triages this build, so the text is
+        # written to makeappx.log (uploaded with the artifacts and quoted by
+        # the reporter) before anything throws.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          trap {
+            $m = "STEP FAILED: $($_.Exception.Message)"
+            Write-Host $m
+            $m | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'makeappx.log') -Append -Encoding utf8
+            exit 1
+          }
+          # $PWD is a PathInfo in PowerShell, not a string: "$PWD\package"
+          # stringifies to the DISPLAY form (which on some hosts and paths is
+          # not a usable filesystem path). $env:GITHUB_WORKSPACE is the real
+          # absolute directory, and every path below is built from it.
+          $root  = $env:GITHUB_WORKSPACE
+          $stage = Join-Path $root 'package'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          # Fail loudly and specifically, rather than at some later step.
+          $exe = Join-Path $root 'build\project\DemonsSoulsRecomp.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "built exe missing: $exe" }
+          Copy-Item -LiteralPath $exe -Destination $stage
+
+          # Store-CRT and D3D runtime DLLs go in the package root, so the
+          # AppContainer loader finds them beside the exe. Nothing depends on
+          # VCLibs or a desktop CRT being present on the console.
+          $rtDir = $env:RUNTIME_DLL_DIR
+          if (-not $rtDir -or -not (Test-Path -LiteralPath $rtDir)) { throw "runtime DLL dir missing: '$rtDir'" }
+          Get-ChildItem -LiteralPath $rtDir -Filter '*.dll' | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stage }
+
+          # In-place upgrade: Xbox replaces an installed package (keeping
+          # LocalState -- saves, settings, boot log) only when the new Version
+          # is strictly HIGHER. A hardcoded 0.1.0.0 makes every sideload a
+          # downgrade attempt, which is rejected. Stamp the CI run number into
+          # the revision quad.
+          #
+          # makeappx rejects leading zeros in any version quad, so the value is
+          # decimal and unpadded -- unlike the zero-padded git tag.
+          $rev = [int]$env:GITHUB_RUN_NUMBER
+          if ($rev -gt 65535) { $rev = 65535 }   # Version quads are 16-bit
+          $ver = "0.1.$rev.0"
+          $mfSrc = Join-Path $root 'xbox\Package.appxmanifest'
+          $mfXml = Get-Content -LiteralPath $mfSrc -Raw
+          $mfXml = [regex]::Replace($mfXml, '(?<=<Identity[^>]*?Version=")[^"]+', $ver)
+          Set-Content -LiteralPath (Join-Path $stage 'AppxManifest.xml') -Value $mfXml -Encoding utf8
+          Write-Host "AppxManifest Version stamped: $ver (from run $($env:GITHUB_RUN_NUMBER))"
+          "PKG_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # (the manifest above was written straight to AppxManifest.xml:
+          # makeappx requires that exact name at the package root, while the
+          # repo keeps it under the MSBuild name Package.appxmanifest)
+          Copy-Item -LiteralPath (Join-Path $root 'xbox\Assets') -Destination $stage -Recurse
+
+          Write-Host "--- staged package contents ---"
+          Get-ChildItem $stage -Recurse | ForEach-Object {
+            Write-Host ("  {0}  {1}" -f $_.FullName.Substring($stage.Length + 1), $_.Length)
+          }
+
+          # Verb is "pack". Capture BOTH streams: makeappx writes manifest
+          # schema complaints to stdout and hard errors to stderr, and an
+          # uncaught throw() would leave only "exit code 1" in the annotation.
+          # $LASTEXITCODE is only set by the last NATIVE command. Piping the
+          # call through ForEach-Object makes $LASTEXITCODE the pipeline's, not
+          # makeappx's, which is how a successful or failing pack both ended up
+          # as an unexplained "exit code 1". Redirect to a file first, then read
+          # it: no pipeline touches the native exit code.
+          $log = Join-Path $root 'makeappx.log'
+          $msix = Join-Path $root 'DemonSoulsXbox.msix'
+          # Not  *> $log  on the call: pwsh sets StandardOutputEncoding on the
+          # process only when output is redirected, and with a native command
+          # that combination throws "StandardOutputEncoding is only supported
+          # when standard output is redirected" before makeappx ever runs.
+          # Start-Process takes the redirection targets explicitly.
+          $p = Start-Process -FilePath $env:MAKEAPPX -NoNewWindow -Wait -PassThru `
+                 -ArgumentList @('pack', '/d', "`"$stage`"", '/o', '/p', "`"$msix`"") `
+                 -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          $code = $p.ExitCode
+          foreach ($f in @($log, "$log.err")) {
+            if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f | ForEach-Object { Write-Host $_ } }
+          }
+          if ($code -ne 0) {
+            $text = (@($log, "$log.err") | Where-Object { Test-Path -LiteralPath $_ } |
+                      ForEach-Object { Get-Content -LiteralPath $_ -Raw }) -join "`n"
+            throw "makeappx failed with exit code $code`n$text"
+          }
+          Write-Host "Package created: $msix ($((Get-Item -LiteralPath $msix).Length) bytes)"
+
+      - name: Sign package (signtool + self-signed .pfx)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          trap {
+            $m = "STEP FAILED: $($_.Exception.Message)"
+            Write-Host $m
+            $m | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'sign.log') -Append -Encoding utf8
+            exit 1
+          }
+          $root = $env:GITHUB_WORKSPACE
+          $msix = Join-Path $root 'DemonSoulsXbox.msix'
+
+          # STABLE identity, not a fresh certificate per run.
+          #
+          # Xbox only upgrades an installed package IN PLACE (keeping
+          # LocalState: saves, settings, the boot log) when the new package is
+          # signed by the same certificate AND its Version is higher. A
+          # New-SelfSignedCertificate generating a new key on every run gives a
+          # different publisher identity each time, so every install looked like
+          # a different app and a sideload would wipe progress.
+          #
+          # Order: GitHub Secret (XBOX_CERT_PFX_BASE64 + XBOX_CERT_PASSWORD) if
+          # set, else the one committed Dev Mode test certificate. That one is
+          # intentionally public -- it exists so CI and a first sideload agree on
+          # an identity; it grants nothing beyond signing a Dev Mode package.
+          $pfx = Join-Path $root 'xbox\signing\dev-signing.pfx'
+          $pfxPassword = 'demon-souls-uwp'
+          if ($env:XBOX_CERT_PFX_BASE64) {
+            $pfx = Join-Path $root 'xbox-secret.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:XBOX_CERT_PFX_BASE64))
+            if ($env:XBOX_CERT_PASSWORD) { $pfxPassword = $env:XBOX_CERT_PASSWORD }
+            Write-Host "signing with the XBOX_CERT_PFX_BASE64 secret"
+          } else {
+            Write-Host "signing with the committed Dev Mode test certificate"
+          }
+          if (-not (Test-Path -LiteralPath $pfx)) { throw "signing certificate missing: $pfx" }
+
+          # The subject must equal Identity.Publisher byte-for-byte or signtool
+          # refuses the package. Read it from the PFX rather than trusting it.
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $pfx, $pfxPassword, 'Exportable,EphemeralKeySet')
+          Write-Host "certificate subject: $($cert.Subject)  sha256: $($cert.Thumbprint)"
+          if ($cert.Subject -ne 'CN=DemonSoulsXbox') {
+            throw "certificate subject '$($cert.Subject)' does not match Identity.Publisher 'CN=DemonSoulsXbox'"
+          }
+
+          # /fd sha256 sets the file digest, /td sha256 the timestamp digest;
+          # both are required together for an SHA-256 timestamp. Sign without a
+          # timestamping server first: this is a sideloaded Dev Mode package and
+          # a network hiccup should not fail the build.
+          $log = Join-Path $root 'sign.log'
+          # No /td here: /td sets the TIMESTAMP digest and signtool exits 1 if
+          # it is given without a /tr timestamp server. /fd sha256 alone is the
+          # file digest, which is all a self-signed Dev Mode package needs.
+          # (Adding /tr <url> would also make the build depend on a network
+          # round-trip to a timestamp authority, which kept runs red.)
+          $p = Start-Process -FilePath $env:SIGNTOOL -NoNewWindow -Wait -PassThru `
+                 -ArgumentList @('sign', '/v', '/f', "`"$pfx`"", '/p', $pfxPassword,
+                                 '/fd', 'sha256', "`"$msix`"") `
+                 -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+          foreach ($f in @("$log.out", "$log.err")) {
+            if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f | ForEach-Object { Write-Host $_ } }
+          }
+          if ($p.ExitCode -ne 0) { throw "signtool sign failed with exit code $($p.ExitCode)" }
+
+          # Evidence that the signature is PRESENT (no trust anchor needed):
+          # an unsigned .msix has an empty certificate table, and Get-Authenticode
+          # Signature reports that directly. verify /pa would additionally demand
+          # a trusted chain, which a self-signed cert has none of by definition --
+          # a sideloaded Dev Mode package installs the .cer to trust it.
+          $sig = Get-AuthenticodeSignature -LiteralPath $msix
+          Write-Host "signature: status=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
+          if (-not $sig.SignerCertificate) { throw "msix has no signature after signtool sign" }
+          if ($sig.SignerCertificate.Subject -ne 'CN=DemonSoulsXbox') {
+            throw "signer subject '$($sig.SignerCertificate.Subject)' does not match Identity.Publisher 'CN=DemonSoulsXbox'"
+          }
+          Write-Host "Package signed: $msix ($((Get-Item -LiteralPath $msix).Length) bytes)"
+
+      - name: PE Import Audit (dumpbin /imports)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          trap {
+            $m = "STEP FAILED: $($_.Exception.Message)"
+            Write-Host $m
+            $m | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'sign.log') -Append -Encoding utf8
+            exit 1
+          }
+          Write-Host "DUMPBIN=$env:DUMPBIN"
+          if (-not $env:DUMPBIN) { throw "DUMPBIN is not set (the Discover step did not resolve it)" }
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'build\project\DemonsSoulsRecomp.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "exe missing: $exe" }
+
+          $p = Start-Process -FilePath $env:DUMPBIN -NoNewWindow -Wait -PassThru `
+                 -ArgumentList @('/imports', "`"$exe`"") `
+                 -RedirectStandardOutput (Join-Path $env:GITHUB_WORKSPACE 'imports.txt') `
+                 -RedirectStandardError  (Join-Path $env:GITHUB_WORKSPACE 'imports.err')
+          $importText = Get-Content (Join-Path $env:GITHUB_WORKSPACE 'imports.txt') -Raw
+          if (-not $importText) { $importText = '' }
+          Write-Host $importText
+          if ($p.ExitCode -ne 0) { throw "dumpbin exited $($p.ExitCode)" }
+
+          # A PASS has to mean "the imports were actually inspected". If dumpbin
+          # produced no import table -- wrong file, truncated object, a tool from
+          # the wrong architecture -- an empty string matches no forbidden name
+          # and the audit would happily report success.
+          #
+          # Require the two markers dumpbin prints for a parseable PE, and note
+          # what they really are: it emits  "Section contains the following
+          # imports:"  above the table and then  DLL Name:  per imported module.
+          # ('Import Address Table' appears in the per-DLL detail listing, not in
+          # every dumpbin build, so it is not a safe gate on its own.)
+          $importFile = Join-Path $env:GITHUB_WORKSPACE 'imports.txt'
+          if ((Test-Path -LiteralPath $importFile) -and (Get-Item $importFile).Length -gt 0) {
+            Write-Host ("imports.txt is {0} bytes" -f (Get-Item $importFile).Length)
+          } else {
+            # dumpbin writes its table to stdout, but an x64 dumpbin invoked on a
+            # file it cannot open returns 0 with the complaint on stderr.
+            $errFile = Join-Path $env:GITHUB_WORKSPACE 'imports.err'
+            $errText = if (Test-Path -LiteralPath $errFile) { Get-Content $errFile -Raw } else { '' }
+            throw "import audit inconclusive: dumpbin wrote no stdout (stderr: $errText)"
+          }
+
+          # Recognise a real import listing without depending on one exact
+          # wording: dumpbin's per-module lines carry "DLL Name:" in most SDK
+          # builds, and the table header says "Section contains the following
+          # imports". Either one, together with at least one .dll reference, is
+          # a parseable listing; anything else is inconclusive rather than clean.
+          $hasTable = ($importText -match 'Section contains the following imports') -or
+                      ($importText -match 'DLL Name')
+          $hasDlls = $importText -match '(?i)\.dll'
+          if (-not ($hasTable -and $hasDlls)) {
+            Write-Host "--- imports.txt (first 60 lines) ---"
+            Get-Content $importFile -TotalCount 60 | ForEach-Object { Write-Host $_ }
+            throw ("import audit inconclusive: table=$hasTable dllRefs=$hasDlls; cannot certify the import list")
+          }
+
+          $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
+          $violations = @()
+          foreach ($dll in $forbidden) {
+            if ($importText -match "(?i)\b${dll}(\.dll)?\b") {
+              $violations += $dll
+            }
+          }
+          if ($violations.Count -gt 0) {
+            throw "Forbidden DLLs imported: $($violations -join ', ')"
+          }
+
+          # Record which AppContainer DLLs the port does rely on, so the audit
+          # output is evidence rather than a bare PASS.
+          $expected = @('WindowsApp', 'xinputuap', 'xaudio2', 'bcrypt', 'mfplat', 'mfuuid', 'ws2_32')
+          $found = @($expected | Where-Object { $importText -match "(?i)\b$($_)(\.dll)?\b" })
+          Write-Host "AppContainer imports present: $($found -join ', ')"
+          Write-Host "PE import audit: PASS (zero forbidden DLLs: user32, gdi32, dbghelp, winmm, avrt, xinput1_4, ntdll)"
+
+      - name: Xbox dumpbin gate (no desktop CRT or kernel32 import)
+        shell: pwsh
+        # The same audit a developer runs locally: fails on a desktop
+        # VCRUNTIME140(_1).dll, a desktop KERNEL32.dll, or a missing
+        # VCRUNTIME140_APP.dll, and on an import listing it cannot parse.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $imports = Join-Path $env:GITHUB_WORKSPACE 'imports.txt'
+          if (-not (Test-Path -LiteralPath $imports)) { Write-Host "::error::imports.txt missing"; exit 1 }
+          $audit = Join-Path $env:GITHUB_WORKSPACE 'scripts\xbox_preflight_audit.py'
+          # Native stderr is the audit's report; read the exit code, do not let PowerShell throw on it.
+          $ErrorActionPreference = 'Continue'
+          $out = & python $audit --dumpbin $imports 2>&1
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          $out | ForEach-Object { Write-Host $_ }
+          $out | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'dumpbin-audit.log') -Encoding utf8
+          if ($code -ne 0) {
+            foreach ($line in $out) { Write-Host "::error::$line" }
+            exit 1
+          }
+          # Evidence for hardware triage: the exe's imported modules, on every run.
+          $dlls = @(Get-Content -LiteralPath $imports | ForEach-Object {
+                      if ($_ -match '^\s+([A-Za-z0-9_\-\.]+\.dll)\s*$') { $Matches[1] } } | Sort-Object -Unique)
+          Write-Host "::notice::exe imports $($dlls.Count) modules: $($dlls -join ', ')"
+
+      - name: Upload release package (signed .msix + certificate only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uwp-release
+          path: |
+            DemonSoulsXbox.msix
+            xbox/signing/DemonSoulsXbox.cer
+          if-no-files-found: ignore
+
+      - name: Upload diagnostics (exe, logs, imports, audit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uwp-diagnostics
+          path: |
+            build/project/DemonsSoulsRecomp.exe
+            build-output.log
+            makeappx.log
+            makeappx.log.err
+            sign.log
+            imports.txt
+            imports.err
+            dumpbin-audit.log
+          if-no-files-found: ignore
+
+      - name: Surface build errors (if failed)
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            let logText = '';
+            // Packaging runs after this step, so on a makeappx failure the
+            // build log is green and makeappx.log is the one worth reading.
+            // Prefer whichever actually exists rather than assuming the build.
+            for (const cand of ['dumpbin-audit.log', 'sign.log', 'makeappx.log', 'build-output.log']) {
+              try { logText = fs.readFileSync(cand, 'utf8'); break; } catch (e) {}
+            }
+            if (!logText) {
+              // Neither log exists: the run failed in an earlier step (C++/WinRT
+              // fetch, LLVM setup, SDK discovery, CMake configure). Say so
+              // explicitly instead of failing with nothing to look at: the
+              // auto-created issue is the only channel we can read from here.
+              const body = `## Failure before the build step\n\n` +
+                `Neither \`build-output.log\` nor \`makeappx.log\` exists, so the run failed in an earlier step: ` +
+                `C++/WinRT fetch, LLVM setup, SDK discovery or CMake configure.\n\n` +
+                `---\n_Auto-created by UWP Build CI on run ${context.runId} (commit ${context.sha})_`;
+              const title = `CI Failure (pre-build) - Run ${context.runId}`;
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body
+              });
+              core.info('Created pre-build failure issue');
+              return;
+            }
+            // Collect every diagnostic, de-duplicated. The old version kept
+            // only the last 80 lines, and with a few hundred TUs that is a
+            // fraction of one file's errors. Quiet the warnings down to a count
+            // so the real errors fit in an issue body.
+            const lines = logText.split('\n');
+            const isErr = (l) =>
+              /error[: ]|error C[0-9]|error LNK|fatal error|FAILED:|undefined (reference|symbol)|cannot open|no such file/i.test(l);
+            const isWarn = (l) => /warning[: ]|warning C[0-9]|note:/i.test(l);
+
+            const seen = new Set();
+            const errs = [];
+            let warnCount = 0;
+            for (const raw of lines) {
+              const l = raw.replace(/\r$/, '');
+              if (isErr(l)) {
+                // Strip the absolute path prefix so lines are shorter and
+                // identical failures in different checkouts dedupe together.
+                const k = l.replace(/^.*?[\\\\/]DemonSoulsXbox[\\\\/]/, '');
+                if (!seen.has(k)) { seen.add(k); errs.push(k); }
+              } else if (isWarn(l)) warnCount++;
+            }
+            const CAP = 120;
+            const shown = errs.slice(0, CAP);
+            const more = errs.length > CAP ? `\n... and ${errs.length - CAP} more unique error line(s)` : '';
+            const tail = lines.slice(-60).join('\n');
+            const body = `## Build errors (${errs.length} unique lines, ${warnCount} warning lines)\n\n\`\`\`\n${shown.join('\n')}${more}\n\`\`\`\n\n## Last 60 lines\n\n\`\`\`\n${tail}\n\`\`\`\n\n---\n_Auto-created by UWP Build CI on run ${context.runId} (commit ${context.sha})_`;
+            const title = `CI Build Failure - Run ${context.runId}`;
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body
+            });
+            core.info('Issue created with build errors');

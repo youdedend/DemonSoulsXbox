@@ -1,0 +1,2287 @@
+/* spu_workload.c — SPU workload / task dispatch registry (see spu_workload.h).
+ *
+ * Maps a registered SPU image (by FNV-1a-64 content fingerprint) to its
+ * pre-lifted native entry, loads the image into a 256 KB local store, and runs
+ * it with the SPURS task ABI. cellSpurs's AddWorkload/CreateTask call
+ * spu_workload_dispatch(); the registry is populated by the title's lifted set.
+ */
+/* The pooled task threads (fix 126, POSIX) read their own stack bounds through
+ * pthread_getattr_np, which glibc declares only under _GNU_SOURCE, set before the
+ * first system header. The runtime target defines it already; a program that
+ * builds this file alone (test_spu_workload_masked) does not. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
+#include "spu_workload.h"
+#include "../../libs/spurs/spurs_taskset.h"
+#include "spu_lifted_job.h"   /* spu_run_lifted_job */
+#include "../ps3_log.h"      /* ps3_log_verbose */
+static int s_log_hot[5];   /* per-site caps (ps3_log_hot, NOTES fix 130) */
+#include <stdio.h>
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ps3emu/log_first.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <errno.h>
+#include <sys/mman.h>   /* madvise: a pooled task thread's deep stack (fix 126) */
+#include "../platform/win32_compat.h"   /* LONG, InterlockedExchange, Sleep */
+#endif
+#include "ps3emu/thread_name.h"
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: a busy span per async SPU task */
+
+static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+                                     uint32_t owner_ea);   /* below */
+
+/* Set by the MFC DMA engine (spu_dma.h) when the cri task (image 22) issues a
+ * real video-payload GET (>256B from a non-context EA) = it actually decoded,
+ * as opposed to the 64-byte context handshake DMAs. The dispatcher's
+ * YDKJ_CRI_RESUME poll-loop watches this to know real work arrived. */
+int g_cri_video_dma = 0;
+
+/* ---- fingerprint ------------------------------------------------------- */
+
+uint64_t spu_workload_fingerprint(const void* data, size_t n)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    uint64_t h = 1469598103934665603ULL;          /* FNV offset basis */
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;                     /* FNV prime */
+    }
+    return h;
+}
+
+/* ---- registry ---------------------------------------------------------- */
+
+#ifndef SPU_WORKLOAD_MAX
+#define SPU_WORKLOAD_MAX 256
+#endif
+
+typedef struct {
+    uint64_t            fp;
+    spu_lifted_entry_fn fn;
+    int                 image_id;
+    const char*         name;
+    /* Masked registrations only (var_len != 0): the image is `size` bytes and
+     * its fingerprint takes [var_off, var_off + var_len) as zero. */
+    uint32_t            size, var_off, var_len;
+} spu_workload_entry;
+
+static spu_workload_entry s_registry[SPU_WORKLOAD_MAX];
+static unsigned           s_registry_count = 0;
+
+void spu_workload_register_img(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                               int image_id, const char* name)
+{
+    if (!fn) return;
+    for (unsigned i = 0; i < s_registry_count; i++) {
+        if (s_registry[i].fp == fingerprint) {     /* idempotent on fingerprint */
+            s_registry[i].fn       = fn;
+            s_registry[i].image_id = image_id;
+            s_registry[i].name     = name;
+            return;
+        }
+    }
+    if (s_registry_count >= SPU_WORKLOAD_MAX) {
+        fprintf(stderr, "[spu_workload] registry full (%u); dropping '%s'\n",
+                SPU_WORKLOAD_MAX, name ? name : "?");
+        return;
+    }
+    s_registry[s_registry_count].fp       = fingerprint;
+    s_registry[s_registry_count].fn       = fn;
+    s_registry[s_registry_count].image_id = image_id;
+    s_registry[s_registry_count].name     = name;
+    s_registry_count++;
+}
+
+void spu_workload_register(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                           const char* name)
+{
+    spu_workload_register_img(fingerprint, fn, 0, name);
+}
+
+spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
+{
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fingerprint)
+            return s_registry[i].fn;
+    return NULL;
+}
+
+spu_lifted_entry_fn spu_workload_find_img(uint64_t fingerprint, int* image_id_out)
+{
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fingerprint) {
+            if (image_id_out) *image_id_out = s_registry[i].image_id;
+            return s_registry[i].fn;
+        }
+    if (image_id_out) *image_id_out = 0;
+    return NULL;
+}
+
+void spu_workload_register_img_masked(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                                      int image_id, const char* name,
+                                      uint32_t size, uint32_t var_off,
+                                      uint32_t var_len)
+{
+    if (!fn || !size || !var_len || var_off > size || var_len > size - var_off) {
+        fprintf(stderr, "[spu_workload] bad masked registration '%s' "
+                        "(size 0x%X, area 0x%X+0x%X)\n",
+                name ? name : "?", size, var_off, var_len);
+        return;
+    }
+    spu_workload_register_img(fingerprint, fn, image_id, name);
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fingerprint) {
+            s_registry[i].size    = size;
+            s_registry[i].var_off = var_off;
+            s_registry[i].var_len = var_len;
+            return;
+        }
+}
+
+spu_lifted_entry_fn spu_workload_find_img_masked(const void* data, size_t n,
+                                                 uint64_t* fp_out,
+                                                 int* image_id_out)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    for (unsigned i = 0; i < s_registry_count; i++) {
+        const spu_workload_entry* e = &s_registry[i];
+        if (!e->var_len || e->size != n) continue;
+        /* spu_workload_fingerprint() with the variable area read as zero. */
+        uint64_t h = 1469598103934665603ULL;
+        for (size_t k = 0; k < n; k++) {
+            const uint8_t b = (k - e->var_off < e->var_len) ? 0 : p[k];
+            h ^= b;
+            h *= 1099511628211ULL;
+        }
+        if (h != e->fp) continue;
+        if (fp_out) *fp_out = h;
+        if (image_id_out) *image_id_out = e->image_id;
+        return e->fn;
+    }
+    if (image_id_out) *image_id_out = 0;
+    return NULL;
+}
+
+unsigned spu_workload_count(void) { return s_registry_count; }
+
+/* ---- SPU ELF loader (32-bit big-endian) -------------------------------- */
+
+static uint16_t rd_be16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static uint32_t rd_be32(const uint8_t* p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+}
+
+/* Validate every load segment before writing any byte of local store. */
+static int spu_elf_headers_valid(const uint8_t* image, size_t available)
+{
+    if (!image || available < 0x34 || memcmp(image, "\177ELF", 4) ||
+        image[4] != 1 || image[5] != 2) return 0;
+    const uint32_t entry = rd_be32(image + 0x18);
+    const uint32_t off = rd_be32(image + 0x1C);
+    const uint16_t stride = rd_be16(image + 0x2A), count = rd_be16(image + 0x2C);
+    if (entry >= SPU_LS_SIZE || (entry & 3) || !count || stride < 0x20 ||
+        off < 0x34 || (uint64_t)off + (uint64_t)count * stride > available) return 0;
+    int loaded = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t* ph = image + off + (size_t)i * stride;
+        if (rd_be32(ph) != 1) continue;
+        const uint32_t file = rd_be32(ph + 4), addr = rd_be32(ph + 8);
+        const uint32_t filesz = rd_be32(ph + 0x10), memsz = rd_be32(ph + 0x14);
+        if (filesz > memsz || (uint64_t)addr + memsz > SPU_LS_SIZE ||
+            (uint64_t)file + filesz > available) return 0;
+        loaded |= memsz != 0;
+    }
+    return loaded;
+}
+
+int spu_elf_load_to_ls(const uint8_t* image, size_t image_size, uint8_t* ls, uint32_t* entry_out)
+{
+    if (!ls || !spu_elf_headers_valid(image, image_size)) return 0;
+    const uint32_t off = rd_be32(image + 0x1C);
+    const uint16_t stride = rd_be16(image + 0x2A), count = rd_be16(image + 0x2C);
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t* ph = image + off + (size_t)i * stride;
+        if (rd_be32(ph) != 1) continue;
+        const uint32_t file = rd_be32(ph + 4), addr = rd_be32(ph + 8);
+        const uint32_t filesz = rd_be32(ph + 0x10), memsz = rd_be32(ph + 0x14);
+        if (filesz) memcpy(ls + addr, image + file, filesz);
+        if (memsz > filesz) memset(ls + addr + filesz, 0, memsz - filesz);
+    }
+    if (entry_out) *entry_out = rd_be32(image + 0x18);
+    return 1;
+}
+
+size_t spu_elf_image_size(const uint8_t* image, size_t max_avail)
+{
+    if (!spu_elf_headers_valid(image, max_avail)) return 0;
+    const uint32_t phoff = rd_be32(image + 0x1C), shoff = rd_be32(image + 0x20);
+    const uint16_t phstride = rd_be16(image + 0x2A), phnum = rd_be16(image + 0x2C);
+    const uint16_t shstride = rd_be16(image + 0x2E), shnum = rd_be16(image + 0x30);
+    uint64_t end = (uint64_t)phoff + (uint64_t)phnum * phstride;
+    if (shnum) {
+        const uint64_t table_end = (uint64_t)shoff + (uint64_t)shnum * shstride;
+        if (shstride < 0x28 || shoff < 0x34 || table_end > max_avail) return 0;
+        if (table_end > end) end = table_end;
+    }
+    for (unsigned i = 0; i < phnum; ++i) {
+        const uint8_t* ph = image + phoff + (size_t)i * phstride;
+        const uint64_t file_end = (uint64_t)rd_be32(ph + 4) + rd_be32(ph + 0x10);
+        if (file_end > max_avail) return 0;
+        if (file_end > end) end = file_end;
+    }
+    for (unsigned i = 0; i < shnum; ++i) {
+        const uint8_t* sh = image + shoff + (size_t)i * shstride;
+        if (rd_be32(sh + 4) == 8 /* SHT_NOBITS */) continue;
+        const uint64_t file_end = (uint64_t)rd_be32(sh + 0x10) + rd_be32(sh + 0x14);
+        if (file_end > max_avail) return 0;
+        if (file_end > end) end = file_end;
+    }
+    return (size_t)end;
+}
+
+/* ---- dispatch ---------------------------------------------------------- */
+
+/* Dispatch fingerprints the whole image on the calling PPU thread, one byte at
+ * a time, for every task it starts: about a millisecond per task start, and
+ * a retail title starts two or three a frame. Remember recent results by
+ * address and size, and reuse one only while a word-wise content hash --
+ * several times faster than the byte-serial fingerprint -- still matches the
+ * bytes. */
+static uint64_t spu_workload_content_hash(const uint8_t* p, size_t n)
+{
+    uint64_t h[4] = { 0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull };
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32)
+        for (int k = 0; k < 4; ++k) {
+            uint64_t w;
+            memcpy(&w, p + i + 8 * k, 8);
+            h[k] = (h[k] ^ w) * 0x100000001B3ull;
+            h[k] ^= h[k] >> 29;
+        }
+    uint64_t r = h[0] ^ (h[1] * 3) ^ (h[2] * 5) ^ (h[3] * 7) ^ n;
+    for (; i < n; ++i) r = (r ^ p[i]) * 0x100000001B3ull;
+    return r;
+}
+static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
+{
+    enum { SLOTS = 8 };
+    static struct { const uint8_t* image; size_t n; uint64_t content, fp; } s_fp[SLOTS];
+    static unsigned s_next;
+#ifdef _WIN32
+    static SRWLOCK s_fp_lock = SRWLOCK_INIT;
+#define FP_LOCK()   AcquireSRWLockExclusive(&s_fp_lock)
+#define FP_UNLOCK() ReleaseSRWLockExclusive(&s_fp_lock)
+#else
+    static pthread_mutex_t s_fp_lock = PTHREAD_MUTEX_INITIALIZER;
+#define FP_LOCK()   pthread_mutex_lock(&s_fp_lock)
+#define FP_UNLOCK() pthread_mutex_unlock(&s_fp_lock)
+#endif
+    const uint64_t content = spu_workload_content_hash(image, n);
+    FP_LOCK();
+    for (unsigned i = 0; i < SLOTS; ++i)
+        if (s_fp[i].image == image && s_fp[i].n == n && s_fp[i].content == content) {
+            const uint64_t fp = s_fp[i].fp;
+            FP_UNLOCK();
+            return fp;
+        }
+    FP_UNLOCK();
+    const uint64_t fp = spu_workload_fingerprint(image, n);
+    FP_LOCK();
+    const unsigned slot = s_next++ % SLOTS;
+    s_fp[slot].image = image; s_fp[slot].n = n; s_fp[slot].content = content; s_fp[slot].fp = fp;
+    FP_UNLOCK();
+#undef FP_LOCK
+#undef FP_UNLOCK
+    return fp;
+}
+
+
+int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
+                          uint32_t args_ea)
+{
+    if (!image || image_size == 0) return 0;
+
+    uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
+    spu_lifted_entry_fn fn = NULL;
+    int image_id = 0;
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    if (!fn) {
+        fprintf(stderr,
+            "[spu_workload] dispatch MISS fp=0x%016llX size=%u "
+            "(no lifted SPU binary registered for this image)\n",
+            (unsigned long long)fp, image_size);
+        spu_workload_report_miss("sync", fp, image_size, args_ea);
+        return 0;
+    }
+
+    /* Load the SPU ELF into a fresh local store, then run the lifted entry with
+     * the task arg in r3. 256 KB is heap-allocated (too large for the stack,
+     * and spu_run_lifted_job already builds a full spu_context on its stack). */
+    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+    if (!ls) return 0;
+
+    uint32_t entry = 0;
+    if (!spu_elf_load_to_ls(image, image_size, ls, &entry)) {
+        fprintf(stderr, "[spu_workload] dispatch fp=0x%016llX: not a valid SPU ELF\n", (unsigned long long)fp);
+        free(ls);
+        return 0;
+    }
+
+    fprintf(stderr,
+        "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
+        (unsigned long long)fp, entry, args_ea, image_id);
+
+    spu_run_lifted_job_img(fn, ls, args_ea, image_id);
+
+    free(ls);
+    return 1;
+}
+
+/* A dispatch MISS drops the program: the task, workload or job never runs,
+ * and whatever waits on it (a taskset barrier, an atomic another task spins
+ * on) waits forever with nothing pointing back here. Say so once per
+ * program as an error naming what was dropped; SPU_MISS_FATAL=1 stops the
+ * process instead, for runs that must not continue past unsupported work. */
+static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
+                                     uint32_t owner_ea)
+{
+    static uint64_t seen[64];
+    static unsigned nseen;
+    static volatile LONG lock;
+    int first = 1;
+    while (InterlockedExchange(&lock, 1)) Sleep(0);
+    for (unsigned k = 0; k < nseen; k++) if (seen[k] == fp) { first = 0; break; }
+    if (first && nseen < 64) seen[nseen++] = fp;
+    InterlockedExchange(&lock, 0);
+    const char* fatal = getenv("SPU_MISS_FATAL");
+    const int abort_on_miss = fatal && *fatal == '1';
+    if (!first && !abort_on_miss) return;
+    fprintf(stderr,
+        "[spu_workload] ERROR: %s dispatch of an SPU program with no lifted image "
+        "(fp=0x%016llX size=%u owner=0x%08X) -- the program is DROPPED and will "
+        "never run; anything waiting on it stalls. Lift and register this image "
+        "(build_spu_workloads --input). Reported once per program; SPU_MISS_FATAL=1 aborts.\n",
+        path, (unsigned long long)fp, size, owner_ea);
+    fflush(stderr);
+    if (abort_on_miss) abort();
+}
+
+/* Async dispatch: run the SPU job on its OWN host thread so the PPU caller is
+ * not blocked. SPURS service/worker tasks are persistent — they loop waiting on
+ * PPU-side signals (DMA, event flags, event queues), so running them inline (as
+ * spu_workload_dispatch does) deadlocks: the PPU can never deliver the signal
+ * the SPU is waiting for because it is stuck inside the dispatch. Real SPUs run
+ * concurrently with the PPU; a detached host thread models that. The image bytes
+ * and args live in the shared guest arena (vm_base), so they stay valid. */
+typedef struct {
+    const uint8_t*      image;
+    uint32_t            image_size;
+    uint32_t            args_ea;
+    spu_lifted_entry_fn fn;
+    int                 image_id;
+    uint32_t            r3[4];        /* captured race-free at dispatch time */
+    int                 have_r3;
+    uint32_t            taskset_ea;   /* captured race-free at dispatch (globals get clobbered) */
+    uint32_t            taskid;
+} spu_async_job;
+
+/* ---- Persistent per-taskset local store (LBP_PERSIST_LS) ------------------
+ * Real SPURS time-multiplexes a taskset's tasks onto SPUs, saving/restoring a
+ * shared taskset context in LS. Our default model runs each task ONCE on a
+ * fresh calloc'd LS, so state one task establishes (e.g. FMOD's SPU DSP handler
+ * table at LS 0x39Dxx, built by the init task) is invisible to the next task of
+ * the same taskset, which reads the uninitialised image sentinel and
+ * branch-to-0's. Give each taskset a PERSISTENT LS reused across its task
+ * dispatches (image loaded once, state retained) and SERIALIZE its tasks (one
+ * at a time) so they observe each other's setup without racing the shared
+ * store -- a cooperative approximation of the kernel's context save/restore.
+ * With LBP_WS_DRAIN (a task parked in WAIT_SIGNAL resumes + releases the
+ * taskset, letting the next task run), the FMOD init + DSP tasks share one LS
+ * and the handler table is populated when the DSP dispatch reads it. Opt-in;
+ * default keeps per-dispatch fresh LS. */
+typedef struct {
+    uint32_t taskset_ea;   /* 0 = free slot */
+    uint32_t taskid;       /* slot key is (taskset, task): on real SPURS each
+                            * task has a PRIVATE LS context (the kernel saves/
+                            * restores per task); one shared slot per TASKSET
+                            * serialized siblings behind one lock, and FMOD's
+                            * persistent mixer (task 0, never returns) starved
+                            * its producer (task 1) forever -- the mixer then
+                            * DMA-polled a NULL control EA for the whole run. */
+    uint8_t* ls;           /* persistent LS (NULL until first task loads it) */
+    int      loaded;       /* image loaded into ls */
+#ifdef _WIN32
+    SRWLOCK  lock;         /* serializes re-dispatches of this ONE task */
+#else
+    pthread_mutex_t lock;
+#endif
+} spu_ts_ls_slot;
+
+#define SPU_TS_LS_MAX 24
+static spu_ts_ls_slot s_ts_ls[SPU_TS_LS_MAX];
+#ifdef _WIN32
+static SRWLOCK s_ts_ls_dir = SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_ts_ls_dir = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static int spu_persist_ls_enabled(void)
+{ static int _p = -1; if (_p < 0) _p = getenv("LBP_PERSIST_LS") ? 1 : 0; return _p; }
+
+/* ---- Global SPU execution serialization (LBP_SPU_SERIAL) ------------------
+ * Default runs each SPU task on its own detached host thread, so N tasks race:
+ * timing jitter sends each boot down a different path to a different dead end
+ * (one run hangs on the FMOD DSP null, the next on an unrelated PPU init spin),
+ * which makes any single failure impossible to reproduce and debug. Serialize:
+ * only ONE SPU task executes at a time (global lock), so the SPU stage becomes
+ * a fixed, repeatable sequence. A task that parks in WAIT_SIGNAL RELEASES the
+ * lock so another task can run (and possibly signal it) -- cooperative, mirrors
+ * a single SPU's task scheduling; with LBP_WS_DRAIN a genuinely unsignalled
+ * task drains and releases. Opt-in; default keeps concurrent per-thread SPU. */
+static int spu_serial_enabled(void)
+{ static SPU_THREAD_LOCAL int _s = -1; if (_s < 0) _s = getenv("LBP_SPU_SERIAL") ? 1 : 0; return _s; }
+#ifdef _WIN32
+static SRWLOCK s_spu_serial = SRWLOCK_INIT;
+void spu_serial_acquire(void){ if (spu_serial_enabled()) AcquireSRWLockExclusive(&s_spu_serial); }
+void spu_serial_release(void){ if (spu_serial_enabled()) ReleaseSRWLockExclusive(&s_spu_serial); }
+#else
+static pthread_mutex_t s_spu_serial = PTHREAD_MUTEX_INITIALIZER;
+void spu_serial_acquire(void){ if (spu_serial_enabled()) pthread_mutex_lock(&s_spu_serial); }
+void spu_serial_release(void){ if (spu_serial_enabled()) pthread_mutex_unlock(&s_spu_serial); }
+#endif
+
+/* Find-or-create the slot for a (taskset, task) pair (directory lock held
+ * briefly). Per-task keying is load-bearing: see spu_ts_ls_slot.taskid. */
+static spu_ts_ls_slot* ts_ls_get(uint32_t taskset_ea, uint32_t taskid)
+{
+    spu_ts_ls_slot* slot = NULL;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_ts_ls_dir);
+#else
+    pthread_mutex_lock(&s_ts_ls_dir);
+#endif
+    for (int i = 0; i < SPU_TS_LS_MAX && !slot; i++)
+        if (s_ts_ls[i].taskset_ea == taskset_ea && s_ts_ls[i].taskid == taskid)
+            slot = &s_ts_ls[i];
+    for (int i = 0; i < SPU_TS_LS_MAX && !slot; i++)
+        if (s_ts_ls[i].taskset_ea == 0) {
+            s_ts_ls[i].taskset_ea = taskset_ea;
+            s_ts_ls[i].taskid = taskid;
+#ifdef _WIN32
+            InitializeSRWLock(&s_ts_ls[i].lock);
+#else
+            pthread_mutex_init(&s_ts_ls[i].lock, NULL);
+#endif
+            slot = &s_ts_ls[i];
+        }
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_ts_ls_dir);
+#else
+    pthread_mutex_unlock(&s_ts_ls_dir);
+#endif
+    return slot;
+}
+
+/* Minimal taskset scheduling for tasks the PPU never created.
+ *
+ * SPU code can create tasks itself, or mark existing ones ready, and rely on
+ * the taskset policy module to schedule them. Tasks created from the PPU are
+ * dispatched by our cellSpursCreateTask, but nothing looked at the taskset
+ * afterwards, so SPU-scheduled work never ran. Guitar Hero III's Havok task
+ * hands the rest of each physics step to other tasks and EXITs, and the step
+ * then waits forever.
+ *
+ * Runs when a task of the taskset returns (our runner returns on the EXIT
+ * syscall; waiting tasks park instead). The returning task's ready, pending
+ * and enabled bits are cleared, as the real policy does on exit, and every
+ * other enabled task that is pending or ready and not already running here is
+ * started from its ELF.
+ *
+ * Taskset layout: bitsets of 16 bytes at +0x10 ready, +0x20 pending,
+ * +0x30 enabled (task 0 = MSB of byte 0); task_info[t] at +0x80 + 0x30*t with
+ * the ELF EA at +0x14 and the context save EA at +0x1C. */
+/* One entry per live taskset, released when the taskset is joined (and reset
+ * when one is created at the same address). With 8 entries that were never
+ * released, a title that creates tasksets as it goes ran out: Demon's Souls
+ * makes one per batch of Edge zlib work, so its particle taskset, created
+ * later, got no entry -- ts_running() returned NULL and the scan below never
+ * started the tasks its SPU code creates (SPU-side cellSpursCreateTask: claim
+ * an enabled bit, PUT the TaskInfo, set pending). Those tasks held their ids
+ * forever, the taskset ran out of all 128, and the level load then waited on
+ * a queue only those tasks feed. */
+/* Tables grow only under their owning lock, and retain capacity for reuse.
+ * Silently dropping an entry makes task completion/shutdown unsafe. */
+static void* ts_grow_table(void* entries, size_t* capacity, size_t element_size)
+{
+    const size_t cap = *capacity ? *capacity * 2 : 64;
+    void* grown = cap > *capacity && cap <= SIZE_MAX / element_size
+                ? realloc(entries, cap * element_size) : NULL;
+    if (!grown) {
+        fprintf(stderr, "[taskset] cannot grow lifecycle tracking\n");
+        abort();
+    }
+    memset((uint8_t*)grown + *capacity * element_size, 0, (cap - *capacity) * element_size);
+    *capacity = cap;
+    return grown;
+}
+typedef struct { uint32_t ea; uint8_t running[16]; } spu_ts_running;
+static spu_ts_running* s_ts_run;
+static size_t s_ts_run_cap;
+static volatile LONG s_ts_lock;
+static _Thread_local int s_ts_held;   /* this thread holds s_ts_lock */
+static void ts_lock(void);
+static void ts_unlock(void);
+/* Forget a taskset's running set: it was joined, or a new one now lives at ea. */
+static void ts_run_release(uint32_t ea)
+{
+    if (!ea) return;
+    ts_lock();
+    for (size_t i = 0; i < s_ts_run_cap; i++)
+        if (s_ts_run[i].ea == ea) { s_ts_run[i].ea = 0; memset(s_ts_run[i].running, 0, 16); }
+    ts_unlock();
+}
+static uint8_t* ts_running(uint32_t taskset_ea)
+{
+    for (size_t i = 0; i < s_ts_run_cap; i++) if (s_ts_run[i].ea == taskset_ea) return s_ts_run[i].running;
+    for (size_t i = 0; i < s_ts_run_cap; i++) if (!s_ts_run[i].ea) { s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running; }
+    const size_t slot = s_ts_run_cap;
+    s_ts_run = (spu_ts_running*)ts_grow_table(s_ts_run, &s_ts_run_cap, sizeof(*s_ts_run));
+    s_ts_run[slot].ea = taskset_ea;
+    return s_ts_run[slot].running;
+}
+static void ts_lock(void)   { while (InterlockedExchange(&s_ts_lock, 1)) Sleep(0); }
+static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }
+
+static void spu_taskset_mark(uint32_t taskset_ea, uint32_t t, int on)
+{
+    if (!taskset_ea || t >= 128 || s_ts_held) return;   /* held: caller set it */
+    ts_lock();
+    uint8_t* r = ts_running(taskset_ea);
+    uint8_t m = (uint8_t)(0x80u >> (t & 7));
+    if (r) { if (on) r[t / 8] |= m; else r[t / 8] &= (uint8_t)~m; }
+    ts_unlock();
+}
+
+/* For cellSpursCreateTask: mark the slot running BEFORE its ready/enabled
+ * bits go into the taskset, or a task exiting in between starts it too. */
+void spu_taskset_mark_running(uint32_t taskset_ea, uint32_t t)
+{
+    spu_taskset_mark(taskset_ea, t, 1);
+}
+
+/* CellSpursTaskset2 keeps a 16-byte task_exit_code[128] at +0x1980 that the
+     * SPU-side join reads: byte 14 must be 0 (non-zero reads as ESRCH), byte 15 low nibble =
+     * state (2 = exited, 4 = joined), exit code at +8. The SPURS kernel writes
+     * it when a task exits; nothing here did, so a task that joins its workers
+     * (Havok's master SPU task does) retried forever and the PPU waited on it.
+     * Only Taskset2s have the array -- a v1 taskset ends at 0x1900. */
+/* Compatibility entry for callers using the old host registry. The guest
+ * header is authoritative: creation already records its BE size there. */
+void spu_taskset2_register(uint32_t ea) { (void)ea; }
+static int spu_taskset_is_v2(uint32_t ea)
+{
+    extern uint32_t ppu_vm_size;
+    const uint64_t end = (uint64_t)ea + 0x2900u;
+    if (!ea || !vm_base || end > 0x100000000ull ||
+        (ppu_vm_size && end > ppu_vm_size)) return 0;
+    return vm_read32(ea + CSTS_SIZE_FIELD) == 0x2900u;
+}
+void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+{
+    extern uint8_t* vm_base;
+    if (task >= 128 || !spu_taskset_is_v2(taskset_ea)) return;
+    extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
+    extern void spu_coh_notify_write(uint32_t);
+    const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
+    uint8_t* e = vm_base + ea;
+    spu_lockline_lock();   /* a joining SPU may hold a reservation on this line */
+    memset(e, 0, 16);
+    if (exited) {
+        e[8] = (uint8_t)(code >> 24); e[9] = (uint8_t)(code >> 16); e[10] = (uint8_t)(code >> 8); e[11] = (uint8_t)code;
+        e[15] = 2;   /* exited, not yet joined; byte 14 must stay 0 or the join reports ESRCH */
+    }
+    spu_coh_notify_write(ea);
+    spu_lockline_unlock();
+}
+
+/* Per-thread task identity for the next spu_workload_dispatch_async (see there). */
+static SPU_THREAD_LOCAL uint32_t t_dispatch_taskset, t_dispatch_taskid;
+static SPU_THREAD_LOCAL int      t_dispatch_task_set;
+void spu_workload_set_dispatch_task(uint32_t taskset_ea, uint32_t taskid)
+{
+    t_dispatch_taskset = taskset_ea; t_dispatch_taskid = taskid; t_dispatch_task_set = 1;
+}
+
+static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+{
+    extern uint8_t* vm_base;
+    extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+    extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
+    extern void spu_coh_notify_write(uint32_t);
+    ts_lock(); s_ts_held = 1;
+    uint8_t* ts = vm_base + taskset_ea;
+    uint8_t* run = ts_running(taskset_ea);
+    if (done_task < 128) spu_taskset2_set_exit(taskset_ea, done_task, 1, 0);
+    /* The ready/pending/enabled bitsets share the taskset's first line with the
+     * SPU task library (GETLLAR/PUTLLC) and with cellSpursCreateTask, which
+     * update them under the lock-line lock. Update them under the same lock,
+     * then drop the reservations on the line, so neither side undoes the
+     * other's change. Tasks to start are collected here and dispatched after
+     * the lock is released (the dispatch writes guest memory itself). */
+    uint32_t start_t[128], start_elf[128], start_ctx[128];
+    size_t start_sz[128];
+    int n_start = 0;
+    spu_lockline_lock();
+    if (done_task < 128) {
+        uint8_t m = (uint8_t)(0x80u >> (done_task & 7));
+        ts[0x10 + done_task / 8] &= (uint8_t)~m;
+        ts[0x20 + done_task / 8] &= (uint8_t)~m;
+        ts[0x30 + done_task / 8] &= (uint8_t)~m;
+        if (run) run[done_task / 8] &= (uint8_t)~m;
+    }
+    /* TS_SLOT_DBG=<taskset ea>: each exit and the enabled bitset it leaves. */
+    { static uint32_t dbg = 1; if (dbg == 1) { const char* e = getenv("TS_SLOT_DBG");
+          dbg = e ? (uint32_t)strtoul(e, 0, 16) : 0; }
+      if (dbg && dbg == taskset_ea) {
+          fprintf(stderr, "[ts-slot] exit task=%u enabled=", done_task);
+          for (int b = 0; b < 16; b++) fprintf(stderr, "%02X", ts[0x30 + b]);
+          fprintf(stderr, "\n"); } }
+    for (uint32_t t = 0; t < 128 && run; t++) {
+        uint8_t m = (uint8_t)(0x80u >> (t & 7));
+        if (!(ts[0x30 + t / 8] & m) || (run[t / 8] & m)) continue;
+        if (!((ts[0x10 + t / 8] | ts[0x20 + t / 8]) & m)) continue;
+        const uint8_t* ti = ts + 0x80 + 0x30 * t;
+        uint32_t elf = ((uint32_t)ti[0x14] << 24) | ((uint32_t)ti[0x15] << 16) |
+                       ((uint32_t)ti[0x16] << 8) | ti[0x17];
+        elf &= ~0xFu;   /* low bits are flags: an SPU-side CreateTask2 stores elf|4 */
+        uint32_t ctx = ((uint32_t)ti[0x1C] << 24) | ((uint32_t)ti[0x1D] << 16) |
+                       ((uint32_t)ti[0x1E] << 8) | ti[0x1F];
+        /* TaskInfo stores ELF metadata in the low three bits. Keep those
+         * guest bytes intact and use only the address for loading. */
+        elf &= ~7u;
+        if (!elf) continue;
+        size_t sz = spu_elf_image_size(vm_base + elf, 2u * 1024 * 1024);
+        if (!sz) continue;
+        ts[0x20 + t / 8] &= (uint8_t)~m;                 /* pending -> started */
+        run[t / 8] |= m;
+        start_t[n_start] = t; start_elf[n_start] = elf; start_ctx[n_start] = ctx;
+        start_sz[n_start] = sz; n_start++;
+    }
+    spu_coh_notify_write(taskset_ea);
+    spu_lockline_unlock();
+    for (int i = 0; i < n_start; i++) {
+        if (ps3_log_hot(&s_log_hot[0])) { const uint8_t* a = vm_base + taskset_ea + 0x80 + 0x30 * start_t[i];   /* TaskInfo args */
+          fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
+                          "(after task %u exited) args=%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+                  start_t[i], taskset_ea, start_elf[i], done_task,
+                  a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11],a[12],a[13],a[14],a[15]); }
+        g_ydkj_real_taskset_ea = taskset_ea; g_ydkj_real_taskid = start_t[i];
+        spu_workload_set_dispatch_task(taskset_ea, start_t[i]);
+        spu_workload_dispatch_async(vm_base + start_elf[i], (uint32_t)start_sz[i], start_ctx[i]);
+    }
+    s_ts_held = 0; ts_unlock();
+}
+
+/* Start any task that is enabled + ready/pending but not running. The scan
+ * otherwise runs only when a task exits, and a task an SPU creates after the
+ * last exit (Havok's master recreates its workers) was never noticed. */
+void spu_taskset_start_pending(uint32_t taskset_ea)
+{
+    if (taskset_ea) spu_taskset_task_exited(taskset_ea, 0xFFFFFFFFu);
+}
+
+/* ---- Taskset shutdown ------------------------------------------------------
+ * cellSpursShutdownTaskset used to be a no-op, so a taskset's tasks outlived it:
+ * each one keeps a host thread running its lifted loop, and when the title frees
+ * the taskset and reuses the memory -- Demon's Souls recycles a destroyed Edge
+ * zlib taskset as its file read buffer -- those zombies keep writing taskset
+ * bookkeeping into whatever lives there now (single 0x03 bytes in compressed
+ * data, one inflate in a few hundred failing, the loader waiting forever).
+ *
+ * A shut-down taskset's tasks are stopped at their next lock-line atomic (every
+ * SPURS task loop polls one) by halting back to spu_run_with_halt, and released
+ * from WAIT_SIGNAL so they reach one. Creating a taskset at the same address
+ * clears the mark. g_spu_cur_taskset is the taskset of the task on this thread. */
+SPU_THREAD_LOCAL uint32_t g_spu_cur_taskset = 0;
+/* Acquire/release access only: volatile alone is not synchronization on ARM64. */
+volatile int g_spu_tasksets_down = 0;
+static uint32_t* s_ts_down;
+static size_t s_ts_down_n, s_ts_down_cap;
+static SRWLOCK s_ts_down_lock = SRWLOCK_INIT;
+static void spu_taskset_wake_all(void);
+
+/* fix 77: every SPU atomic of a task asks about the same taskset, and once
+ * one taskset is down the scan runs on all of them. Remember the last answer
+ * per thread, keyed by the taskset and a generation that shutdown and revive
+ * bump AFTER changing s_ts_down. The generation is loaded (acquire) before
+ * the scan, so a memo is never newer than the table it was scanned from.
+ * The memo starts with ea 0, which never reaches the lookup, so it cannot hit
+ * before its first scan.
+ * fix 114: exported so spu_mfc_atomic (spu_channels.c) tests the memo hit inline; the miss half is
+ * spu_taskset_is_down_scan, called with the generation the caller already loaded.
+ * The table grows and the scan runs under a reader lock, so growth and removal cannot race a worker:
+ * shutdown markers must survive join until that EA is revived, and a fixed 64-entry table silently
+ * stopped tracking later area-load tasksets. */
+volatile uint64_t g_spu_ts_down_gen = 0;
+SPU_THREAD_LOCAL struct spu_ts_memo g_spu_ts_memo;   /* fix 120: was three separate thread-locals */
+
+int spu_taskset_is_down_scan(uint32_t ea, uint64_t gen)
+{
+    int down = 0;
+    AcquireSRWLockShared(&s_ts_down_lock);
+    for (size_t i = 0; i < s_ts_down_n; i++)
+        if (s_ts_down[i] == ea) { down = 1; break; }
+    ReleaseSRWLockShared(&s_ts_down_lock);
+    { struct spu_ts_memo* const m = &g_spu_ts_memo; m->ea = ea; m->gen = gen; m->down = down; }
+    return down;
+}
+
+int spu_taskset_is_down(uint32_t ea)
+{
+    if (!ea || !__atomic_load_n(&g_spu_tasksets_down, __ATOMIC_ACQUIRE)) return 0;
+    const uint64_t gen = __atomic_load_n(&g_spu_ts_down_gen, __ATOMIC_ACQUIRE);
+    { const struct spu_ts_memo* const m = &g_spu_ts_memo;
+      if (ea == m->ea && gen == m->gen) return m->down; }
+    return spu_taskset_is_down_scan(ea, gen);
+}
+
+void spu_taskset_shutdown(uint32_t ea)
+{
+    if (!ea) return;
+    AcquireSRWLockExclusive(&s_ts_down_lock);
+    for (size_t i = 0; i < s_ts_down_n; i++) {
+        if (s_ts_down[i] == ea) {
+            ReleaseSRWLockExclusive(&s_ts_down_lock);
+            return;
+        }
+    }
+    if (s_ts_down_n == s_ts_down_cap)
+        s_ts_down = (uint32_t*)ts_grow_table(s_ts_down, &s_ts_down_cap, sizeof(*s_ts_down));
+    s_ts_down[s_ts_down_n++] = ea;
+    __atomic_store_n(&g_spu_tasksets_down, (int)s_ts_down_n, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_spu_ts_down_gen, 1, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&s_ts_down_lock);
+    /* Never hold the registry lock while taking the signal/waiter lock. */
+    spu_taskset_wake_all();
+}
+
+void spu_taskset_revive(uint32_t ea)
+{
+    if (!ea) return;
+    AcquireSRWLockExclusive(&s_ts_down_lock);
+    for (size_t i = 0; i < s_ts_down_n; i++) {
+        if (s_ts_down[i] == ea) {
+            s_ts_down[i] = s_ts_down[--s_ts_down_n];
+            __atomic_store_n(&g_spu_tasksets_down, (int)s_ts_down_n, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_spu_ts_down_gen, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_ts_down_lock);
+    ts_run_release(ea);
+}
+
+/* Live task threads per taskset, so cellSpursJoinTaskset can wait for them to
+ * be gone before the title reuses (or re-creates a taskset at) the address. */
+typedef struct { uint32_t ea; long n; } spu_ts_live;
+static spu_ts_live* s_ts_live;
+static size_t s_ts_live_cap;
+static SRWLOCK s_ts_live_lock = SRWLOCK_INIT;
+static void ts_live_add(uint32_t ea, long d)
+{
+    if (!ea) return;
+    AcquireSRWLockExclusive(&s_ts_live_lock);
+    size_t slot = s_ts_live_cap;
+    for (size_t i = 0; i < s_ts_live_cap; i++)
+        if (s_ts_live[i].ea == ea) { slot = i; break; }
+    if (slot == s_ts_live_cap) {
+        /* A release without a matching dispatch has no live entry to change. */
+        if (d <= 0) { ReleaseSRWLockExclusive(&s_ts_live_lock); return; }
+        for (size_t i = 0; i < s_ts_live_cap; i++)
+            if (!s_ts_live[i].ea) { slot = i; break; }
+        if (slot == s_ts_live_cap)
+            s_ts_live = (spu_ts_live*)ts_grow_table(s_ts_live, &s_ts_live_cap, sizeof(*s_ts_live));
+        s_ts_live[slot].ea = ea; s_ts_live[slot].n = 0;
+    }
+    s_ts_live[slot].n += d;
+    if (s_ts_live[slot].n <= 0) s_ts_live[slot].ea = 0;
+    ReleaseSRWLockExclusive(&s_ts_live_lock);
+}
+static long ts_live_count(uint32_t ea)
+{
+    long n = 0;
+    AcquireSRWLockShared(&s_ts_live_lock);
+    for (size_t i = 0; i < s_ts_live_cap; i++)
+        if (s_ts_live[i].ea == ea) { n = s_ts_live[i].n; break; }
+    ReleaseSRWLockShared(&s_ts_live_lock);
+    return n;
+}
+
+/* A join waits until every accepted job has stopped, so the guest does not reuse memory a live job still writes.
+ * By default it gives up after 3 s and returns how many are still alive (the behaviour before fix 305): shutdown
+ * only reaches a task at an atomic, WAIT_SIGNAL or a yield/poll, so a task blocked anywhere else would otherwise
+ * freeze the game in the join for good. PS3RECOMP_JOIN_WAIT_MS sets the limit in ms; 0 waits without one (fix 305's
+ * behaviour, the default under mac/play.sh). */
+long spu_taskset_join(uint32_t ea)
+{
+    static long limit_ms = -1;
+    if (limit_ms < 0) {
+        const char* e = getenv("PS3RECOMP_JOIN_WAIT_MS");
+        const long v = (e && *e) ? atol(e) : 3000;
+        limit_ms = v < 0 ? 3000 : v;
+    }
+    for (uint64_t polls = 0;; polls++) {
+        const long left = ts_live_count(ea);
+        if (left <= 0) { ts_run_release(ea); return 0; }
+        if (limit_ms && polls >= (uint64_t)limit_ms) return left;
+        if (polls % 50 == 0) spu_taskset_wake_all();
+        if (polls && polls % 3000 == 0)
+            fprintf(stderr, "[taskset] join 0x%08X still waiting for %ld accepted job(s)\n", ea, left);
+        Sleep(1);
+    }
+}
+
+static void spu_async_run_inner(spu_async_job* j);
+/* SPU_JOB_STATS=1: per lifted image, how many async jobs/tasks ran, their total and longest run
+ * time and how many overlapped, printed every 5 s -- which SPU work a slow frame is waiting on. */
+#ifdef _WIN32
+static struct { volatile LONG64 n, us, max_us; } s_job_stats[64];
+static volatile LONG s_job_live, s_job_live_max;
+static void spu_job_stats_end(int image, LONG64 us)
+{
+    const int k = image >= 0 && image < 64 ? image : 63;
+    InterlockedIncrement64(&s_job_stats[k].n);
+    InterlockedAdd64(&s_job_stats[k].us, us);
+    for (LONG64 m = s_job_stats[k].max_us; us > m; m = s_job_stats[k].max_us)
+        if (InterlockedCompareExchange64(&s_job_stats[k].max_us, us, m) == m) break;
+    static volatile LONG64 last;
+    LARGE_INTEGER f, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q);
+    const LONG64 now = q.QuadPart * 1000 / f.QuadPart, l = last;
+    if (now - l >= 5000 && InterlockedCompareExchange64(&last, now, l) == l && l) {
+        extern volatile long long g_lockline_wait_ticks, g_lockline_acquires, g_lockline_contended;
+        const long long lw = InterlockedExchange64(&g_lockline_wait_ticks, 0), la = InterlockedExchange64(&g_lockline_acquires, 0),
+                        lc = InterlockedExchange64(&g_lockline_contended, 0);
+        char buf[2048]; int p = snprintf(buf, sizeof buf, "[spu-jobs] 5 s (max %ld at once; lockline %lld/s, %lld/s contended, waiting %.1f ms/s):",
+                                         (long)s_job_live_max, la / 5, lc / 5, lw * 1000.0 / f.QuadPart / 5.0);
+        for (int i = 0; i < 64; i++) {
+            const LONG64 n = InterlockedExchange64(&s_job_stats[i].n, 0), t = InterlockedExchange64(&s_job_stats[i].us, 0),
+                         mx = InterlockedExchange64(&s_job_stats[i].max_us, 0);
+            if (n && p < (int)sizeof buf - 80)
+                p += snprintf(buf + p, sizeof buf - p, " img%d n=%lld %.1fms/s max%.1fms", i, (long long)n, t / 5000.0, mx / 1000.0);
+        }
+        s_job_live_max = 0;
+        fprintf(stderr, "%s\n", buf);
+        extern void spu_lockline_sites_dump(void);
+        spu_lockline_sites_dump();
+    }
+}
+#endif
+static void spu_async_run(spu_async_job* j)
+{
+    const uint32_t ts = j->taskset_ea;
+    /* Counted before thread creation, including time waiting for a host core. */
+#ifdef _WIN32
+    static int stats = -1;
+    if (stats < 0) stats = getenv("SPU_JOB_STATS") ? 1 : 0;
+    if (stats) {
+        const int image = j->image_id;   /* j is freed by the run */
+        const LONG live = InterlockedIncrement(&s_job_live);
+        for (LONG m = s_job_live_max; live > m; m = s_job_live_max)
+            if (InterlockedCompareExchange(&s_job_live_max, live, m) == m) break;
+        LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+        spu_async_run_inner(j);
+        QueryPerformanceCounter(&b);
+        InterlockedDecrement(&s_job_live);
+        spu_job_stats_end(image, (b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
+        ts_live_add(ts, -1);
+        return;
+    }
+#endif
+    /* PS3_FTRACE: an async SPU task never blocks on a channel, so it left no span at all.
+     * One busy span per task, who = 64 + image, so each image gets its own row. */
+    if (PS3_FT_ON()) {
+        const uint32_t image = (uint32_t)j->image_id, task = j->taskid;
+        const uint64_t t0 = ps3_ft_now();
+        spu_async_run_inner(j);
+        ps3_ft_span(PS3_FT_SPU_BUSY, 64u + image, image, task, t0, ps3_ft_now());
+        ts_live_add(ts, -1);
+        return;
+    }
+    spu_async_run_inner(j);
+    ts_live_add(ts, -1);
+}
+
+static void spu_async_run_inner(spu_async_job* j)
+{
+    g_spu_cur_taskset = j->taskset_ea;
+    spu_taskset_mark(j->taskset_ea, j->taskid, 1);
+    /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
+     * back to a fresh per-dispatch LS when disabled / no taskset. */
+    spu_ts_ls_slot* ts_slot = NULL;
+    int did_load = 0;           /* whether THIS dispatch (re)loaded the image */
+    if (spu_persist_ls_enabled() && j->taskset_ea && j->image_id != 22)
+        ts_slot = ts_ls_get(j->taskset_ea, j->taskid);
+    uint8_t* ls;
+    if (ts_slot) {
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&ts_slot->lock);   /* serialize this taskset */
+#else
+        pthread_mutex_lock(&ts_slot->lock);
+#endif
+        if (!ts_slot->ls) ts_slot->ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+        ls = ts_slot->ls;
+        { static int _n = 0; if (PS3_LOG_FIRST(_n, 24))
+            fprintf(stderr, "[persist-ls] taskset=0x%08X task=%u image=%d %s\n",
+                    j->taskset_ea, j->taskid, j->image_id,
+                    ts_slot->loaded ? "REUSE (state retained)" : "first load"); fflush(stderr); }
+    } else {
+        ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+    }
+    if (ls) {
+        uint32_t entry = 0;
+        /* Load the image only on a taskset's FIRST task (or every dispatch when
+         * not persisting) -- reusing preserves the prior task's LS state. */
+        int loaded = (ts_slot && ts_slot->loaded)
+                   ? 1
+                   : (did_load = 1, spu_elf_load_to_ls(j->image, j->image_size, ls, &entry));
+        if (ts_slot && did_load && loaded) ts_slot->loaded = 1;
+        if (!loaded)
+            fprintf(stderr, "[spu_workload] async image=%d ELF LOAD FAILED\n",
+                    j->image_id), fflush(stderr);
+        if (loaded) {
+            /* YDKJ_CRI_POLICY (cri build experiment): the cri SPU task
+             * (image 22) calls the SPURS task-API via a jump table at LS 0x2700
+             * and reads its task descriptor at LS 0x2FB0 — both POLICY-provided,
+             * not in the task ELF (so it branch-to-0's at func_00026DE0). Preload
+             * the policy module (libsre @0x30021480 -> LS 0xA00) and write the
+             * task descriptor {0xFFFFFFFF, 0x400, 0x2700, 0x3000} at 0x2FB0, then
+             * run the cri task, to see how much further it gets. Diagnostic only. */
+            if (j->image_id == 22 && getenv("YDKJ_CRI_TASKSET")) {
+                /* cri build: load the TASKSET POLICY module (libsre 0x23680 ->
+                 * LS 0xA00) alongside the cri task (already at 0x3000), then RUN
+                 * THE POLICY ENTRY (tsp_spu_func_00000A00) under image 23. The
+                 * policy builds the 0x2700 task-API table + dispatches the cri
+                 * task. Needs the SpursKernelContext at LS[0x1C0] (instance ptr)
+                 * + r80=0x100 context base, mirroring the kernel->policy handoff. */
+                extern uint8_t* vm_base;
+                extern void tsp_spu_func_00000A00(spu_context*);
+                if (vm_base) memcpy(ls + 0xA00, vm_base + 0x30023680, 0x2200);
+                /* Build the REAL SpursTasksetContext at LS 0x2700 (taskset ptr @0x27B8,
+                 * TaskInfo @0x2780, syscallAddr @0x27C4) from the actual game taskset,
+                 * so the policy's DMAs read valid data instead of garbage. The instance
+                 * ptr (LS[0x1C0]) was a hardcoded 0x40009D00 that mismatched the game's
+                 * real 0x40009F00 -> policy DMA'd garbage -> null branches. */
+                extern uint64_t spurs_pm_build_context(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+                extern uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+                if (g_ydkj_real_taskset_ea)
+                    spurs_pm_build_context(ls, g_ydkj_real_taskset_ea, g_ydkj_real_taskid, 0, 0);
+                uint32_t inst = g_ydkj_real_spurs_ea ? g_ydkj_real_spurs_ea : 0x40009D00u;
+                uint8_t* p = ls + 0x1C0;
+                p[0]=0; p[1]=0; p[2]=0; p[3]=0;                 /* hi32 of u64 */
+                p[4]=(uint8_t)(inst>>24); p[5]=(uint8_t)(inst>>16);
+                p[6]=(uint8_t)(inst>>8);  p[7]=(uint8_t)inst;   /* lo32 */
+                fprintf(stderr, "[cri] YDKJ_CRI_TASKSET: loaded taskset policy@0xA00, LS[0x1C0]=inst, running policy entry (img23)\n");
+                fflush(stderr);
+                /* Run the taskset policy entry instead of the cri task entry.
+                 * (Declared by spu_lifted_job.h -- a local extern re-declaration
+                 * here conflicts with the header's static inline under clang.) */
+                int32_t prc = spu_run_lifted_job_abi(tsp_spu_func_00000A00, ls,
+                                                     j->args_ea, 23, 1, j->have_r3 ? j->r3 : 0, 0);
+                fprintf(stderr, "[cri] taskset policy RETURNED rc=%d\n", prc);
+                fflush(stderr);
+                free(ls); free(j); return;
+            }
+            /* YDKJ HLE cri-task path (image 22, cri_mpvps3spurs.elf): the real
+             * SPURS kernel/policy would build the task's SpursTasksetContext (LS
+             * 0x2700) before dispatch. In the HLE-cellSpurs path we dispatch the
+             * task ELF directly, so LS 0x2700 is empty and the task branch-to-0's:
+             * cri func_00026DE0 reads syscallAddr@0x27C4 (=0) and branches there.
+             * Plant a minimal context so the task-API call lands on the HLE syscall
+             * trampoline (LS 0xA70, intercepted in spu_channels.c) + the task
+             * descriptor @0x2FB0. Adopted from JonathanDC64/ps3recomp (aaea4158).
+             * Gate: default on for image 22 unless YDKJ_NO_CRI_CTX. */
+            if (j->image_id == 22 && !getenv("YDKJ_NO_CRI_CTX")) {
+                extern uint64_t spurs_pm_build_context(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+                extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+                #define LSBE32(o,v) do{uint32_t _v=(v);ls[(o)+0]=(uint8_t)(_v>>24);ls[(o)+1]=(uint8_t)(_v>>16);ls[(o)+2]=(uint8_t)(_v>>8);ls[(o)+3]=(uint8_t)_v;}while(0)
+                if (g_ydkj_real_taskset_ea && !getenv("YDKJ_MINIMAL_CTX")) {
+                    /* REAL taskset context: build the SpursTasksetContext at LS 0x2700
+                     * from the actual BE CellSpursTaskset (spurs ptr, args, TaskInfo)
+                     * so the cri leaf reads valid data instead of my planted guesses. */
+                    uint64_t elf = spurs_pm_build_context(ls, g_ydkj_real_taskset_ea, g_ydkj_real_taskid, 0, 0);
+                    /* --- Golden-reference context fields for the CRI task, recovered from a
+                     * WORKING RPCS3 SPU-LS snapshot via caner's rpcs3-guest-memory-dumper fork
+                     * (github.com/canersaka/rpcs3-guest-memory-dumper): YDKJ BLUS30569, SPU0
+                     * "CellSpursKernel0" mid-cri-decode. These are what the cri task's context
+                     * validator (func_00026E80/F18/FC4) reads; our values differed and tripped
+                     * its 0x80410911 error path. CRI-SCOPED (image 22 only) -- overriding these
+                     * in the shared build_context breaks the audio SPURS task. */
+                    LSBE32(0x2840, 0x53505552u); LSBE32(0x2844, 0x53544153u); /* moduleId "SPURSTASK MODULE" */
+                    LSBE32(0x2848, 0x4B204D4Fu); LSBE32(0x284C, 0x44554C45u);
+                    /* TI_LS_PATTERN = full-coverage (all-ones). The prior "golden fix"
+                     * set this to 0 from the decode-time RPCS3 LS dump, but that region
+                     * is post-validation (also zero) so it wasn't authoritative. Runtime
+                     * probe YDKJ_CRI_GATE1TRACE proved 0 makes the validator func_00026E80
+                     * return 0x8041090F (busy-spin poll); all-ones makes it return 0 -- the
+                     * task then passes and reaches the taskset-state getllar (func_00027028).
+                     * Verified by direct r3 read (YDKJ_G1_LSPAT=0xFFFFFFFF -> r3=0). */
+                    LSBE32(0x27A0, 0xFFFFFFFFu); LSBE32(0x27A4, 0xFFFFFFFFu);
+                    LSBE32(0x27A8, 0xFFFFFFFFu); LSBE32(0x27AC, 0xFFFFFFFFu);
+                    LSBE32(0x27D0, 0x1F);                       /* dmaTagId = 0x1F (build_context wrote 0) */
+                    /* still plant the cri-specific task descriptor @0x2FB0 that build_context
+                     * doesn't cover (cri func_00026DE0 reads it). */
+                    LSBE32(0x2FB0, 0xFFFFFFFFu); LSBE32(0x2FB4, 0x400);
+                    LSBE32(0x2FB8, 0x2700);      LSBE32(0x2FBC, 0x3000);
+                    /* GATE1 SWEEP (YDKJ_G1_*): the validator func_00026E80 reads the
+                     * TI_CONTEXT(0x2798)/TI_LS_PATTERN(0x27A0) region; YDKJ_CRI_GATE1TRACE
+                     * proved r16=rotqby(LS[0x2798],8)=0 forces its 0x8041090F return. The
+                     * decode-time RPCS3 dump has this region zero (post-validation), so it
+                     * can't be diffed -- sweep candidate values here and read the probe's
+                     * r3. Overrides the plants above so one build tests many values. */
+                    { const char* _e;
+                      if ((_e=getenv("YDKJ_G1_LSPAT"))) { uint32_t v=(uint32_t)strtoul(_e,0,0);
+                          LSBE32(0x27A0,v); LSBE32(0x27A4,v); LSBE32(0x27A8,v); LSBE32(0x27AC,v); }
+                      if ((_e=getenv("YDKJ_G1_CTX")))   { uint32_t v=(uint32_t)strtoul(_e,0,0);
+                          LSBE32(0x2798,v); LSBE32(0x279C,v); } }
+                    fprintf(stderr, "[cri] REAL SpursTasksetContext built from taskset 0x%08X task %u (elf=0x%llX)\n",
+                            g_ydkj_real_taskset_ea, g_ydkj_real_taskid, (unsigned long long)elf);
+                } else {
+                    LSBE32(0x27C0, 0x100);     /* kernelMgmtAddr -> SPURS kernel ctx @LS 0x100 */
+                    LSBE32(0x27C4, 0xA70);     /* syscallAddr -> HLE PM syscall trampoline (0xA70) */
+                    LSBE32(0x2FB0, 0xFFFFFFFFu); LSBE32(0x2FB4, 0x400);
+                    LSBE32(0x2FB8, 0x2700);      LSBE32(0x2FBC, 0x3000);
+                    fprintf(stderr, "[cri] HLE cri-task ctx (minimal plant): syscallAddr@0x27C4=0xA70\n");
+                }
+                #undef LSBE32
+                fflush(stderr);
+            }
+            /* Dump the 64-byte decode context the cri task will DMA from eaContext
+             * (r3.word1 = args_ea). This is the job the game's cri_mpv PPU layer is
+             * supposed to populate (video-data EA, output buffer). If it's zero/garbage
+             * the PPU layer never wrote a real job -> the task decodes nothing. */
+            if (j->image_id == 22 && j->args_ea) {
+                extern uint8_t* vm_base;
+                const uint8_t* c = vm_base + (j->args_ea & 0x0FFFFFFFu);
+                fprintf(stderr, "[cri] eaContext=0x%08X 64B decode-context:", j->args_ea);
+                for (int i = 0; i < 64; i++) { if ((i&15)==0) fprintf(stderr,"\n     +%02X:", i); fprintf(stderr, " %02X", c[i]); }
+                fprintf(stderr, "\n"); fflush(stderr);
+            }
+            /* Async dispatch is the SPURS-task path: the entry expects the SPURS
+             * task kernel ABI in r3 ({0x40 marker, eaContext, queue EA, ...}),
+             * captured at dispatch time (j->r3) so it doesn't race the PPU
+             * overwriting the stack-allocated context. */
+            /* Generic SPURS taskset task (LBP's audio SPEEX/MultiStream tasks,
+             * image 6/7 — anything but the cri image 22 handled above): the real
+             * kernel runs the task UNDER the taskset policy, which plants a
+             * SpursTasksetContext at LS 0x2700 (taskset header, TaskInfo, and
+             * syscallAddr=0xA70) and enters it with r3 = task args, r4 = {spurs,
+             * taskset args}. We dispatch the task ELF directly, so without this it
+             * runs with r3=r4=0 and no context and SPINS FOREVER (observed: image
+             * 6/7 ENTER + RUN, never RETURN, 0 DMA, PPU blocks on EventFlag 0x0100).
+             * Build the context here from the real taskset CreateTask recorded;
+             * spu_run_lifted_job_abi then sets r3/r4 off the 0xA70 sentinel.
+             * Env-gated while bringing this up — default leaves every path as-is. */
+            /* Timing probe: a real SPURS task is dispatched when work is signaled.
+             * We dispatch immediately at CreateTask. If LBP fills the task's work
+             * buffer slightly LATER, delaying the run lets it see real data (=>
+             * timing bug, fix = defer/re-dispatch on signal); if it still loops on
+             * a null base, the buffer is never filled (=> an audio HLE gap). */
+            if (j->image_id != 22) {
+                const char* d = getenv("LBP_TASK_DELAY");
+                if (d && *d) {
+#ifdef _WIN32
+                    Sleep((unsigned)(atoi(d) * 1000));
+#endif
+                }
+            }
+            /* A generic SPURS taskset task (image != cri 22) MUST get its
+             * SpursTasksetContext planted at LS 0x2700 -- the real kernel builds
+             * it from the taskset before entry, and the task reads its args and
+             * every DMA base pointer out of it. Without it the task runs with a
+             * null base and DMAs EVERYTHING from EA 0 (observed on LBP's FMOD
+             * mixer: 105k GETs from ea=0x0, degenerate handler targets ->
+             * branch-to-0, and the PPU pump blocks forever on EventFlag 0x0100).
+             * Planting it makes the mixer read the real FMOD control block
+             * (0x0094F5xx) and the EventFlag handshake completes. Default ON;
+             * LBP_NO_TASKSET restores the old direct-dispatch for comparison. */
+            if (j->image_id != 22 && !getenv("LBP_NO_TASKSET")) {
+                extern uint64_t spurs_pm_build_context(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+                /* Use the taskset+taskid captured for THIS job at dispatch (not the
+                 * globals, which the next CreateTask clobbers -- the race that made
+                 * both audio tasks run task 1's descriptor). */
+                if (j->taskset_ea) {
+                    spurs_pm_build_context(ls, j->taskset_ea, j->taskid, 0, 0);
+                    if (ps3_log_hot(&s_log_hot[1])) {   /* one line per task run: verbose only, capped (fix 130) */
+                        fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
+                                "taskset=0x%08X task=%u\n", j->image_id,
+                                j->taskset_ea, j->taskid); fflush(stderr); }
+                }
+            }
+            /* ---- Bink-layer probe + real-policy A/B (image 3 = binkspu) ----
+             * (1) dump binkspu's Bink work-descriptor at its arg EA so we can see
+             *     the output-plane EAs and the plane+0x50 "needs-decode" gate that
+             *     gates the frame-output PUT (all prior PUTs went to the 0x927E80
+             *     control block, never a plane). This tells us whether the missing
+             *     output EA is a Bink/PPU-layer field (this descriptor) or a SPURS
+             *     taskset-context field (LS 0x2700, below).
+             * (2) LBP_REAL_POLICY: run the REAL lifted taskset policy to build its
+             *     SpursTasksetContext and diff it against the C reimpl build_context
+             *     planted in `ls` -- shows exactly which fields differ. */
+            if (j->image_id == 3) {
+                extern uint8_t* vm_base;
+                uint32_t arg = j->args_ea;
+                /* SPU DMA maps EAs as vm_base + (uint32_t)ea with NO masking
+                 * (spu_dma.h:186); vm_base spans the full 4GB so VRAM 0xC0000000+
+                 * is directly addressable. (The earlier &0x0FFFFFFF mask read main
+                 * code at 0x10B88 instead of the real VRAM descriptor.) */
+                #define RDBE32(base, off) (((uint32_t)(base)[(off)]<<24)|((uint32_t)(base)[(off)+1]<<16)| \
+                                           ((uint32_t)(base)[(off)+2]<<8)|(base)[(off)+3])
+                if (vm_base && arg >= 0x10000) {
+                    const uint8_t* d = vm_base + arg;         /* FULL EA, no mask */
+                    fprintf(stderr, "[bink-desc] arg=0x%08X 256B work-descriptor:", arg);
+                    uint32_t words[64];
+                    for (int i = 0; i < 256; i += 16) {
+                        fprintf(stderr, "\n   +%03X:", i);
+                        for (int k = 0; k < 16; k += 4) {
+                            uint32_t w = RDBE32(d, i+k); words[(i+k)/4] = w;
+                            fprintf(stderr, " %08X", w);
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                    /* Follow each plausible pointer one level: dump +0x00..+0x60 so
+                     * the output-plane EA + the plane+0x50 "needs-decode" gate show. */
+                    for (int wi = 0; wi < 64; wi++) {
+                        uint32_t p = words[wi];
+                        if (p < 0x10000 || (p >= 0x50000000u && p < 0xC0000000u)) continue;
+                        const uint8_t* q = vm_base + p;
+                        fprintf(stderr, "  [desc+%02X]=0x%08X -> +00:%08X +40:%08X +50:%08X(gate) +54:%08X\n",
+                                wi*4, p, RDBE32(q,0), RDBE32(q,0x40), RDBE32(q,0x50), RDBE32(q,0x54));
+                    }
+                    fflush(stderr);
+                }
+                if (getenv("LBP_REAL_POLICY") && j->taskset_ea) {
+                    extern int spurs_run_taskset_policy_probe(uint32_t,uint32_t,uint32_t,
+                                                              uint64_t,uint32_t,uint8_t*,uint32_t);
+                    /* spurs EA from the taskset header lo32 @ +0x64 (be64 @0x60). */
+                    uint32_t ts = j->taskset_ea;
+                    uint32_t spurs_ea = 0;
+                    if (vm_base) { const uint8_t* t = vm_base + ts;
+                        spurs_ea = RDBE32(t, 0x64);
+                        /* Why did the policy exit without dispatching? Dump the task
+                         * bitsets it reads (task N = bit 127-N; task 2 = bit 125). */
+                        fprintf(stderr, "[taskset-bits] RUNNING=%08X%08X READY=%08X%08X ENABLED=%08X%08X SIGNALLED=%08X%08X WAITING=%08X%08X\n",
+                                RDBE32(t,0x00),RDBE32(t,0x04), RDBE32(t,0x10),RDBE32(t,0x14),
+                                RDBE32(t,0x30),RDBE32(t,0x34), RDBE32(t,0x40),RDBE32(t,0x44),
+                                RDBE32(t,0x50),RDBE32(t,0x54)); }
+                    uint8_t real2700[0x180];
+                    int st = spurs_run_taskset_policy_probe(ts, j->taskid, spurs_ea,
+                                                            (uint64_t)ts, 3, real2700, sizeof real2700);
+                    fprintf(stderr, "[real-pm] status=0x%X -- LS 0x2700 diff (build_context vs real policy):\n", st);
+                    for (uint32_t o = 0; o < sizeof real2700; o += 4) {
+                        uint32_t bc = ((uint32_t)ls[0x2700+o]<<24)|((uint32_t)ls[0x2700+o+1]<<16)|
+                                      ((uint32_t)ls[0x2700+o+2]<<8)|ls[0x2700+o+3];
+                        uint32_t rp = ((uint32_t)real2700[o]<<24)|((uint32_t)real2700[o+1]<<16)|
+                                      ((uint32_t)real2700[o+2]<<8)|real2700[o+3];
+                        if (bc != rp)
+                            fprintf(stderr, "   0x%04X: build=%08X real=%08X\n", 0x2700+o, bc, rp);
+                    }
+                    /* EMPIRICAL TEST (LBP_POLICY_CTX): overlay the REAL policy's
+                     * SpursTasksetContext onto binkspu's LS 0x2700, replacing the C
+                     * reimpl, then let binkspu run with it. If the movie plane fills
+                     * (not green) the policy's fuller ctx is the fix (H1); if still
+                     * green, the frame-output gate is Bink-layer (H2). Keeps the
+                     * build_context 0x100 kernel ctx (moduleId "TK") intact. */
+                    if (getenv("LBP_POLICY_CTX")) {
+                        memcpy(ls + 0x2700, real2700, sizeof real2700);
+                        fprintf(stderr, "[real-pm] OVERLAID policy ctx onto binkspu LS 0x2700 (LBP_POLICY_CTX)\n");
+                    }
+                    fflush(stderr);
+                }
+                #undef RDBE32
+            }
+            spu_serial_acquire();       /* one SPU task runs at a time (LBP_SPU_SERIAL) */
+            int32_t rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
+                                                1, j->have_r3 ? j->r3 : 0, 0);
+            /* YDKJ_CRI_RESUME: a real SPURS task is PERSISTENT -- on yield (num=0)
+             * the kernel re-enters it when work is signaled. Our HLE runs it once,
+             * so it polls the (concurrently PPU-updated) eaContext, finds no work,
+             * yields and exits before the PPU marks work-ready. Approximate the
+             * resume by re-running the task (fresh context re-read from eaContext)
+             * in a bounded loop until it actually DECODES (a >256B video GET sets
+             * g_cri_video_dma) or we time out. This does NOT fake data: the task
+             * only decodes if the PPU genuinely populated real work meanwhile. */
+            if (j->image_id == 22 && getenv("YDKJ_CRI_RESUME") && !g_cri_video_dma) {
+                for (int attempt = 0; attempt < 400 && !g_cri_video_dma; attempt++) {
+#ifdef _WIN32
+                    Sleep(3);
+#else
+                    /* The pause is the point: it is the window in which the
+                     * PPU marks work ready. Without it the 400 attempts are
+                     * spent before the producer runs at all. */
+                    { struct timespec _d = { 0, 3 * 1000 * 1000 }; nanosleep(&_d, NULL); }
+#endif
+                    memset(ls, 0, SPU_LS_SIZE);
+                    uint32_t e2 = 0;
+                    if (!spu_elf_load_to_ls(j->image, j->image_size, ls, &e2)) break;
+                    rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
+                                                1, j->have_r3 ? j->r3 : 0, 0);
+                    if (g_cri_video_dma) {
+                        fprintf(stderr, "[cri] RESUME: cri task DECODED real video (attempt %d)\n", attempt);
+                        break;
+                    }
+                }
+                if (!g_cri_video_dma)
+                    fprintf(stderr, "[cri] RESUME: no work-ready after 400 polls (PPU never marked work)\n");
+                fflush(stderr);
+            }
+            /* YDKJ_CRI_WAKE probe: on cri task (image 22) completion, wake any PPU
+             * completion-waiter (the SPU->PPU cellSpursEventFlag completion isn't
+             * propagated yet). Tests whether the game then advances to draw content. */
+            if (j->image_id == 22 && getenv("YDKJ_CRI_WAKE")) {
+                extern void ydkj_wake_all_event_flags(void);
+                ydkj_wake_all_event_flags();
+                fprintf(stderr, "[cri] YDKJ_CRI_WAKE: woke all event-flag waiters on cri completion\n");
+            }
+            /* SPU_LS_DUMP=<prefix>: write this job's whole local store when it
+             * ends. A reference dump from real hardware is a full local store,
+             * so the only way to ask "what ELSE is different" -- rather than
+             * checking one guessed word at a time -- is to diff all 256 KB. */
+            { const char* pfx = getenv("SPU_LS_DUMP");
+              if (pfx) { char path[512];
+                  snprintf(path, sizeof path, "%s_img%d.bin", pfx, j->image_id);
+                  FILE* f = fopen(path, "wb");
+                  if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
+                      fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); } } }
+            if (ps3_log_hot(&s_log_hot[2])) fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
+                    "(job ran to completion, did not loop) taskset=0x%08X task=%u\n",
+                    j->image_id, rc, j->taskset_ea, j->taskid);
+            spu_serial_release();
+            if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
+        }
+        /* Persistent LS is retained in its taskset slot for the next task; a
+         * per-dispatch LS is freed. */
+        if (!ts_slot) free(ls);
+    }
+    if (ts_slot) {
+#ifdef _WIN32
+        ReleaseSRWLockExclusive(&ts_slot->lock);
+#else
+        pthread_mutex_unlock(&ts_slot->lock);
+#endif
+    }
+    free(j);
+}
+
+/* Pooled task threads (Demon's Souls NOTES fix 126). The game starts ~1000-1500 short SPURS tasks a
+ * second, and each was a CreateThread with a 256 MB reservation plus thread start / exit in every
+ * loaded DLL (the graphics driver's included). A finished task thread now parks for up to
+ * SPU_POOL_IDLE_MS and runs the next task instead. A task never waits for a thread: with none idle
+ * the dispatcher creates one exactly as before, so the thread count is the peak number of tasks at
+ * once and tasks that wait on each other cannot starve. Between tasks the thread does what its exit
+ * did (the forget-range calls) and puts back the per-run thread-locals a fresh thread starts with
+ * (spu_async_task_tls_reset). SPU_TASK_POOL=0 = a thread per task, as before. The POSIX version is
+ * after the Windows one. */
+#ifndef SPU_POOL_IDLE_MS   /* a test may shorten it */
+#define SPU_POOL_IDLE_MS 2000
+#endif
+static int spu_task_pool_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPU_TASK_POOL"); on = !(e && *e == '0'); }
+    return on;
+}
+static void spu_async_task_tls_reset(void);
+#ifdef _WIN32
+typedef struct spu_pool_worker {
+    HANDLE                  ev;     /* auto-reset; set once a job is handed over */
+    spu_async_job* volatile job;
+    struct spu_pool_worker* next;
+} spu_pool_worker;
+static SRWLOCK          s_pool_lock = SRWLOCK_INIT;
+static spu_pool_worker* s_pool_idle;   /* under s_pool_lock */
+static spu_pool_worker* spu_pool_take(void)
+{
+    AcquireSRWLockExclusive(&s_pool_lock);
+    spu_pool_worker* w = s_pool_idle;
+    if (w) s_pool_idle = w->next;
+    ReleaseSRWLockExclusive(&s_pool_lock);
+    return w;
+}
+/* Park the calling task thread; returns the next job, or NULL when it should exit. */
+static spu_async_job* spu_pool_park(spu_pool_worker* w)
+{
+    if (!w->ev && !(w->ev = CreateEventW(NULL, FALSE, FALSE, NULL))) return NULL;
+    w->job = NULL;
+    AcquireSRWLockExclusive(&s_pool_lock);
+    w->next = s_pool_idle; s_pool_idle = w;
+    ReleaseSRWLockExclusive(&s_pool_lock);
+    if (WaitForSingleObject(w->ev, SPU_POOL_IDLE_MS) != WAIT_OBJECT_0) {
+        int listed = 0;
+        AcquireSRWLockExclusive(&s_pool_lock);
+        for (spu_pool_worker** l = &s_pool_idle; *l; l = &(*l)->next)
+            if (*l == w) { *l = w->next; listed = 1; break; }
+        ReleaseSRWLockExclusive(&s_pool_lock);
+        if (listed) return NULL;                 /* nobody took it: exit */
+        /* Taken meanwhile: that dispatcher stores the job and then signals exactly once. Always
+         * consume that signal, even when the job is already visible -- left on the auto-reset
+         * event it would wake the next park with no job, and the thread would exit while listed. */
+        if (WaitForSingleObject(w->ev, INFINITE) != WAIT_OBJECT_0) abort();
+    }
+    if (!w->job) abort();   /* every wake follows a hand-off */
+    return w->job;
+}
+static DWORD WINAPI spu_async_thread(LPVOID p) {
+    ps3_thread_name("spu job");
+    /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
+     * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
+     * instead of killing the process silently with 0x80000001. */
+    { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+    spu_pool_worker w = { NULL, NULL, NULL };
+    for (spu_async_job* j = (spu_async_job*)p; j; ) {
+        spu_async_run(j);
+        /* Nothing on this stack may stay in the lock-line reserver set. */
+        { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
+          extern void spu_coh_forget_range(uintptr_t, uintptr_t);
+          spu_coh_forget_range((uintptr_t)lo, (uintptr_t)hi);
+          spu_mfc_forget_range((uintptr_t)lo, (uintptr_t)hi); }
+        if (!spu_task_pool_on()) break;
+        /* Windows never decommits stack: a thread a deep task (a Bink brsl chain) left with a
+         * large committed stack exits as before and gives it back. */
+        { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
+          if (hi - (ULONG_PTR)((NT_TIB*)NtCurrentTeb())->StackLimit > (16u << 20)) break; }
+        spu_async_task_tls_reset();
+        j = spu_pool_park(&w);
+    }
+    if (w.ev) CloseHandle(w.ev);
+    return 0;
+}
+#else
+/* fix 126 on POSIX (Steam Deck, 2026-11-15). A thread per task cost more here than on Windows: a
+ * perf profile of 270 s of loading, walking and fighting sampled ~90,000 distinct task threads, and
+ * they spent ~37% of their time in libc creating and ending themselves and ~28% in the kernel (clone,
+ * and mmap / munmap of the 256 MB stack -- glibc's stack cache, 40 MB by default, cannot keep one, so
+ * every thread mapped and unmapped its own, with a TLB shootdown on every core) against ~32% in game
+ * code. Same pool as on Windows:
+ *  - Hand-off: one pool mutex, and a condition variable per idle worker. Taking a worker off the idle
+ *    list, storing its job and signalling it happen in ONE critical section, and the worker decides
+ *    to time out under the same lock, so while it is parked "listed" and "no job" are the same fact.
+ *    The Windows race (a dispatcher taking the thread just as its wait times out) therefore has no
+ *    window here: a worker that wakes, by timeout or spuriously, and finds no job is still listed
+ *    and either waits again or unlists itself and exits; one that finds a job was unlisted by the
+ *    dispatcher that stored it. Condition variables may wake spuriously, so a wake without a job
+ *    is not an abort as it is for the Windows event; the Windows check's counterpart is the abort
+ *    when a worker that has no job is not on the list. The signal is sent with the lock held: the
+ *    worker's record is on its own stack, and the lock is what keeps the worker from leaving
+ *    pthread_cond_timedwait and ending before the signal returns.
+ *  - The idle wait is timed on CLOCK_MONOTONIC (macOS has no pthread_condattr_setclock: the
+ *    default clock there, where a wall-clock step only moves when an idle worker exits).
+ *  - Between tasks: the forget-range calls over the thread's whole stack, now also on the way out
+ *    (a thread per task never made them on POSIX), and spu_async_task_tls_reset (audit there).
+ *  - Stack: Linux never gives back a page a deep task touched until the thread ends. Instead of
+ *    exiting like Windows does above 16 MB committed (which needs a commit figure Linux does not
+ *    keep per thread), a worker madvise(MADV_DONTNEED)s everything more than SPU_POOL_STACK_KEEP
+ *    below its stack top after every task. The live frames are within the top MB then (the trim is
+ *    noinline and checks its own frame), so it is all dead stack; a range with nothing mapped costs
+ *    one syscall that walks empty page tables and flushes no TLB (1.1 us on the Deck, against 63 us
+ *    for a thread create + exit with this stack, measured alone), and only a task that really went
+ *    deeper pays the zap. The top 16 MB stays mapped: every task touches the first few hundred KB
+ *    (its spu_context holds a whole local store), and not faulting those in again is part of the
+ *    point of keeping the thread.
+ *  - The worker is named "spu job", as on Windows (it used to keep its creator's name: "Havok PPU
+ *    T", "HighGraphic", "ChrInsManTh", "Core.Res.De").
+ * Not changed: the 256 MB reservation and its fallback to the default stack; SPU_TASK_POOL=0 runs
+ * one thread per task again (with the name and the exit-time forget-range). */
+#define SPU_POOL_STACK_KEEP (16u << 20)
+#if defined(__APPLE__)
+#  define SPU_POOL_CLOCK CLOCK_REALTIME
+#else
+#  define SPU_POOL_CLOCK CLOCK_MONOTONIC
+#endif
+typedef struct spu_pool_worker {
+    pthread_cond_t          cv;       /* signalled once a job is handed over */
+    int                     cv_ready;
+    spu_async_job*          job;      /* under s_pool_lock */
+    struct spu_pool_worker* next;     /* under s_pool_lock */
+} spu_pool_worker;
+static pthread_mutex_t  s_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static spu_pool_worker* s_pool_idle;   /* under s_pool_lock */
+/* Hand `j` to an idle worker. 0 = none idle: the caller makes a thread. */
+static int spu_pool_hand(spu_async_job* j)
+{
+    pthread_mutex_lock(&s_pool_lock);
+    spu_pool_worker* w = s_pool_idle;
+    if (w) {
+        s_pool_idle = w->next;
+        w->job = j;
+        pthread_cond_signal(&w->cv);   /* under the lock: w lives on the worker's stack */
+    }
+    pthread_mutex_unlock(&s_pool_lock);
+    return w != NULL;
+}
+/* Park the calling task thread; returns the next job, or NULL when it should exit. */
+static spu_async_job* spu_pool_park(spu_pool_worker* w)
+{
+    if (!w->cv_ready) {
+        pthread_condattr_t ca;
+        if (pthread_condattr_init(&ca) != 0) return NULL;
+#if !defined(__APPLE__)
+        if (pthread_condattr_setclock(&ca, SPU_POOL_CLOCK) != 0) { pthread_condattr_destroy(&ca); return NULL; }
+#endif
+        const int rc = pthread_cond_init(&w->cv, &ca);
+        pthread_condattr_destroy(&ca);
+        if (rc != 0) return NULL;
+        w->cv_ready = 1;
+    }
+    struct timespec dl;
+    clock_gettime(SPU_POOL_CLOCK, &dl);
+    dl.tv_sec  += SPU_POOL_IDLE_MS / 1000;
+    dl.tv_nsec += (long)(SPU_POOL_IDLE_MS % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&s_pool_lock);
+    w->job = NULL;
+    w->next = s_pool_idle; s_pool_idle = w;
+    while (!w->job) {
+        if (pthread_cond_timedwait(&w->cv, &s_pool_lock, &dl) == 0 || w->job) continue;
+        /* Timed out (or the wait failed) with no job, so nobody has taken this worker: it is still
+         * listed. Leave the list and exit. */
+        int listed = 0;
+        for (spu_pool_worker** l = &s_pool_idle; *l; l = &(*l)->next)
+            if (*l == w) { *l = w->next; listed = 1; break; }
+        pthread_mutex_unlock(&s_pool_lock);
+        if (!listed) abort();   /* only a hand-off unlists a parked worker, and it stores the job */
+        return NULL;
+    }
+    spu_async_job* const j = w->job;
+    pthread_mutex_unlock(&s_pool_lock);
+    return j;
+}
+/* The calling thread's stack, [*lo, *hi); both 0 when the host cannot say. */
+static void spu_self_stack(uintptr_t* lo, uintptr_t* hi)
+{
+    *lo = *hi = 0;
+#if defined(__APPLE__)
+    const pthread_t me = pthread_self();
+    *hi = (uintptr_t)pthread_get_stackaddr_np(me);
+    *lo = *hi - pthread_get_stacksize_np(me);
+#elif defined(__linux__)
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        void* addr = NULL; size_t size = 0;
+        if (pthread_attr_getstack(&a, &addr, &size) == 0 && addr && size) {
+            *lo = (uintptr_t)addr; *hi = *lo + size;
+        }
+        pthread_attr_destroy(&a);
+    }
+#endif
+}
+/* Give back the stack a deep task left more than SPU_POOL_STACK_KEEP below the top (see above).
+ * noinline: its own frame is then below every live byte of the caller's, whose frame may hold a
+ * whole inlined spu_context. */
+static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_t hi)
+{
+#if defined(__linux__) || defined(MADV_FREE)
+    if (!hi || hi - lo <= SPU_POOL_STACK_KEEP + (1u << 20)) return;
+    const uintptr_t pg = 4096u * 16u;   /* 64 KB: a multiple of every host page size */
+    const uintptr_t top = (hi - SPU_POOL_STACK_KEEP) & ~(pg - 1u);
+    const uintptr_t bottom = (lo + pg - 1u) & ~(pg - 1u);
+    /* Called from the thread's outermost frame: the live stack is far above `top`. */
+    const volatile char here = 0;
+    if (top <= bottom || (uintptr_t)&here < top + (1u << 20)) return;
+#  if defined(__linux__)
+    madvise((void*)bottom, top - bottom, MADV_DONTNEED);
+#  else
+    madvise((void*)bottom, top - bottom, MADV_FREE);
+#  endif
+#else
+    (void)lo; (void)hi;
+#endif
+}
+static void* spu_async_thread(void* p)
+{
+    ps3_thread_name("spu job");
+    uintptr_t lo, hi;
+    spu_self_stack(&lo, &hi);
+    spu_pool_worker w = { .cv_ready = 0, .job = NULL, .next = NULL };
+    for (spu_async_job* j = (spu_async_job*)p; j; ) {
+        spu_async_run(j);
+        /* Nothing on this stack may stay in the lock-line reserver set. */
+        if (hi) {
+            extern void spu_coh_forget_range(uintptr_t, uintptr_t);
+            spu_coh_forget_range(lo, hi);
+            spu_mfc_forget_range(lo, hi);
+        }
+        if (!spu_task_pool_on()) break;
+        spu_pool_trim_stack(lo, hi);
+        spu_async_task_tls_reset();
+        j = spu_pool_park(&w);
+    }
+    if (w.cv_ready) pthread_cond_destroy(&w.cv);
+    return NULL;
+}
+#endif
+
+int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                              uint32_t job_ea, uint32_t job_desc_size)
+{
+    if (!image || image_size == 0) return 0;
+
+    uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
+    spu_lifted_entry_fn fn = NULL;
+    int image_id = 0;
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    if (!fn) {
+        /* Capped: an unlifted job a title dispatches every frame (Tornado
+         * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
+         * and the logging itself distorts guest timing. */
+        { static unsigned long long miss_n = 0;
+          if (++miss_n <= 32 || miss_n % 100000 == 0)
+            fprintf(stderr, "[spurs-job] dispatch MISS fp=0x%016llX size=%u job=0x%08X (#%llu)\n",
+                    (unsigned long long)fp, image_size, job_ea, miss_n); }
+        spu_workload_report_miss("SPURS job", fp, image_size, job_ea);
+        /* SPU_DUMP_MISS=<dir>: write the unrecognised image out so it can be
+         * lifted and registered. SPURS job binaries are raw code+data blobs
+         * the title loads from its own data files -- unlike sys_spu_image
+         * programs they are NOT embedded ELFs in the EBOOT, so
+         * tools/extract_spu_images.py cannot find them and this is the only
+         * place the bytes exist. One file per fingerprint. */
+        { const char* _dir = getenv("SPU_DUMP_MISS");
+          if (_dir && *_dir) {
+              static uint64_t _seen[64]; static unsigned _nseen = 0;
+              unsigned _k = 0;
+              for (; _k < _nseen; _k++) if (_seen[_k] == fp) break;
+              if (_k == _nseen && _nseen < 64) {
+                  char _path[512];
+                  _seen[_nseen++] = fp;
+                  snprintf(_path, sizeof(_path), "%s/spujob_%016llX_%u.bin",
+                           _dir, (unsigned long long)fp, image_size);
+                  FILE* _f = fopen(_path, "wb");
+                  if (_f) {
+                      fwrite(image, 1, image_size, _f);
+                      fclose(_f);
+                      fprintf(stderr, "[spurs-job] dumped -> %s\n", _path);
+                  }
+              }
+          } }
+        return 0;
+    }
+    /* Two lines plus two explicit flushes PER JOB. A title running its audio
+     * chain does ~1500 jobs/s, so this alone was ~6k writes/s through one FILE
+     * lock, and it starved the guest threads competing for that lock badly
+     * enough to change what the title does (see ps3_log.h). Milestones stay;
+     * the per-job pair is verbose-only. */
+    int verbose = ps3_log_hot(&s_log_hot[3]);   /* fix 130: the pair, capped */
+    if (verbose) {
+        fprintf(stderr, "[spurs-job] dispatch HIT fp=0x%016llX image=%d job=0x%08X\n",
+                (unsigned long long)fp, image_id, job_ea);
+        fflush(stderr);
+    }
+    /* SPU_JOBPROF=<secs>: host time spent per job image, printed every <secs>.
+     * Jobs run synchronously on the pushing thread, so this is frame time. */
+    static int s_prof = -1;
+    if (s_prof < 0) { const char* e = getenv("SPU_JOBPROF"); s_prof = e ? atoi(e) : 0; }
+    struct timespec t0, t1;
+    if (s_prof) timespec_get(&t0, TIME_UTC);
+    int rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
+    if (s_prof) {
+        static double acc[64], last; static unsigned cnt[64];
+        timespec_get(&t1, TIME_UTC);
+        double now = t1.tv_sec + t1.tv_nsec * 1e-9;
+        unsigned k = (unsigned)image_id & 63;
+        acc[k] += now - (t0.tv_sec + t0.tv_nsec * 1e-9); cnt[k]++;
+        if (now - last >= s_prof) {
+            last = now;
+            for (unsigned i = 0; i < 64; i++) if (cnt[i]) {
+                fprintf(stderr, "[jobprof] image=%u n=%u total=%.2fs avg=%.2fms\n",
+                        i, cnt[i], acc[i], acc[i] * 1e3 / cnt[i]);
+                acc[i] = 0; cnt[i] = 0;
+            }
+        }
+    }
+    if (verbose) {
+        fprintf(stderr, "[spurs-job] job 0x%08X RETURNED rc=%d\n", job_ea, rc);
+        fflush(stderr);
+    }
+    return 1;
+}
+
+/* ---- SPURS task signal channel (real WAIT_SIGNAL semantics) --------------
+ *
+ * Mirrors the kernel/RPCS3 contract (spursTasksetProcessSyscall):
+ *   - _cellSpursSendSignal / cellSpursEventFlagSet mark the task's bit in the
+ *     taskset's `signalled` bitset (BE, in the GUEST CellSpursTaskset) and
+ *     wake it if sleeping.
+ *   - The WAIT_SIGNAL taskset syscall consumes a pending signal, or sleeps
+ *     the task until one arrives (POLL_SIGNAL-then-wait, no lost wakeups:
+ *     the guest bit is set under the same lock the waiter checks it).
+ * The bitset is guest state (SPU-visible); the host lock/condvar exist only
+ * to block and wake the task's host thread. */
+#include "spu_coherency.h"
+
+#ifdef _WIN32
+static SRWLOCK            s_sig_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_sig_cv;   /* zero-init == CONDITION_VARIABLE_INIT */
+#else
+static pthread_mutex_t s_sig_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_sig_cv   = PTHREAD_COND_INITIALIZER;
+#endif
+
+static uint64_t s_sig_epoch; // Protected by s_sig_lock, including the wait snapshot.
+static void spu_signal_lock(void)
+{
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_sig_lock);
+#else
+    pthread_mutex_lock(&s_sig_lock);
+#endif
+}
+static void spu_signal_unlock(void)
+{
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_sig_lock);
+#else
+    pthread_mutex_unlock(&s_sig_lock);
+#endif
+}
+static int spu_signal_wait(void)
+{
+#ifdef _WIN32
+    return !SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, 1000, 0);
+#else
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1;
+    return pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts) != 0;
+#endif
+}
+static void spu_taskset_wake_all(void)
+{
+    spu_signal_lock();
+    ++s_sig_epoch;
+#ifdef _WIN32
+    WakeAllConditionVariable(&s_sig_cv);
+#else
+    pthread_cond_broadcast(&s_sig_cv);
+#endif
+    spu_signal_unlock();
+}
+
+/* Parked identities and pending wake latches share one lock. Never hold it
+ * while acquiring lock-line or s_sig_lock: DMA notifications arrive with the
+ * lock-line lock already held. Snapshots are signalled after releasing it. */
+void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId);
+typedef struct { uint64_t key; uint32_t obj; } spu_parked_entry;
+static spu_parked_entry* s_parked;
+static size_t s_parked_cap, s_parked_hi;
+static SRWLOCK s_parked_lock = SRWLOCK_INIT;
+volatile int g_spu_parked_count;
+static int spu_taskset_consume_wake_locked(uint32_t taskset_ea);
+
+/* fix 114: the commit-interest filter (spu_coherency.h). Here, not in spu_channels.c, so a program
+ * that builds spu_workload.c alone (test_spu_workload_masked) still links. Every writer of a key a
+ * post-commit scan matches -- s_parked below, cellSpurs' s_ef_sync[].ea and s_inst[].ea -- calls this
+ * first. The set is unconditional and the release fence orders it before the caller's key store. */
+uint64_t g_spu_commit_interest[SPU_COMMIT_INTEREST_BITS / 64];
+void spu_commit_interest_add(uint32_t ea)
+{
+    const uint32_t h = (ea >> 7) & (SPU_COMMIT_INTEREST_BITS - 1u);
+    __atomic_fetch_or(&g_spu_commit_interest[h >> 6], 1ull << (h & 63u), __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void spu_taskset_parked_add(uint32_t taskset_ea, uint32_t taskId, uint32_t wait_obj)
+{
+    if (!taskset_ea || taskId >= 128) return;
+    const uint64_t key = ((uint64_t)taskset_ea << 32) | (taskId + 1u);
+    spu_commit_interest_add(taskset_ea + CSTS_SIGNALLED);   /* fix 114: before the key a commit scan matches */
+    AcquireSRWLockExclusive(&s_parked_lock);
+    size_t slot = s_parked_hi;
+    for (size_t i = 0; i < s_parked_hi; i++) {
+        if (s_parked[i].key == key) { slot = i; break; }
+        if (!s_parked[i].key && slot == s_parked_hi) slot = i;
+    }
+    if (slot == s_parked_cap)
+        s_parked = (spu_parked_entry*)ts_grow_table(s_parked, &s_parked_cap, sizeof(*s_parked));
+    if (!s_parked[slot].key)
+        __atomic_add_fetch(&g_spu_parked_count, 1, __ATOMIC_RELEASE);
+    s_parked[slot] = (spu_parked_entry){key, wait_obj};
+    if (slot >= s_parked_hi) s_parked_hi = slot + 1;
+    const int latched = spu_taskset_consume_wake_locked(taskset_ea);
+    ReleaseSRWLockExclusive(&s_parked_lock);
+    if (latched) spu_taskset_signal_task(taskset_ea, taskId);
+}
+
+void spu_taskset_parked_del(uint32_t taskset_ea, uint32_t taskId)
+{
+    if (!taskset_ea || taskId >= 128) return;
+    const uint64_t key = ((uint64_t)taskset_ea << 32) | (taskId + 1u);
+    AcquireSRWLockExclusive(&s_parked_lock);
+    for (size_t i = 0; i < s_parked_hi; i++) {
+        if (s_parked[i].key != key) continue;
+        s_parked[i] = (spu_parked_entry){0, 0};
+        __atomic_sub_fetch(&g_spu_parked_count, 1, __ATOMIC_RELEASE);
+        while (s_parked_hi && !s_parked[s_parked_hi - 1].key) s_parked_hi--;
+        break;
+    }
+    ReleaseSRWLockExclusive(&s_parked_lock);
+}
+
+/* Event bits owed to a task, keyed by the OBJECT it waits on (flag - 0x80).
+ *
+ * Writing the bits at Set time loses a race: the guest reads them from
+ * object+0x30 immediately on resuming, and a task that took the latched-wake
+ * path was never parked for the Set to target. So the Set only RECORDS what is
+ * owed, and the WAIT_SIGNAL handler writes it into guest memory just before it
+ * hands control back -- at which point the guest cannot yet have read it. */
+typedef struct { uint32_t obj; uint16_t bits; } spu_ef_pending;
+static spu_ef_pending* s_efbits;
+static size_t s_efbits_cap;
+static SRWLOCK s_efbits_lock = SRWLOCK_INIT;
+
+void spu_ef_bits_post(uint32_t obj, uint16_t bits)
+{
+    if (!obj || !bits) return;
+    AcquireSRWLockExclusive(&s_efbits_lock);
+    size_t slot = s_efbits_cap;
+    for (size_t i = 0; i < s_efbits_cap; i++) {
+        if (s_efbits[i].obj == obj) { slot = i; break; }
+        if (!s_efbits[i].obj && slot == s_efbits_cap) slot = i;
+    }
+    if (slot == s_efbits_cap)
+        s_efbits = (spu_ef_pending*)ts_grow_table(s_efbits, &s_efbits_cap, sizeof(*s_efbits));
+    s_efbits[slot].obj = obj;
+    s_efbits[slot].bits |= bits;
+    ReleaseSRWLockExclusive(&s_efbits_lock);
+}
+
+uint16_t spu_ef_bits_take(uint32_t obj)
+{
+    if (!obj) return 0;
+    uint16_t bits = 0;
+    AcquireSRWLockExclusive(&s_efbits_lock);
+    for (size_t i = 0; i < s_efbits_cap; i++) {
+        if (s_efbits[i].obj != obj) continue;
+        bits = s_efbits[i].bits;
+        s_efbits[i] = (spu_ef_pending){0, 0};
+        break;
+    }
+    ReleaseSRWLockExclusive(&s_efbits_lock);
+    return bits;
+}
+
+/* A direction-2 Set that finds NOBODY parked yet is a lost wakeup: the task
+ * parks a moment later and sleeps through the signal it was meant to get. Latch
+ * one pending wake per taskset; the next task to park consumes it instead of
+ * sleeping. One bit, not a counter -- SPURS signals are latched, not queued, so
+ * two Sets before a park must not buy two passes through the wait. */
+static uint32_t* s_wake_latch;
+static size_t s_wake_latch_cap;
+
+static int spu_taskset_consume_wake_locked(uint32_t taskset_ea)
+{
+    for (size_t i = 0; i < s_wake_latch_cap; i++)
+        if (s_wake_latch[i] == taskset_ea) { s_wake_latch[i] = 0; return 1; }
+    return 0;
+}
+
+void spu_taskset_latch_wake(uint32_t taskset_ea)
+{
+    if (!taskset_ea) return;
+    uint32_t tasks[128]; size_t n = 0;
+    AcquireSRWLockExclusive(&s_parked_lock);
+    // Recheck after the producer's earlier scan: a consumer may have parked.
+    for (size_t i = 0; i < s_parked_hi; i++)
+        if ((uint32_t)(s_parked[i].key >> 32) == taskset_ea)
+            tasks[n++] = (uint32_t)s_parked[i].key - 1u;
+    if (!n) {
+        size_t slot = s_wake_latch_cap;
+        for (size_t i = 0; i < s_wake_latch_cap; i++) {
+            if (s_wake_latch[i] == taskset_ea) { slot = i; break; }
+            if (!s_wake_latch[i] && slot == s_wake_latch_cap) slot = i;
+        }
+        if (slot == s_wake_latch_cap)
+            s_wake_latch = (uint32_t*)ts_grow_table(s_wake_latch, &s_wake_latch_cap, sizeof(*s_wake_latch));
+        s_wake_latch[slot] = taskset_ea;
+    }
+    ReleaseSRWLockExclusive(&s_parked_lock);
+    for (size_t i = 0; i < n; i++) spu_taskset_signal_task(taskset_ea, tasks[i]);
+}
+
+int spu_taskset_consume_wake(uint32_t taskset_ea)
+{
+    if (!taskset_ea) return 0;
+    AcquireSRWLockExclusive(&s_parked_lock);
+    const int result = spu_taskset_consume_wake_locked(taskset_ea);
+    ReleaseSRWLockExclusive(&s_parked_lock);
+    return result;
+}
+
+int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj)
+{
+    if (!taskset_ea) return 0;
+    uint32_t tasks[128]; size_t n = 0;
+    AcquireSRWLockShared(&s_parked_lock);
+    for (size_t i = 0; i < s_parked_hi; i++) {
+        const spu_parked_entry entry = s_parked[i];
+        if ((uint32_t)(entry.key >> 32) != taskset_ea) continue;
+        if (wait_obj && entry.obj && entry.obj != wait_obj) continue;
+        tasks[n++] = (uint32_t)entry.key - 1u;
+    }
+    ReleaseSRWLockShared(&s_parked_lock);
+    for (size_t i = 0; i < n; i++) spu_taskset_signal_task(taskset_ea, tasks[i]);
+    return (int)n;
+}
+
+/* Set or clear a task's bit in the guest `signalled` bitset from a host thread.
+ *
+ * SPU tasks update this same line with GETLLAR/PUTLLC (a task signalling
+ * another, or a barrier releasing its waiters), and those commits are
+ * serialised by the lock-line lock, not by s_sig_lock. vm_write32 takes that
+ * lock for the store, but the vm_read32 before it was outside it, so an SPU
+ * commit landing between the read and the write was overwritten with the stale
+ * word. Twisted Metal's post-FX barrier lost a wake exactly so: the releaser set
+ * task 4's bit, task 3's thread cleared its own bit from a word read just
+ * before, task 4 slept forever and the frame label stopped advancing after two
+ * frames. Do the whole read-modify-write under the lock, as a PPU atomic would,
+ * and drop every reservation on the line. */
+static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
+{
+    extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
+    extern void spu_coh_notify_write(uint32_t);
+    extern uint8_t* vm_base;
+    /* Raw guest bytes, not vm_read32/vm_write32: vm_write32 takes the lock-line
+     * lock itself when an SPU has the line reserved, and the lock does not
+     * nest. */
+    const uint32_t word = taskset_ea + CSTS_SIGNALLED + (taskId / 32u) * 4u;
+    const uint32_t mask = (1u << 31) >> (taskId % 32u);
+    uint8_t* p = vm_base + word;
+    spu_lockline_lock();
+    uint32_t v = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    v = set ? (v | mask) : (v & ~mask);
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+    spu_coh_notify_write(word);
+    spu_lockline_unlock();
+}
+
+/* Wake WAIT_SIGNAL sleepers when the signalled line is written, including by
+ * guest SPU/PPU atomics that bypass spu_taskset_signal_task. Coherence calls
+ * this with lock-line held; the guest bit remains the only predicate. */
+static void spu_taskset_wake_written(void* opaque)
+{
+    (void)opaque;
+    spu_taskset_wake_all();
+}
+
+/* Consume under the same lock that guest atomic/host signal stores use.
+ * The signal mutex must NOT be held here: coherence notifies its condition
+ * variable while holding lock-line, so the reverse nesting would deadlock. */
+static int spu_signalled_take(uint32_t taskset_ea, uint32_t taskId)
+{
+    const uint32_t word = taskset_ea + CSTS_SIGNALLED + (taskId / 32u) * 4u;
+    const uint32_t mask = (1u << 31) >> (taskId % 32u);
+    uint8_t* p = vm_base + word;
+    spu_lockline_lock();
+    uint32_t value = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    if (!(value & mask)) { spu_lockline_unlock(); return 0; }
+    value &= ~mask;
+    p[0] = (uint8_t)(value >> 24); p[1] = (uint8_t)(value >> 16);
+    p[2] = (uint8_t)(value >> 8); p[3] = (uint8_t)value;
+    spu_coh_notify_write(word);
+    spu_lockline_unlock();
+    return 1;
+}
+
+/* Deliver a signal to a task (callable from any PPU/host thread). */
+void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
+{
+    if (!taskset_ea || taskId >= 128) return;
+    /* Update before taking s_sig_lock: watched-line notifications run under
+     * lock-line and take s_sig_lock, so lock-line must never nest inside it. */
+    spu_signalled_update(taskset_ea, taskId, 1);
+    spu_taskset_wake_written(NULL);
+    if (ps3_log_verbose()) { static SPU_THREAD_LOCAL int _n = 0; if (PS3_LOG_FIRST(_n, 24))
+        fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
+                taskId, taskset_ea); fflush(stderr); }
+    /* SPU_SIG_STATS=1: signals per second per (taskset, task, caller). */
+    { static SPU_THREAD_LOCAL int s_on = -1; if (s_on < 0) s_on = getenv("SPU_SIG_STATS") ? 1 : 0;
+      if (s_on) {
+          static SPU_THREAD_LOCAL uint32_t ts[32], tk[32]; static SPU_THREAD_LOCAL uintptr_t ca[32]; static SPU_THREAD_LOCAL unsigned cnt[32];
+          static SPU_THREAD_LOCAL unsigned long long t0;
+          extern unsigned long long ps3_ms_now(void);
+          const uintptr_t c = (uintptr_t)__builtin_return_address(0);
+          for (int i = 0; i < 32; i++) {
+              if (cnt[i] && ts[i] == taskset_ea && tk[i] == taskId && ca[i] == c) { cnt[i]++; break; }
+              if (!cnt[i] && !ts[i]) { ts[i] = taskset_ea; tk[i] = taskId; ca[i] = c; cnt[i] = 1; break; }
+          }
+          unsigned long long now = ps3_ms_now();
+          if (!t0) t0 = now;
+          if (now - t0 >= 5000) {
+              for (int i = 0; i < 32 && ts[i]; i++) {
+                  fprintf(stderr, "[sig-stats] taskset=0x%08X task=%u caller=%p %.1f/s\n",
+                          ts[i], tk[i], (void*)ca[i], cnt[i] * 1000.0 / (now - t0));
+                  cnt[i] = 0; ts[i] = 0;
+              }
+              t0 = now;
+          }
+      } }
+}
+
+/* A successful PUTLLC/PUTLLUC committed the 128-byte guest line `line`.
+ *
+ * A task signalling another task does it on the SPU, as libspurs does: a
+ * GETLLAR/PUTLLC loop that sets the target's bit in the taskset's signalled
+ * bitset. That updates the guest bit the waiter checks but never touches
+ * s_sig_cv, so the parked task only saw it when its 1 s timed wait ran out.
+ * Twisted Metal's post-FX pipeline chains its six tasks this way several
+ * times a frame and took 4 s or more per frame. Wake the waiters whenever a
+ * line holding a parked taskset's signalled bitset is committed; a commit
+ * that did not signal them only costs a spurious wake, which the wait loop
+ * re-checks. */
+void spu_taskset_line_committed(uint32_t line)
+{
+    if (!__atomic_load_n(&g_spu_parked_count, __ATOMIC_ACQUIRE)) return;
+    int found = 0;
+    AcquireSRWLockShared(&s_parked_lock);
+    for (size_t i = 0; i < s_parked_hi; i++) {
+        const uint64_t key = s_parked[i].key;
+        if (key && (((uint32_t)(key >> 32) + CSTS_SIGNALLED) & ~127u) == line) { found = 1; break; }
+    }
+    ReleaseSRWLockShared(&s_parked_lock);
+    if (found) spu_taskset_wake_written(NULL);
+}
+
+/* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
+ * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
+ * until one is delivered. Returns 0 (the syscall's success rc). */
+int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+{
+    if (!taskset_ea || taskId >= 128) return 0;
+    /* ran= is the wall time this task spent OUT of the wait (decode/mix work
+     * per round) -- decisive for "is the Bink decode CPU-bound". TLS: each
+     * task runs on its own host thread. */
+    static _Thread_local unsigned long long s_wait_exit_ms;
+    const int verbose = ps3_log_verbose();
+    if (verbose) { extern unsigned long long ps3_ms_now(void);
+      unsigned long long _now = ps3_ms_now();
+      static SPU_THREAD_LOCAL unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
+        fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums t%lu\n",
+                _n, taskId, taskset_ea,
+                s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull,
+#ifdef _WIN32
+                (unsigned long)GetCurrentThreadId()
+#else
+                0ul
+#endif
+                ); }
+    /* LBP_SYNC_ACK: taskset sync-lane bookkeeping. On real SPURS the taskset
+     * POLICY MODULE advances the per-SPU progress lanes (sync+0x40+16*row:
+     * ticket u16 @+0, consumer lanes @+2..) as tasks are processed; our HLE
+     * runs the task on a dedicated thread and re-runs the PM ~never, so the
+     * lanes froze and the skip path's min-of-lanes barrier (sub_4D3730) hung
+     * forever. A task ENTERING WAIT_SIGNAL has by definition drained all work
+     * dispatched to it, so advancing the active lanes to the published ticket
+     * here is semantically the PM's bookkeeping, batched. Validation gate. */
+    if (getenv("LBP_SYNC_ACK")) {
+        extern uint32_t g_barrier_sync_watch;
+        uint32_t b = g_barrier_sync_watch;
+        if (b) {
+            for (int row = 0; row < 4; row++) {
+                uint32_t p = b + 0x40 + 16u * (uint32_t)row;
+                extern uint8_t* vm_base;
+                uint16_t ticket = (uint16_t)((vm_base[p] << 8) | vm_base[p+1]);
+                for (int lane = 0; lane < 7; lane++) {
+                    uint32_t la = p + 2 + 2u * (uint32_t)lane;
+                    uint16_t cur = (uint16_t)((vm_base[la] << 8) | vm_base[la+1]);
+                    if (cur != 0xFFFF && cur < ticket) {
+                        vm_base[la]   = (uint8_t)(ticket >> 8);
+                        vm_base[la+1] = (uint8_t)ticket;
+                    }
+                }
+            }
+            { static int _a = 0; if (PS3_LOG_FIRST(_a, 8))
+                fprintf(stderr, "[sync-ack] lanes advanced to tickets (sync=0x%08X)\n", b); }
+        }
+    }
+    unsigned secs = 0;
+    /* LBP_WS_DRAIN=<secs>: EXPERIMENT (general work-drained approximation).
+     * A task ENTERING WAIT_SIGNAL has drained the work dispatched to it. In our
+     * one-shot SPU model the producer task ran to completion already, so the
+     * signal never arrives and the consumer blocks forever (movie/audio/loading
+     * deadlock). If set, after <secs> of no real signal we RETURN rc=0 as if the
+     * kernel resumed the task with "no pending work" -- lets it run its post-wait
+     * path (complete its loop / set completion flags) instead of hanging. 0/unset
+     * keeps the block-forever behaviour. Reversible, opt-in. */
+    unsigned drain = 0; { const char* e = getenv("LBP_WS_DRAIN"); if (e) { drain = (unsigned)atoi(e); if (!drain) drain = 1; } }
+    int drained = 0;
+    /* Release the global SPU-serial lock while parked so another SPU task can
+     * run (and possibly signal us); re-acquired before returning to resume. */
+    spu_serial_release();
+    spu_coh_watch watch;
+    spu_lockline_lock();
+    spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
+    spu_lockline_unlock();
+    spu_signal_lock();
+    for (;;) {
+        const uint64_t epoch = s_sig_epoch;
+        spu_signal_unlock();
+        const int signalled = spu_signalled_take(taskset_ea, taskId);
+        const int down = !signalled && spu_taskset_is_down(taskset_ea);
+        spu_signal_lock();
+        if (signalled) break;
+        if (down) { drained = 1; break; }
+        /* A notification between the predicate check and reacquiring the
+         * mutex requires a recheck, not a sleep that could miss that wake. */
+        if (epoch != s_sig_epoch) continue;
+        if (spu_signal_wait()) {
+            static SPU_THREAD_LOCAL int shown;
+            ++secs;
+            if (PS3_LOG_FIRST(shown, 16))
+                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping %us in WAIT_SIGNAL\n",
+                        taskId, taskset_ea, secs);
+            if (drain && secs >= drain) { drained = 1; break; }
+        }
+    }
+    spu_signal_unlock();
+    spu_lockline_lock();
+    spu_coh_watch_remove(&watch);
+    spu_lockline_unlock();
+    if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
+        fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
+                "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
+    spu_serial_acquire();       /* resume: re-take the serial lock */
+    if (verbose) { extern unsigned long long ps3_ms_now(void);
+      s_wait_exit_ms = ps3_ms_now(); }   /* stamp for the next entry's ran= */
+    return 0;
+}
+
+/* Thread creation did not accept the job. Undo both reservations so a retry
+ * can start it and Join does not wait for a worker that will never exist. */
+static void spu_async_cancel(spu_async_job* j)
+{
+    if (s_ts_held) {
+        if (j->taskset_ea && j->taskid < 128) {
+            uint8_t* run = ts_running(j->taskset_ea);
+            if (run) run[j->taskid / 8] &= (uint8_t)~(0x80u >> (j->taskid & 7));
+        }
+    } else {
+        spu_taskset_mark(j->taskset_ea, j->taskid, 0);
+    }
+    ts_live_add(j->taskset_ea, -1);
+    free(j);
+}
+
+int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+                                uint32_t args_ea)
+{
+    if (!image || image_size == 0) return 0;
+
+    uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
+    spu_lifted_entry_fn fn = NULL;
+    int image_id = 0;
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    if (!fn) {
+        /* SPU_DUMP_MISS also applies here. The sync path has written the
+         * unrecognised image out for a while and the async path did not, so a
+         * workload policy module -- which is always dispatched async, being a
+         * persistent worker -- could only ever report a fingerprint you had no
+         * way to resolve. These blobs are not ELFs in the EBOOT, so this dump
+         * is the only place their bytes exist. */
+        { const char* _dir = getenv("SPU_DUMP_MISS");
+          if (_dir && *_dir) {
+              static uint64_t _seen[64]; static unsigned _nseen = 0;
+              unsigned _k = 0;
+              for (; _k < _nseen; _k++) if (_seen[_k] == fp) break;
+              if (_k == _nseen && _nseen < 64) {
+                  char _path[512];
+                  _seen[_nseen++] = fp;
+                  snprintf(_path, sizeof(_path), "%s/spujob_%016llX_%u.bin",
+                           _dir, (unsigned long long)fp, image_size);
+                  FILE* _f = fopen(_path, "wb");
+                  if (_f) { fwrite(image, 1, image_size, _f); fclose(_f);
+                      fprintf(stderr, "[spu_workload] wrote %s\n", _path); }
+              }
+          } }
+        fprintf(stderr, "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
+                (unsigned long long)fp, image_size);
+        spu_workload_report_miss("async task", fp, image_size, args_ea);
+        return 0;
+    }
+
+    spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
+    if (!j) return 0;
+    j->image = image; j->image_size = image_size; j->args_ea = args_ea;
+    j->fn = fn; j->image_id = image_id;
+    /* Capture the taskset+taskid NOW (PPU thread, right after cellSpursCreateTask
+     * set the globals for THIS task). Reading them later in the async thread races
+     * the next CreateTask overwriting the single-slot globals -- with two audio
+     * tasks that made both run task 1's descriptor. */
+    { extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+      j->taskset_ea = g_ydkj_real_taskset_ea; j->taskid = g_ydkj_real_taskid;
+      /* ...unless cellSpursCreateTask on THIS thread named the task explicitly.
+       * The globals are shared by every PPU thread: Demon's Souls creates Havok
+       * tasks on one thread while its particle system creates tasks on another,
+       * and a CreateTask landing between the other's store and this read made a
+       * particle task run with Havok's TaskInfo (its parameter-block DMA used
+       * Havok's argument words, the table base came out 0, and the task asserted
+       * on "\x7FELF" read from address 0). */
+      if (t_dispatch_task_set) {
+          j->taskset_ea = t_dispatch_taskset; j->taskid = t_dispatch_taskid;
+          t_dispatch_task_set = 0;
+      } }
+    /* Mark the task running NOW, not when its thread starts: in that gap another
+     * task's exit saw it ready-but-not-running and started it a second time
+     * (Twisted Metal's level-load inflate tasks each ran twice, concurrently). */
+    spu_taskset_mark(j->taskset_ea, j->taskid, 1);
+    /* Capture the SPURS task r3 NOW (PPU thread, synchronous) from the game's
+     * descriptor at eaContext+0x10 = {0x40-marker handle, workload EAs}; the
+     * async SPU thread reading it later would race the PPU stack. word1 is
+     * overridden to args_ea (eaContext) in spu_run_lifted_job_abi. */
+    j->have_r3 = 0;
+    if (args_ea) {
+        extern uint8_t* vm_base;
+        const uint8_t* c = vm_base + args_ea + 0x10;
+        for (int k = 0; k < 4; k++)
+            j->r3[k] = ((uint32_t)c[k*4]<<24)|((uint32_t)c[k*4+1]<<16)|
+                       ((uint32_t)c[k*4+2]<<8)|c[k*4+3];
+        if ((j->r3[0] >> 16) == 0x40) j->have_r3 = 1;   /* valid marker */
+    }
+
+    if (ps3_log_hot(&s_log_hot[4])) fprintf(stderr,
+        "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
+        (unsigned long long)fp, args_ea, image_id);
+    if (args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
+        static int _d=0; if (PS3_LOG_FIRST(_d, 1)) {
+            /* Dump a larger window of the task context buffer + scan for any word
+             * that looks like the LS[0xBEC0] target (i.e. a small LS-range value),
+             * to see if the kernel-restored LS data lives here (real game data). */
+            /* The policy module restores the task context from a save buffer into
+             * LS 0xB200; LS[0xBEC0] = ctxbuf + 0xCC0. Check the heap-EA candidates
+             * in the descriptor for a save buffer whose +0xCC0/+0xCC8 holds a
+             * small LS pointer (a valid P for LS[0xBEC8]). */
+            uint32_t cand[5];
+            cand[0]=((uint32_t)c[0x14]<<24)|((uint32_t)c[0x15]<<16)|((uint32_t)c[0x16]<<8)|c[0x17];
+            cand[1]=((uint32_t)c[0x1C]<<24)|((uint32_t)c[0x1D]<<16)|((uint32_t)c[0x1E]<<8)|c[0x1F];
+            cand[2]=((uint32_t)c[0x98]<<24)|((uint32_t)c[0x99]<<16)|((uint32_t)c[0x9A]<<8)|c[0x9B];
+            cand[3]=((uint32_t)c[0xB8]<<24)|((uint32_t)c[0xB9]<<16)|((uint32_t)c[0xBA]<<8)|c[0xBB];
+            cand[4]=((uint32_t)c[0x16C]<<24)|((uint32_t)c[0x16D]<<16)|((uint32_t)c[0x16E]<<8)|c[0x16F];
+            for (int ci=0; ci<5; ci++) {
+                uint32_t ea=cand[ci]; if (!ea || ea>=0x10000000) continue;
+                const uint8_t* b = vm_base + ea + 0xCC0;
+                fprintf(stderr, "[ctxbuf cand 0x%08X +0xCC0]:", ea);
+                for (int k=0;k<0x20;k+=4) {
+                    uint32_t w=((uint32_t)b[k]<<24)|((uint32_t)b[k+1]<<16)|((uint32_t)b[k+2]<<8)|b[k+3];
+                    fprintf(stderr, " %08X%s", w, (w>0&&w<0x40000)?"<LS":"");
+                }
+                fprintf(stderr, "\n");
+            } } }
+
+    /* Join must see an accepted job even if its host thread has not started.
+     * Counting on worker entry let Join return zero and the guest reuse the
+     * taskset while this job was still waiting to be scheduled. */
+    ts_live_add(j->taskset_ea, +1);
+#ifdef _WIN32
+    /* 256MB RESERVE (not commit): the Bink SPU decoder's per-macroblock brsl
+     * chains are deep host call chains with fat lifted frames -- a 1MB stack
+     * blew the guard page (STATUS_GUARD_PAGE_VIOLATION 0x80000001, silent
+     * process death) the moment the real decode path first executed. */
+    if (spu_task_pool_on()) {   /* fix 126: an idle task thread takes it */
+        spu_pool_worker* w = spu_pool_take();
+        if (w) { w->job = j; SetEvent(w->ev); return 1; }
+    }
+    HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
+                             STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!th) { spu_async_cancel(j); return 0; }
+    CloseHandle(th);   /* detached */
+#else
+    /* Same 256 MB reservation, for the same reason: pthread stacks are
+     * mmap'd and committed on touch, so this reserves address space rather
+     * than memory. The default is 512 KB on Darwin, half the 1 MB that blew
+     * the guard page above. */
+    if (spu_task_pool_on() && spu_pool_hand(j)) return 1;   /* fix 126: an idle task thread takes it */
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    int prc = EINVAL;
+    if (pthread_attr_setstacksize(&attr, 256u << 20) == 0)
+        prc = pthread_create(&th, &attr, spu_async_thread, j);
+    pthread_attr_destroy(&attr);
+    /* A host that will not reserve that much still gets the thread, on the
+     * default stack: a shallow SPU job runs there, and a deep one dying
+     * beats never dispatching at all. */
+    if (prc != 0)
+        prc = pthread_create(&th, NULL, spu_async_thread, j);
+    if (prc != 0) { spu_async_cancel(j); return 0; }
+    pthread_detach(th);
+#endif
+    return 1;
+}
+
+/* fix 126: what a pooled task thread puts back between tasks, so the next task starts with the
+ * values a new thread has. Everything else thread-local in its path is a getenv cache, a log
+ * counter, a cache keyed so a stale entry cannot hit, or set before use (NOTES fix 126).
+ *
+ * POSIX audit (2026-11-15): every thread-local and per-thread host state reachable from
+ * spu_async_thread -- runtime/spu, the lifted images in port/spu, the libs/spurs, lv2 and gcm hooks an
+ * SPU task calls, the win32 shim -- with what a pooled worker does about it. "reset" = here.
+ *   spu_workload.c  t_dispatch_task{set,setid,id}   reset (set by a CreateTask on this thread, read by
+ *                                                   the next dispatch; spu_taskset_task_exited sets it)
+ *                   g_spu_cur_taskset               reset (also set at the start of every run)
+ *                   g_spu_ts_memo                   reset (keyed by ea + generation; cleared anyway)
+ *                   s_ts_held                       reset (cleared by its own exit path; a halt cannot
+ *                                                   cross it, but a stale 1 disables marking)
+ *                   s_wait_exit_ms                  kept: only the ran= of a capped log line
+ *   spu_channels.c  t_mfc_light, s_exit_seen        reset (spu_channels_task_tls_reset)
+ *                   s_spu_halt_env / _armed         kept: saved and restored around every run, so 0
+ *                                                   between tasks
+ *                   s_mfc_recent                    kept: generation-keyed; the context's release
+ *                                                   (and the forget-range) bump the generation, so the
+ *                                                   next task's context at the same stack address
+ *                                                   misses
+ *                   t_lookup_memo                   kept: keyed by the registry count
+ *                   t_dcache                        kept: keyed by the context's dcache_id, unique per
+ *                                                   context lifetime
+ *                   t_spin, t_ft_busy0, ft_*, SPU_IDLE_STATS / PM-trace / ovl-dump / trace statics
+ *                                                   kept: diagnostics (log counts, PS3_FTRACE spans)
+ *   spu_dma.h       t_rep, t_dma_repeat_log         reset (spu_channels_task_tls_reset)
+ *                   SPU_MFC_TRACE statics           kept: diagnostics
+ *                   g_wws_batch_gets                kept: policy-module counter, diffed per run
+ *   spu_drain.c     g_spu_trampoline_fn             kept: cleared at the start of every run
+ *                   g_spu_pch*, t_recent, s_n       kept: pc history and counts for post-mortem logs
+ *   spurs_policy.c, spurs_job.c, cellSpurs.c        not on this path: policy modules and SPURS jobs
+ *                   (g_spurs_pm_*, g_spurs_job_*)   run on their own threads; set before use there
+ *   spu_dispatch_mt.c PS3_SPU_PCWATCH statics       kept: diagnostics
+ *   port/spu 0001   t_n, t_hint                     kept: keyed by g_spu_stack_reset_count
+ *   port/spu 0010   spu0010_mix_busy                kept: bracketed set/clear around a SYNTH2_MIX_CHECK
+ *                                                   replay (diagnostic mode only)
+ *   ppu_loader.cpp, host_stubs.c, ds_guest_setjmp.cpp, cellFiber.c (g_active_ctx, g_trampoline_fn,
+ *                   t_cb_slot, t_sj, t_cur ...)     not on this path: PPU code; an SPU task makes no
+ *                                                   guest call (ppu_guest_call restores them anyway)
+ *   sys_timer.c     s_usleep_timer                  not on this path (and a reusable handle)
+ *   win32_compat.c  t_last_error                    kept: read only after a failing call sets it
+ *                   t_current_thread / adopt key    kept: the same OS thread, so the same identity;
+ *                                                   released by the key destructor when it exits
+ *   host thread     name                            set once ("spu job")
+ *                   signal mask, nice, affinity,    kept: inherited from the creator and changed by
+ *                   scheduling policy               nothing on this path; on Linux the threads that
+ *                                                   dispatch tasks all run with the defaults
+ *                   MXCSR                           kept: only image 10's mixer changes it, and it
+ *                                                   restores it before leaving the loop
+ *                   sigaltstack                     none is installed on any thread
+ *                   stack contents                  dead below the outermost frame; a context left
+ *                                                   registered there is dropped by the forget-range */
+static void spu_async_task_tls_reset(void)
+{
+    extern void spu_channels_task_tls_reset(void);
+    t_dispatch_task_set = 0; t_dispatch_taskset = 0; t_dispatch_taskid = 0;
+    g_spu_cur_taskset = 0;
+    memset(&g_spu_ts_memo, 0, sizeof g_spu_ts_memo);
+    s_ts_held = 0;
+    spu_channels_task_tls_reset();
+}
