@@ -273,6 +273,21 @@ check(not _unknown,
       "every m_bootGuard-> call exists in BootGuard" +
       (f" (unknown: {', '.join(_unknown)})" if _unknown else ""))
 
+# Boot log and apartment regressions (Series S instant exit, zero logs):
+# the log must not depend on LOCALAPPDATA or buffered CRT fopen, and the
+# apartment must be multi-threaded (Microsoft's C++/WinRT samples call
+# winrt::init_apartment() before CoreApplication::Run).
+print()
+print("== Boot log and apartment ==")
+check("getenv(\"LOCALAPPDATA\")" not in _shell_cpp,
+      "boot log does not read LOCALAPPDATA")
+check("CreateFile2FromAppW" in _shell_cpp and "FILE_FLAG_WRITE_THROUGH" in _shell_cpp,
+      "boot log writes through with CreateFile2FromAppW")
+check("apartment_type::single_threaded" not in _shell_cpp,
+      "no single-threaded apartment before CoreApplication::Run")
+check("apartment_type::multi_threaded" in _shell_cpp,
+      "apartment is multi-threaded (matches Microsoft C++/WinRT samples)")
+
 check("Arm(" in _shell_cpp, "boot guard is armed before guest code")
 check("TickHealthyFrame" in _shell_cpp or "Clear()" in _shell_cpp,
       "boot guard can disarm after a healthy run")

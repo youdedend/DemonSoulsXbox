@@ -138,15 +138,17 @@ private:
  *
  * Xbox Dev Mode gives no console, so the first launch on a Series S is
  * diagnosed entirely from this file. It is opened as the first statement of
- * wWinMain, before the apartment, before any WinRT call, using nothing but the
- * CRT and kernel32, and every line is flushed immediately: whatever happens
- * next, the file holds the last step that ran.
+ * wWinMain, before the apartment and before any WinRT call, and every line is
+ * written through and flushed: whatever happens next, the file holds the last
+ * step that ran.
  *
- * The initial path is %LOCALAPPDATA%\DemonSoulsXbox\ds_boot.log (CRT only).
- * Once the apartment is up, bootlog_relocate() moves it to
- * ApplicationData::Current().LocalFolder() -- i.e. LocalState\ds_boot.log,
- * the folder Xbox Device Portal exposes for the package -- carrying the lines
- * already written across.
+ * Files go through CreateFile2FromAppW, not the CRT. The initial file is a
+ * fresh per-launch ds_boot.log in GetTempPathW(). Lines written before any
+ * file is open are buffered and written in order when one opens. Once the
+ * apartment is up, bootlog_relocate_into_localfolder() copies the log to
+ * ApplicationData::Current().LocalFolder() -- LocalState\ds_boot.log, the
+ * folder Xbox Device Portal exposes -- and appends across launches. Never
+ * depend on LOCALAPPDATA here.
  * ------------------------------------------------------------------------- */
 bool   bootlog_open(void);                       /* line 1 of wWinMain */
 void   bootlog_relocate_into_localfolder(void);  /* after init_apartment */

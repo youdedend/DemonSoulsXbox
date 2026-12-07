@@ -16,6 +16,7 @@
  *      stack memory, which the Xbox fastfails as STATUS_HEAP_CORRUPTION.
  */
 #include <windows.h>
+#include <fileapifromapp.h>   /* CreateFile2FromAppW, CreateDirectoryFromAppW */
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -51,136 +53,223 @@ using namespace winrt::Windows::Graphics::Display::Core;
 
 /* ------------------------------------------------------------------ boot log */
 
+/* Why this looks the way it does (see XboxShell.h, "Boot log"):
+ *
+ *  - Nothing here reads LOCALAPPDATA or uses buffered fopen. On Xbox the
+ *    CRT path failed silently under AppContainer, which left zero logs. Files
+ *    are opened with CreateFile2FromAppW (the API xbox_safe_mode.h and
+ *    uwp_fs.h already use), with FILE_FLAG_WRITE_THROUGH, and every line is
+ *    flushed, so a fault a few instructions later still leaves the trace.
+ *  - Line 1 runs before the apartment, so it cannot ask ApplicationData for
+ *    LocalState yet. It writes a fresh per-launch file in the package temp
+ *    folder (GetTempPathW is plain Win32). After the apartment,
+ *    bootlog_relocate_into_localfolder() copies that file into
+ *    LocalState\ds_boot.log, the folder Device Portal exposes.
+ *  - Lines written before any file is open are buffered and written in order
+ *    when one opens, so nothing is dropped.
+ *  - bootlog_open() is idempotent. Resuming calls it again, and the old
+ *    fopen("w") truncated the log on every resume.
+ */
 namespace {
 
-/* The live log. Opened with fopen at the first line of wWinMain and flushed
- * after every write, so a fastfail a few milliseconds later still leaves the
- * full trace on disk. */
-FILE*       g_log = nullptr;
-std::string g_log_path;
-std::mutex  g_log_mutex;
+constexpr size_t kPendingCap = 64 * 1024;
 
-/* CRT-only LocalAppData path -- getenv is available before the apartment. */
-std::string crt_localappdata() {
-    const char* p = getenv("LOCALAPPDATA");
-    return (p && *p) ? std::string(p) : std::string();
+HANDLE       g_log = INVALID_HANDLE_VALUE;
+std::wstring g_log_path;    /* full path of the open file, empty when none */
+std::string  g_pending;     /* lines written before any file was open */
+std::mutex   g_log_mutex;
+
+/* Leaf-first creation, as in the playbook's xbox_boot_log.h: recurse to the
+ * parent only on ERROR_PATH_NOT_FOUND, never walk from the drive root. */
+bool make_dirs_leaf_first(std::wstring const& dir) {
+    if (dir.empty()) return false;
+    if (CreateDirectoryFromAppW(dir.c_str(), nullptr)) return true;
+    DWORD const err = GetLastError();
+    if (err == ERROR_ALREADY_EXISTS) return true;
+    if (err != ERROR_PATH_NOT_FOUND) return false;
+    size_t const sep = dir.find_last_of(L"\\/");
+    if (sep == std::wstring::npos || sep == 0) return false;
+    if (!make_dirs_leaf_first(dir.substr(0, sep))) return false;
+    return CreateDirectoryFromAppW(dir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
-void open_log_at(std::string const& dir) {
-    if (dir.empty()) return;
-    /* The folder usually does not exist on first launch. */
-    _mkdir(dir.c_str());
-    std::string path = dir + "\\ds_boot.log";
+std::wstring temp_dir_w() {
+    wchar_t t[MAX_PATH];
+    DWORD const n = GetTempPathW(MAX_PATH, t);
+    if (n == 0 || n >= MAX_PATH) return std::wstring();
+    return std::wstring(t, n) + L"DemonSoulsXbox";
+}
 
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) return;
+std::string narrow(std::wstring const& w) {
+    if (w.empty()) return std::string();
+    int const n = WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
 
-    std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (g_log) fclose(g_log);
-    g_log = f;
+/* Caller holds g_log_mutex. */
+void write_locked(std::string const& s) {
+    if (g_log == INVALID_HANDLE_VALUE || s.empty()) return;
+    LARGE_INTEGER zero{};
+    SetFilePointerEx(g_log, zero, nullptr, FILE_END);
+    DWORD written = 0;
+    WriteFile(g_log, s.data(), (DWORD)s.size(), &written, nullptr);
+    FlushFileBuffers(g_log);
+}
+
+/* Caller holds g_log_mutex. Opens dir\ds_boot.log and writes buffered lines.
+ * `disposition` is CREATE_ALWAYS for the per-launch temp file and OPEN_ALWAYS
+ * (append) for LocalState, which keeps history across launches. */
+bool open_locked(std::wstring const& dir, DWORD disposition) {
+    if (dir.empty()) return false;
+    make_dirs_leaf_first(dir);
+    std::wstring path = dir;
+    if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+    path += L"ds_boot.log";
+
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    params.dwFileFlags = FILE_FLAG_WRITE_THROUGH;
+    HANDLE const h = CreateFile2FromAppW(path.c_str(),
+                                         FILE_APPEND_DATA | FILE_GENERIC_WRITE,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                         disposition, &params);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    g_log = h;
     g_log_path = path;
+    write_locked("=== BOOT SESSION START ===\r\n");
+    if (!g_pending.empty()) {
+        write_locked(g_pending);
+        g_pending.clear();
+    }
+    return true;
 }
 
-void log_write(char const* fmt, va_list ap) {
-    std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (!g_log) return;
-    vfprintf(g_log, fmt, ap);
-    fputc('\n', g_log);
-    fflush(g_log);
+/* Caller holds g_log_mutex. Empty when the file cannot be read. */
+std::string read_all_locked(std::wstring const& path) {
+    std::string out;
+    if (path.empty()) return out;
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE const h = CreateFile2FromAppW(path.c_str(), GENERIC_READ,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                         OPEN_EXISTING, &params);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got > 0)
+        out.append(buf, got);
+    CloseHandle(h);
+    return out;
 }
 
 } // namespace
 
 bool bootlog_open(void) {
-    /* Two candidates before the apartment: the package's virtualised
-     * LocalAppData, and a plain temp path in case that is unwritable. */
-    std::string base = crt_localappdata();
-    if (!base.empty()) {
-        open_log_at(base + "\\DemonSoulsXbox");
-        if (g_log) {
-            bootlog("ds_boot: log open (pre-apartment) -> %s", g_log_path.c_str());
-            return true;
-        }
+    bool ok = false;
+    std::wstring opened;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (g_log != INVALID_HANDLE_VALUE) return true;   /* already open: no-op */
+        ok = open_locked(temp_dir_w(), CREATE_ALWAYS);
+        opened = g_log_path;
     }
-    char tmp[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, tmp);
-    if (n > 0 && n < MAX_PATH) {
-        std::string dir = std::string(tmp) + "DemonSoulsXbox";
-        open_log_at(dir);
-        if (g_log) {
-            bootlog("ds_boot: log open (temp) -> %s", g_log_path.c_str());
-            return true;
-        }
-    }
-    return false;
+    if (ok) bootlog("ds_boot: log open (pre-apartment) -> %ls", opened.c_str());
+    else    bootlog("ds_boot: temp log unavailable -- buffering until LocalState opens");
+    return ok;
 }
 
 void bootlog_relocate_into_localfolder(void) {
-    if (g_log_path.empty() && !g_log) { /* nothing open yet: just try */ }
-
-    std::string target;
+    std::wstring local;
     try {
-        auto local = ApplicationData::Current().LocalFolder();
-        std::wstring wp(local.Path());
-        if (!wp.empty()) {
-            int n = WideCharToMultiByte(CP_ACP, 0, wp.data(), (int)wp.size(), nullptr, 0, nullptr, nullptr);
-            if (n > 0) {
-                target.assign((size_t)n, '\0');
-                WideCharToMultiByte(CP_ACP, 0, wp.data(), (int)wp.size(), &target[0], n, nullptr, nullptr);
-            }
-        }
+        local = std::wstring(ApplicationData::Current().LocalFolder().Path());
     } catch (winrt::hresult_error const& e) {
-        char msg[512];
-        WideCharToMultiByte(CP_ACP, 0, e.message().c_str(), -1, msg, sizeof msg, nullptr, nullptr);
-        bootlog("ds_boot: LocalFolder unavailable (%s 0x%08X) -- staying at %s",
-                msg, static_cast<unsigned>(e.code().value), g_log_path.c_str());
+        winrt::hstring const m = e.message();
+        bootlog("ds_boot: LocalFolder unavailable (%ls 0x%08X) -- staying in temp",
+                m.c_str(), static_cast<unsigned>(e.code().value));
         return;
     } catch (...) {
-        bootlog("ds_boot: LocalFolder unavailable -- staying at %s", g_log_path.c_str());
+        bootlog("ds_boot: LocalFolder unavailable -- staying in temp");
         return;
     }
-    if (target.empty()) return;
+    if (local.empty()) return;
 
-    /* Carry the pre-apartment lines across, then continue in LocalState. */
+    HANDLE old_h = INVALID_HANDLE_VALUE;
+    std::wstring old_path;
     std::string carried;
+    bool moved = false;
     {
         std::lock_guard<std::mutex> lock(g_log_mutex);
-        if (g_log) {
-            FILE* rd = fopen(g_log_path.c_str(), "r");
-            if (rd) {
-                char buf[1024];
-                while (fgets(buf, sizeof buf, rd)) carried += buf;
-                fclose(rd);
+        std::wstring const target = local + L"\\ds_boot.log";
+        if (g_log != INVALID_HANDLE_VALUE && g_log_path == target) return;   /* already there */
+
+        old_h = g_log;
+        old_path = g_log_path;
+        if (old_h != INVALID_HANDLE_VALUE) carried = read_all_locked(old_path);
+
+        /* Keep the old handle until the new file is open, so a failure
+         * leaves the log where it was. */
+        g_log = INVALID_HANDLE_VALUE;
+        g_log_path.clear();
+        if (open_locked(local, OPEN_ALWAYS)) {
+            moved = true;
+            if (!carried.empty()) {
+                std::string header = "---- carried from " + narrow(old_path) + " ----\r\n";
+                write_locked(header);
+                write_locked(carried);
+                write_locked("---- end carried ----\r\n");
             }
-            fclose(g_log);
-            g_log = nullptr;
+            if (old_h != INVALID_HANDLE_VALUE) CloseHandle(old_h);
+        } else {
+            g_log = old_h;
+            g_log_path = old_path;
         }
     }
-    open_log_at(target);
-    if (!g_log) return;
-    bootlog("ds_boot: relocated to LocalState -> %s", g_log_path.c_str());
-    if (!carried.empty())
-        bootlog("---- pre-apartment log ----\n%s---- end ----", carried.c_str());
+    if (moved) bootlog("ds_boot: relocated to LocalState -> %ls", local.c_str());
+    else       bootlog("ds_boot: LocalState open failed -- staying in temp");
 }
 
 void bootlog(char const* fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    log_write(fmt, ap);
+    char text[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+
+    char line[1100];
+    int n = snprintf(line, sizeof line, "[%llu ms] %s\r\n",
+                     static_cast<unsigned long long>(GetTickCount64()), text);
+    if (n <= 0) return;
+    if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log != INVALID_HANDLE_VALUE) write_locked(std::string(line, (size_t)n));
+    else if (g_pending.size() < kPendingCap) g_pending.append(line, (size_t)n);
 }
 
 void bootlog_last_error(char const* what) {
-    DWORD e = GetLastError();
+    DWORD const e = GetLastError();
     bootlog("%s failed (GetLastError=%lu)", what, (unsigned long)e);
 }
 
 void bootlog_close(void) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (g_log) { fflush(g_log); fclose(g_log); g_log = nullptr; }
+    if (g_log != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(g_log);
+        CloseHandle(g_log);
+        g_log = INVALID_HANDLE_VALUE;
+    }
 }
 
 char const* bootlog_path(void) {
-    return g_log_path.c_str();
+    static std::string s;
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    s = narrow(g_log_path);
+    return s.c_str();
 }
 
 namespace {
@@ -712,7 +801,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
 
     int rc = 0;
     try {
-        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        /* Multi-threaded, as in Microsoft's C++/WinRT samples (BasicHologram
+         * AppView.cpp: winrt::init_apartment() before CoreApplication::Run).
+         * CoreApplication runs its own ASTA; the view source must not block
+         * the UI apartment with a single-threaded init here. */
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
         bootlog("ds_boot: apartment up");
 
         bootlog_relocate_into_localfolder();
@@ -740,6 +833,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         rc = 1;
     }
 
+    /* Normally already in LocalState; if the apartment threw, this is the
+     * first chance to move the temp log, and it is a no-op when already there. */
+    bootlog_relocate_into_localfolder();
     bootlog("ds_boot: exiting rc=%d", rc);
     bootlog_close();
     return rc;
