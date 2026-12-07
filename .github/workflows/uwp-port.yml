@@ -317,26 +317,44 @@ jobs:
           #    that carries the *_APP runtime DLLs for Store/AppContainer apps.
           $missing = @($wanted | Where-Object { -not $found.ContainsKey($_) })
           if ($missing.Count -gt 0) {
+            $srcDirs = @()
+            # 2) The UWP VCLibs appx in the Windows SDK ExtensionSDKs (not on every image).
             $ext = Join-Path $sdkRoot 'ExtensionSDKs'
-            $vclibs = @()
             if (Test-Path -LiteralPath $ext) {
               $vclibs = @(Get-ChildItem -LiteralPath $ext -Recurse -Filter 'Microsoft.VCLibs.x64.14.00.appx' -ErrorAction SilentlyContinue |
                           Where-Object { $_.FullName -notmatch 'Desktop' })
+              if ($vclibs.Count -gt 0) {
+                $pkg = $vclibs | Sort-Object @{ Expression = { if ($_.FullName -match '\\Retail\\') { 0 } else { 1 } } }, FullName | Select-Object -First 1
+                $zip = Join-Path $env:RUNNER_TEMP 'vclibs-x64.zip'
+                $x = Join-Path $env:RUNNER_TEMP 'vclibs-x64'
+                if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Recurse -Force }
+                Copy-Item -LiteralPath $pkg.FullName -Destination $zip -Force
+                Expand-Archive -LiteralPath $zip -DestinationPath $x -Force
+                $srcDirs += $x
+                Write-Host "::notice::VCLibs appx source: $($pkg.FullName)"
+              }
             }
-            Write-Host "::notice::VCLibs UWP appx candidates: $(($vclibs | ForEach-Object { $_.FullName }) -join '; ')"
-            if ($vclibs.Count -eq 0) { Fail "missing $($missing -join ', '): not in VS redist, and no Microsoft.VCLibs.x64.14.00.appx under $ext" }
-            $pkg = $vclibs | Sort-Object @{ Expression = { if ($_.FullName -match '\\Retail\\') { 0 } else { 1 } } }, FullName | Select-Object -First 1
-            $zip = Join-Path $env:RUNNER_TEMP 'vclibs-x64.zip'
-            $x = Join-Path $env:RUNNER_TEMP 'vclibs-x64'
-            if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Recurse -Force }
-            Copy-Item -LiteralPath $pkg.FullName -Destination $zip -Force
-            Expand-Archive -LiteralPath $zip -DestinationPath $x -Force
-            foreach ($dll in $missing) {
-              $h = Get-ChildItem -LiteralPath $x -Recurse -Filter $dll -ErrorAction SilentlyContinue | Select-Object -First 1
-              if (-not $h) { Fail "$dll not inside $($pkg.FullName)" }
+            # 3) The Store VCLibs framework package installed on the image.
+            $fw = @(Get-AppxPackage -AllUsers -Name 'Microsoft.VCLibs.140.00*' -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Architecture -eq 'X64' })
+            foreach ($p in $fw) {
+              Write-Host "::notice::VCLibs framework package: $($p.PackageFullName) at $($p.InstallLocation)"
+              $srcDirs += $p.InstallLocation
+            }
+            # Bounded diagnostic of where vcruntime140 DLLs actually sit on this image.
+            $cand = @(Get-ChildItem -LiteralPath @('C:\Program Files (x86)', 'C:\Program Files') -Recurse -Filter 'vcruntime140*.dll' -ErrorAction SilentlyContinue |
+                      Select-Object -First 40 | ForEach-Object { $_.FullName })
+            Write-Host "::notice::vcruntime140 candidates on image: $($cand -join '; ')"
+
+            foreach ($dll in @($missing)) {
+              $h = $null
+              foreach ($d in $srcDirs) {
+                $h = Get-ChildItem -LiteralPath $d -Recurse -Filter $dll -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($h) { break }
+              }
+              if (-not $h) { Fail "$dll not found in any source (sources: $($srcDirs -join '; '))" }
               $found[$dll] = $h.FullName
             }
-            Write-Host "::notice::runtime DLLs taken from $($pkg.FullName)"
           }
           foreach ($dll in $wanted) {
             Copy-Item -LiteralPath $found[$dll] -Destination $rtDir
