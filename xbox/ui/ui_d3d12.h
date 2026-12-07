@@ -3,10 +3,11 @@
 //
 // Before the guest starts, nothing else presents. The shell hands the backend's
 // D3D12 device, command queue and swap chain to this overlay. It wraps each
-// back buffer with D3D11On12, draws the UiModel with Direct2D and DirectWrite
-// (fonts come from the system, so there is no glyph atlas to ship), and
-// presents with vsync. Once the player launches, the shell calls Shutdown() and
-// the guest owns the swap chain again. The guest's render path is untouched.
+// back buffer with D3D11On12, draws the UiModel with Direct2D and DirectWrite,
+// and presents with vsync. Cinzel / Source Sans 3 and CC0 controller PNGs are
+// loaded from packaged Assets after the first frame. Once the player launches,
+// the shell calls Shutdown() and the guest owns the swap chain again. The guest's
+// render path is untouched.
 //
 // Every failure says which step failed, with its HRESULT, so ds_boot.log shows
 // it. Nothing here throws, and nothing here exits the process.
@@ -30,7 +31,8 @@ public:
     /* The backend's objects, passed as void* so this header needs no D3D12
      * headers. Returns false and fills `error` with the failing step and its
      * HRESULT. The objects are referenced, not owned. */
-    bool Init(void* d3d12Device, void* commandQueue, void* swapChain, std::string& error);
+    bool Init(void* d3d12Device, void* commandQueue, void* swapChain,
+              std::wstring const& assetDirectory, std::string& error);
 
     bool Ready() const;
 

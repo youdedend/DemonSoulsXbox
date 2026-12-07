@@ -13,6 +13,7 @@ Exit 0 = green, nonzero = a problem (CI fails).
 """
 import os
 import re
+import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -184,6 +185,43 @@ else:
             pass
 
 print()
+print("== 10-foot setup UI: bundled typography, controller prompts, previews ==")
+_assets = os.path.join(XBOX, "Assets")
+for rel in [
+    "fonts/Cinzel-VF.ttf", "fonts/SourceSans3-VF.ttf",
+    "licenses/Cinzel-OFL.txt", "licenses/SourceSans3-OFL.txt",
+    "licenses/Kenney-CC0.txt", "ASSET_PROVENANCE.md",
+    "icons/xbox_a.png", "icons/xbox_b.png", "icons/xbox_x.png", "icons/xbox_y.png",
+    "icons/xbox_lb.png", "icons/xbox_rb.png", "icons/xbox_dpad.png",
+    "icons/xbox_view.png", "icons/xbox_menu.png",
+]:
+    path = os.path.join(_assets, rel)
+    check(os.path.isfile(path) and os.path.getsize(path) > 0,
+          f"packaged UI asset present: Assets/{rel}")
+_ui = read(os.path.join(XBOX, "ui", "ui_d3d12.cpp"))
+check("Cinzel-VF.ttf" in _ui and "SourceSans3-VF.ttf" in _ui
+      and "L\"Georgia\"" in _ui and "L\"Segoe UI\"" in _ui,
+      "overlay uses bundled Cinzel / Source Sans 3 with serif and UI fallbacks")
+check("LoadPackageAssets(I)" in _ui and _ui.find("I.swap->Present(1, 0)") < _ui.find("if (!I.assetsLoaded) LoadPackageAssets(I)"),
+      "first overlay frame is presented before packaged assets are loaded")
+for _screen in [
+    "home-1920x1080.png", "install-guide-1920x1080.png",
+    "usb-browser-1920x1080.png", "options-settings-1920x1080.png",
+    "debug-system-logs-1920x1080.png",
+]:
+    _path = os.path.join(ROOT, "previews", "gate2", _screen)
+    _dims = None
+    try:
+        with open(_path, "rb") as _f:
+            _head = _f.read(24)
+        if _head[:8] == b"\x89PNG\r\n\x1a\n" and _head[12:16] == b"IHDR":
+            _dims = struct.unpack(">II", _head[16:24])
+    except OSError:
+        pass
+    check(_dims == (1920, 1080), f"static preview is 1920x1080: {_screen}")
+check(os.path.isfile(os.path.join(ROOT, "previews", "gate2", "contact-sheet.png")),
+      "five-screen contact sheet is present")
+
 print("== 10-foot setup UI: model tests, MessageDialog gone, overlay wired ==")
 # The navigation, tab state, EBOOT classification and scanner/system rows are
 # pure C++ (xbox/ui/ui_model.h), so they run on any host and gate every push.

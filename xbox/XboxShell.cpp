@@ -1097,9 +1097,23 @@ void XboxShell::start_overlay() {
         bootlog("ds_boot: UI overlay unavailable (backend has no device or swap chain)");
         return;
     }
+    wchar_t modulePath[MAX_PATH]{};
+    const DWORD moduleLength = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+    if (moduleLength == 0 || moduleLength >= MAX_PATH) {
+        bootlog("ds_boot: cannot locate packaged UI assets (GetModuleFileNameW=%lu)", moduleLength);
+        return;
+    }
+    std::wstring assetDirectory(modulePath, moduleLength);
+    const size_t slash = assetDirectory.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        bootlog("ds_boot: executable path has no package directory");
+        return;
+    }
+    assetDirectory.resize(slash);
+    assetDirectory += L"\\Assets";
     auto ov = std::make_unique<xbox::ui::D3D12Overlay>();
     std::string err;
-    if (!ov->Init(dev, q, sc, err)) {
+    if (!ov->Init(dev, q, sc, assetDirectory, err)) {
         bootlog("ds_boot: UI overlay init failed: %s", err.c_str());
         return;
     }

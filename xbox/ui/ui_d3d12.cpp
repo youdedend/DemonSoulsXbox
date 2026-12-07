@@ -5,8 +5,8 @@
 //
 // Coordinates are authored on a 1920x1080 canvas (the 10-foot baseline) and
 // scaled uniformly to the output, so 4K gets proportionally larger type and the
-// 5% safe area stays a 96/54 px margin in canvas units. Fonts are the system's
-// (Segoe UI, Consolas), so the UI ships no font files and no glyph atlas.
+// 5% safe area stays a 96/54 px margin in canvas units. Cinzel and Source Sans 3
+// are bundled; Consolas is reserved for ds_boot.log and filesystem paths.
 //
 // Each failing step returns its HRESULT, so the caller can write it to
 // ds_boot.log. Nothing in this file throws or exits the process.
@@ -25,10 +25,13 @@
 #include <d2d1helper.h>
 #include <dwrite.h>
 #include <dxgi1_4.h>
+#include <wincodec.h>
 
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <new>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -37,6 +40,7 @@
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
 namespace xbox::ui {
 
@@ -103,6 +107,85 @@ std::string ToUtf8(const wchar_t* w) {
     WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
     s.resize((size_t)n - 1);
     return s;
+}
+
+/* DirectWrite's custom collection loader lets the package use its bundled
+ * fonts without installing them into the user's profile. */
+class PackageFontEnumerator final : public IDWriteFontFileEnumerator {
+public:
+    PackageFontEnumerator(IDWriteFactory* factory, std::wstring path) : factory_(factory), path_(std::move(path)) {
+        if (factory_) factory_->AddRef();
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDWriteFontFileEnumerator)) {
+            *out = static_cast<IDWriteFontFileEnumerator*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = (ULONG)InterlockedDecrement(&refs_); if (!n) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE MoveNext(BOOL* hasCurrent) override {
+        if (!hasCurrent) return E_POINTER;
+        if (advanced_) { *hasCurrent = FALSE; return S_OK; }
+        advanced_ = true; *hasCurrent = TRUE;
+        return factory_->CreateFontFileReference(path_.c_str(), nullptr, current_.put());
+    }
+    HRESULT STDMETHODCALLTYPE GetCurrentFontFile(IDWriteFontFile** file) override {
+        if (!file) return E_POINTER;
+        *file = current_.get();
+        if (!*file) return E_FAIL;
+        (*file)->AddRef(); return S_OK;
+    }
+private:
+    ~PackageFontEnumerator() { current_.Reset(); if (factory_) factory_->Release(); }
+    LONG refs_ = 1;
+    bool advanced_ = false;
+    IDWriteFactory* factory_ = nullptr;
+    std::wstring path_;
+    Com<IDWriteFontFile> current_;
+};
+
+class PackageFontLoader final : public IDWriteFontCollectionLoader {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDWriteFontCollectionLoader)) {
+            *out = static_cast<IDWriteFontCollectionLoader*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = (ULONG)InterlockedDecrement(&refs_); if (!n) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE CreateEnumeratorFromKey(IDWriteFactory* factory, void const* key,
+            UINT32 keySize, IDWriteFontFileEnumerator** enumerator) override {
+        if (!factory || !key || !enumerator || keySize < sizeof(wchar_t)) return E_INVALIDARG;
+        *enumerator = nullptr;
+        const size_t chars = keySize / sizeof(wchar_t);
+        const wchar_t* path = static_cast<const wchar_t*>(key);
+        size_t len = 0; while (len < chars && path[len] != L'\0') ++len;
+        if (len == 0 || len == chars) return E_INVALIDARG;
+        auto* e = new (std::nothrow) PackageFontEnumerator(factory, std::wstring(path, len));
+        if (!e) return E_OUTOFMEMORY;
+        *enumerator = e;
+        return S_OK;
+    }
+private:
+    ~PackageFontLoader() = default;
+    LONG refs_ = 1;
+};
+
+std::wstring AssetPath(std::wstring const& root, wchar_t const* relative) {
+    std::wstring p = root;
+    if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
+    p += relative;
+    return p;
 }
 
 D2D1_COLOR_F Col(Rgba8 c, float alpha = 1.0f) {
@@ -173,6 +256,14 @@ struct D3D12Overlay::Impl {
     Com<ID2D1Device>         d2dDevice;
     Com<ID2D1DeviceContext>  d2d;
     Com<IDWriteFactory>      dwrite;
+    Com<IDWriteFontCollectionLoader> fontLoader;
+    Com<IDWriteFontCollection> displayFonts;
+    Com<IDWriteFontCollection> bodyFonts;
+    std::wstring assetDirectory;
+    Com<IWICImagingFactory> wic;
+    std::map<std::string, Com<ID2D1Bitmap1>> icons;
+    bool fontLoaderRegistered = false;
+    bool assetsLoaded = false;
 
     Com<ID2D1SolidColorBrush>        brush;
     Com<ID2D1RadialGradientBrush>    fog;
@@ -196,15 +287,17 @@ struct D3D12Overlay::Impl {
     bool ringSeeded = false;
 
     /* Text format for (size, weight, font, alignment), created on first use. */
-    IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT weight, bool mono, bool centre) {
+    IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT weight, bool mono, bool centre, bool display) {
         char key[96];
-        std::snprintf(key, sizeof key, "%.1f|%d|%d|%d", size, (int)weight, mono ? 1 : 0, centre ? 1 : 0);
+        std::snprintf(key, sizeof key, "%.1f|%d|%d|%d|%d", size, (int)weight, mono ? 1 : 0, centre ? 1 : 0, display ? 1 : 0);
         auto it = formats.find(key);
         if (it != formats.end()) return it->second.get();
 
         Com<IDWriteTextFormat> f;
-        const wchar_t* family = mono ? L"Consolas" : L"Segoe UI";
-        HRESULT hr = dwrite->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+        const wchar_t* family = mono ? L"Consolas" : display ? L"Cinzel" : L"Source Sans 3";
+        IDWriteFontCollection* collection = mono ? nullptr : display ? displayFonts.get() : bodyFonts.get();
+        if (!mono && !collection) { family = display ? L"Georgia" : L"Segoe UI"; }
+        HRESULT hr = dwrite->CreateTextFormat(family, collection, weight, DWRITE_FONT_STYLE_NORMAL,
                                               DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", f.put());
         if (FAILED(hr)) return nullptr;
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -216,6 +309,55 @@ struct D3D12Overlay::Impl {
 };
 
 namespace {
+
+/* Gate A requires the first presented frame before package assets are read.
+ * DrawFrame calls this only after its first successful Present; cached fallback
+ * text formats are then dropped so Cinzel/Source Sans 3 take effect next frame. */
+void LoadPackageAssets(D3D12Overlay::Impl& I) {
+    if (I.assetsLoaded) return;
+    I.assetsLoaded = true;
+
+    PackageFontLoader* loader = new (std::nothrow) PackageFontLoader();
+    if (loader) {
+        I.fontLoader = Com<IDWriteFontCollectionLoader>::Borrow(loader);
+        loader->Release();
+        if (I.fontLoader && SUCCEEDED(I.dwrite->RegisterFontCollectionLoader(I.fontLoader.get()))) {
+            I.fontLoaderRegistered = true;
+            auto loadFont = [&](wchar_t const* file, Com<IDWriteFontCollection>& collection) -> HRESULT {
+                const std::wstring path = AssetPath(I.assetDirectory, file);
+                return I.dwrite->CreateCustomFontCollection(I.fontLoader.get(), path.c_str(),
+                        (UINT32)((path.size() + 1) * sizeof(wchar_t)), collection.put());
+            };
+            HRESULT fontHr = loadFont(L"fonts\\Cinzel-VF.ttf", I.displayFonts);
+            if (SUCCEEDED(fontHr)) fontHr = loadFont(L"fonts\\SourceSans3-VF.ttf", I.bodyFonts);
+            if (FAILED(fontHr)) {
+                /* Georgia and Segoe UI are the documented system fallbacks. */
+                I.displayFonts.Reset();
+                I.bodyFonts.Reset();
+            }
+        }
+    }
+
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(I.wic.put()));
+    if (SUCCEEDED(hr)) {
+        const char* iconNames[] = { "xbox_a", "xbox_b", "xbox_x", "xbox_y", "xbox_lb", "xbox_rb", "xbox_dpad", "xbox_view", "xbox_menu" };
+        for (const char* name : iconNames) {
+            const std::wstring wideName = ToWide(name);
+            const std::wstring path = AssetPath(I.assetDirectory, (L"icons\\" + wideName + L".png").c_str());
+            Com<IWICBitmapDecoder> decoder; Com<IWICBitmapFrameDecode> frame; Com<IWICFormatConverter> converter;
+            hr = I.wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, decoder.put());
+            if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.put());
+            if (SUCCEEDED(hr)) hr = I.wic->CreateFormatConverter(converter.put());
+            if (SUCCEEDED(hr)) hr = converter->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+            Com<ID2D1Bitmap1> bitmap;
+            if (SUCCEEDED(hr)) hr = I.d2d->CreateBitmapFromWicBitmap(converter.get(), nullptr, bitmap.put());
+            if (SUCCEEDED(hr)) I.icons[name] = bitmap;
+        }
+    }
+    I.formats.clear();
+}
 
 /* ----------------------------------------------------------- drawing */
 
@@ -240,10 +382,18 @@ void Outline(D3D12Overlay::Impl& I, Rect rc, float radius, Rgba8 c, float width)
         I.d2d->DrawRectangle(r, I.brush.get(), width);
 }
 
+void DrawIcon(D3D12Overlay::Impl& I, const char* name, float x, float y, float w, float h) {
+    auto it = I.icons.find(name);
+    if (it == I.icons.end() || !it->second) return;
+    I.d2d->DrawBitmap(it->second.get(), D2D1::RectF(x, y, x + w, y + h), 1.0f,
+                      D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+}
+
 void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, float w, float h,
-          float size, DWRITE_FONT_WEIGHT weight, Rgba8 color, bool mono = false, bool centre = false) {
+          float size, DWRITE_FONT_WEIGHT weight, Rgba8 color, bool mono = false, bool centre = false,
+          bool display = false) {
     const std::wstring ws = ToWide(utf8);
-    IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre);
+    IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre, display);
     if (!f || ws.empty()) return;
     I.brush->SetColor(Col(color));
     I.d2d->DrawText(ws.c_str(), (UINT32)ws.size(), f, D2D1::RectF(l, t, l + w, t + h),
@@ -299,7 +449,7 @@ void DrawBackdrop(D3D12Overlay::Impl& I, uint64_t now, ThemeTokens const& th) {
 }
 
 void DrawHeader(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
-    Text(I, AppTitle(), kSafeX, 40, 1200, 48, 30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
+    Text(I, AppTitle(), kSafeX, 40, 1200, 48, 30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
 
     /* Hardware pill: "Xbox Series S . D3D12". */
     const HardwareInfo& hw = m.hardware();
@@ -315,60 +465,50 @@ void DrawHeader(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) 
         const bool active = (int)m.tab() == i;
         Text(I, TabTitle((Tab)i), l, 116.0f, 320.0f, 44.0f, 26.0f,
              active ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             active ? th.textPrimary : th.textMuted);
+             active ? th.textPrimary : th.textMuted, false, false, true);
         if (active) Fill(I, l, 160.0f, l + 300.0f, 163.0f, th.accent);
     }
     Fill(I, kSafeX, 178.0f, kRightX, 179.0f, th.border);
 }
 
-void ButtonCircle(D3D12Overlay::Impl& I, float x, float y, const char* label, Rgba8 fill, Rgba8 ink) {
-    I.brush->SetColor(Col(fill));
-    I.d2d->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 19.0f, y + 19.0f), 19.0f, 19.0f), I.brush.get());
-    I.brush->SetColor(Col(ink));
-    Text(I, label, x, y + 2.0f, 38.0f, 34.0f, 20.0f, DWRITE_FONT_WEIGHT_BOLD, ink, false, true);
+void ButtonIcon(D3D12Overlay::Impl& I, const char* icon, float x, float y, float size = 38.0f) {
+    DrawIcon(I, icon, x, y, size, size);
 }
 
-void ButtonPill(D3D12Overlay::Impl& I, float x, float y, float w, const char* label, ThemeTokens const& th) {
-    const Rect rc = { x, y + 3.0f, x + w, y + 35.0f };
+void ButtonPill(D3D12Overlay::Impl& I, float x, float y, float w, const char* icon, ThemeTokens const& th) {
+    const Rect rc = { x, y, x + w, y + 44.0f };
     FillRound(I, rc, 10.0f, th.surfaceElevated);
     Outline(I, rc, 10.0f, th.textMuted, 1.5f);
-    Text(I, label, rc.l, rc.t + 4.0f, w, 26.0f, 17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, true);
+    const float iconSize = 38.0f;
+    ButtonIcon(I, icon, x + (w - iconSize) * 0.5f, y + 3.0f, iconSize);
 }
 
-void DpadGlyph(D3D12Overlay::Impl& I, float x, float y, ThemeTokens const& th) {
-    const Rect rc = { x, y + 3.0f, x + 36.0f, y + 39.0f };
-    FillRound(I, rc, 7.0f, th.surfaceElevated);
-    Outline(I, rc, 7.0f, th.border, 1.0f);
-    I.brush->SetColor(Col(th.textMuted));
-    const D2D1_POINT_2F c = D2D1::Point2F(x + 18.0f, y + 21.0f);
-    I.d2d->DrawLine(D2D1::Point2F(c.x, y + 8.0f), D2D1::Point2F(c.x, y + 34.0f), I.brush.get(), 2.0f);
-    I.d2d->DrawLine(D2D1::Point2F(x + 5.0f, c.y), D2D1::Point2F(x + 31.0f, c.y), I.brush.get(), 2.0f);
-    I.d2d->DrawLine(D2D1::Point2F(c.x, y + 8.0f), D2D1::Point2F(x + 13.0f, y + 13.0f), I.brush.get(), 2.0f);
-    I.d2d->DrawLine(D2D1::Point2F(c.x, y + 8.0f), D2D1::Point2F(x + 23.0f, y + 13.0f), I.brush.get(), 2.0f);
+void DpadGlyph(D3D12Overlay::Impl& I, float x, float y, ThemeTokens const&) {
+    DrawIcon(I, "xbox_dpad", x, y + 1.0f, 38.0f, 38.0f);
 }
 
 void DrawHint(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
     Fill(I, 0, kHintTop, kCanvasW, kCanvasH, th.surface);
     Fill(I, 0, kHintTop, kCanvasW, kHintTop + 1.0f, th.border);
-    const float y = kHintTop + 9.0f;
-    ButtonPill(I, 96.0f, y, 40.0f, "LB", th);
-    ButtonPill(I, 142.0f, y, 40.0f, "RB", th);
-    Text(I, "Tabs", 190.0f, y + 7.0f, 66.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    DpadGlyph(I, 278.0f, y, th);
-    Text(I, "Navigate / scroll", 322.0f, y + 7.0f, 168.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonCircle(I, 504.0f, y, "A", th.buttonA, th.buttonText);
-    Text(I, m.browserMode() ? "Enter" : "Select", 548.0f, y + 7.0f, 82.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonCircle(I, 638.0f, y, "B", th.buttonB, th.buttonText);
-    Text(I, m.browserMode() ? "Up / Back" : "Back", 682.0f, y + 7.0f, 102.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonCircle(I, 792.0f, y, "X", th.buttonX, th.buttonText);
-    Text(I, "Rescan", 836.0f, y + 7.0f, 88.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonCircle(I, 934.0f, y, "Y", th.buttonY, th.bg);
+    const float y = kHintTop + 8.0f;
+    ButtonPill(I, 96.0f, y, 42.0f, "xbox_lb", th);
+    ButtonPill(I, 144.0f, y, 42.0f, "xbox_rb", th);
+    Text(I, "Tabs", 194.0f, y + 8.0f, 58.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    DpadGlyph(I, 264.0f, y, th);
+    Text(I, "Navigate / scroll", 308.0f, y + 8.0f, 168.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonIcon(I, "xbox_a", 488.0f, y + 1.0f);
+    Text(I, m.browserMode() ? "Enter / Select" : "Select", 530.0f, y + 8.0f, 116.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonIcon(I, "xbox_b", 658.0f, y + 1.0f);
+    Text(I, m.browserMode() ? "Up / Back" : "Back", 700.0f, y + 8.0f, 104.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonIcon(I, "xbox_x", 816.0f, y + 1.0f);
+    Text(I, "Rescan", 858.0f, y + 8.0f, 82.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonIcon(I, "xbox_y", 952.0f, y + 1.0f);
     const char* yHint = m.browserMode() ? "Choose folder" : m.tab() == Tab::Logs ? "Flush / export" : "Open browser";
-    Text(I, yHint, 978.0f, y + 7.0f, 176.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonPill(I, 1168.0f, y, 58.0f, "VIEW", th);
-    Text(I, "Browser", 1232.0f, y + 7.0f, 90.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonPill(I, 1336.0f, y, 64.0f, "MENU", th);
-    Text(I, "Options", 1407.0f, y + 7.0f, 105.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    Text(I, yHint, 994.0f, y + 8.0f, 164.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonPill(I, 1174.0f, y, 54.0f, "xbox_view", th);
+    Text(I, "Browser", 1234.0f, y + 8.0f, 86.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonPill(I, 1332.0f, y, 54.0f, "xbox_menu", th);
+    Text(I, "Options", 1392.0f, y + 8.0f, 96.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
 }
 
 void DrawHome(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
@@ -380,29 +520,33 @@ void DrawHome(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     FillRound(I, kStatusCard, 6.0f, th.surface);
     Outline(I, kStatusCard, 6.0f, th.border, 1.0f);
     Text(I, m.StatusHeadline(), 136.0f, 244.0f, 900.0f, 56.0f, 44.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, stateColor);
+         DWRITE_FONT_WEIGHT_SEMI_BOLD, stateColor, false, false, true);
 
     float y = 312.0f;
     for (Row const& r : m.HomeDetail()) {
+        const bool path = r.text.compare(0, 4, "Path") == 0;
         Text(I, r.text, 136.0f, y, 924.0f, 34.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL,
-             ToneColor(r.tone, th));
+             ToneColor(r.tone, th), path);
         y += 36.0f;
     }
 
     /* Primary button: filled gold for READY, outlined otherwise. */
     if (st == GameStatus::Ready) {
         FillRound(I, kPrimaryBtn, 6.0f, th.accent);
-        Text(I, m.PrimaryLabel(), kPrimaryBtn.l, kPrimaryBtn.t + 12.0f,
-             kPrimaryBtn.r - kPrimaryBtn.l, 40.0f, 26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.bg, false, true);
+        ButtonIcon(I, "xbox_a", kPrimaryBtn.l + 92.0f, kPrimaryBtn.t + 11.0f, 38.0f);
+        Text(I, m.PrimaryLabel(), kPrimaryBtn.l + 140.0f, kPrimaryBtn.t + 12.0f,
+             kPrimaryBtn.r - kPrimaryBtn.l - 164.0f, 40.0f, 25.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.bg);
     } else {
         FillRound(I, kPrimaryBtn, 6.0f, th.surfaceElevated);
         Outline(I, kPrimaryBtn, 6.0f, th.accent, 2.0f);
-        Text(I, m.PrimaryLabel(), kPrimaryBtn.l, kPrimaryBtn.t + 12.0f,
-             kPrimaryBtn.r - kPrimaryBtn.l, 40.0f, 26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, true);
+        Text(I, m.PrimaryLabel(), kPrimaryBtn.l + 24.0f, kPrimaryBtn.t + 12.0f,
+             kPrimaryBtn.r - kPrimaryBtn.l - 48.0f, 40.0f, 26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, true);
     }
-    if (st != GameStatus::Ready)
-        Text(I, "[X] Rescan USB", 136.0f, 560.0f, 600.0f, 30.0f, 22.0f,
+    if (st != GameStatus::Ready) {
+        ButtonIcon(I, "xbox_x", 136.0f, 558.0f, 34.0f);
+        Text(I, "Rescan USB", 176.0f, 562.0f, 600.0f, 30.0f, 22.0f,
              DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    }
 
     /* Quick-nav cards, stacked on the right. */
     struct Card { const char* title; const char* desc; };
@@ -416,15 +560,15 @@ void DrawHome(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
         const Rect rc = FocusRectFor(Tab::Home, i + 1);
         FillRound(I, rc, 6.0f, th.surface);
         Outline(I, rc, 6.0f, th.border, 1.0f);
-        Text(I, cards[i].title, rc.l + 28.0f, rc.t + 20.0f, kCardW - 56.0f, 40.0f, 28.0f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
-        Text(I, cards[i].desc, rc.l + 28.0f, rc.t + 64.0f, kCardW - 56.0f, 34.0f, 22.0f,
+        Text(I, cards[i].title, rc.l + 28.0f, rc.t + 22.0f, kCardW - 56.0f, 40.0f, 28.0f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+        Text(I, cards[i].desc, rc.l + 28.0f, rc.t + 66.0f, kCardW - 56.0f, 30.0f, 22.0f,
              DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     }
 
     /* Hero, below the status card. */
     Text(I, "Demon's Souls", kSafeX, 648.0f, 1100.0f, 72.0f, 56.0f,
-         DWRITE_FONT_WEIGHT_BOLD, th.textPrimary);
+         DWRITE_FONT_WEIGHT_BOLD, th.textPrimary, false, false, true);
     Text(I, "Xbox Series X|S Dev Mode port", kSafeX, 728.0f, 1100.0f, 36.0f, 26.0f,
          DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
 }
@@ -436,9 +580,9 @@ void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     for (int i = 0; i < (int)chapters.size(); i++) {
         const Rect rc = FocusRectFor(Tab::Guide, i);
         if (i == sel) FillRound(I, rc, 6.0f, th.surfaceElevated);
-        Text(I, chapters[(size_t)i].title, rc.l + 24.0f, rc.t + 20.0f, kChapterW - 40.0f, 36.0f, 26.0f,
+        Text(I, chapters[(size_t)i].title, rc.l + 24.0f, rc.t + 22.0f, kChapterW - 48.0f, 34.0f, 25.0f,
              i == sel ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             i == sel ? th.textPrimary : th.textMuted);
+             i == sel ? th.textPrimary : th.textMuted, false, false, true);
     }
 
     FillRound(I, kGuidePanel, 6.0f, th.surface);
@@ -452,12 +596,13 @@ void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
         const float x = kGuidePanel.l + 36.0f, w = kGuidePanel.r - x - 60.0f;
         switch (ln.kind) {
         case LineKind::Heading:
-            Text(I, ln.text, x, y, w, 34.0f, 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
+            Text(I, ln.text, x, y, w, 34.0f, 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
             break;
         case LineKind::Body:
             Text(I, ln.text, x, y, w, 34.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
             break;
         case LineKind::Code:
+            if (sel == 4) break; /* chapter five uses the bundled Series X|S prompt PNGs below */
             Text(I, ln.text, x, y, w, 34.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary, true);
             break;
         case LineKind::Bullet:
@@ -465,12 +610,38 @@ void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
                  DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
             break;
         case LineKind::Muted:
-            Text(I, ln.text, x, y, w, 34.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+            if (sel != 4) Text(I, ln.text, x, y, w, 34.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
             break;
         case LineKind::Gap:
             break;
         }
         y += 34.0f;
+    }
+    if (sel == 4 && scroll == 0) {
+        struct MapRow { const char* source; const char* icon; const char* label; };
+        const MapRow map[] = {
+            { "Cross (X)", "xbox_a", "A" }, { "Circle", "xbox_b", "B" },
+            { "Square", "xbox_x", "X" }, { "Triangle", "xbox_y", "Y" },
+            { "L1", "xbox_lb", "LB" }, { "R1", "xbox_rb", "RB" },
+            { "L2 / R2", nullptr, "LT / RT" }, { "D-Pad", "xbox_dpad", "D-Pad" },
+            { "Start", "xbox_menu", "Menu" }, { "Select", "xbox_view", "View" },
+        };
+        float rowY = kGuidePanel.t + 166.0f;
+        Text(I, "PlayStation input", x, kGuidePanel.t + 126.0f, 470.0f, 32.0f, 20.0f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
+        Text(I, "Xbox Series X|S", x + 560.0f, kGuidePanel.t + 126.0f, 480.0f, 32.0f, 20.0f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
+        for (const MapRow& row : map) {
+            FillRound(I, { x, rowY, x + w - 12.0f, rowY + 48.0f }, 5.0f, th.surfaceElevated);
+            Text(I, row.source, x + 22.0f, rowY + 8.0f, 430.0f, 32.0f, 22.0f,
+                 DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+            if (row.icon) DrawIcon(I, row.icon, x + 574.0f, rowY + 6.0f, 36.0f, 36.0f);
+            Text(I, row.label, x + 620.0f, rowY + 8.0f, 300.0f, 32.0f, 22.0f,
+                 DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
+            rowY += 50.0f;
+        }
+        Text(I, "Menus follow the same mapping: LB/RB switch tabs; B goes back.", x, kPanelBottom - 34.0f,
+             w - 8.0f, 26.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     }
     ScrollBar(I, kGuidePanel, (int)lines.size(), kGuideRows, scroll, th);
 }
@@ -488,11 +659,12 @@ void DrawScanner(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
         Text(I, r.text, kScanPanel.l + 32.0f, y, kScanPanel.r - kScanPanel.l - 96.0f, 34.0f,
              heading ? 26.0f : 22.0f,
              heading ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             ToneColor(r.tone, th), !heading);
+             ToneColor(r.tone, th));
         y += 34.0f;
     }
     ScrollBar(I, kScanPanel, (int)rows.size(), kScannerRows, scroll, th);
-    Text(I, "[X] Rescan Storage Now", kScanPanel.l + 32.0f, kPanelBottom - 44.0f, 600.0f, 34.0f,
+    ButtonIcon(I, "xbox_x", kScanPanel.l + 30.0f, kPanelBottom - 48.0f, 34.0f);
+    Text(I, "Rescan Storage Now", kScanPanel.l + 72.0f, kPanelBottom - 44.0f, 600.0f, 34.0f,
          24.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
 }
 
@@ -517,11 +689,11 @@ void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th
     FillRound(I, left, 8.0f, th.surface); Outline(I, left, 8.0f, th.border, 1.0f);
     FillRound(I, right, 8.0f, th.surface); Outline(I, right, 8.0f, th.border, 1.0f);
     Text(I, "DISPLAY  /  AUDIO", 124.0f, 236.0f, 760.0f, 34.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
+         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
     Text(I, "Demon's Souls start point: Balanced  /  30 FPS  /  VSync on", 124.0f, 264.0f, 780.0f, 22.0f, 17.0f,
          DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     Text(I, "CONTROLLER  /  STORAGE", 988.0f, 236.0f, 780.0f, 34.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
+         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
     Text(I, "Suggested start: 24% deadzone  /  100% camera  /  rumble on", 988.0f, 264.0f, 790.0f, 22.0f, 17.0f,
          DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     const auto rows = m.SettingsRows();
@@ -536,11 +708,11 @@ void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th
         const bool pathRow = i == 14 || i == 16;
         const float labelSize = pathRow ? 21.0f : 24.0f;
         const float valueSize = pathRow ? 19.0f : 23.0f;
-        Text(I, rows[(size_t)i].label, rc.l + 16.0f, rc.t + 7.0f, 340.0f, 42.0f, labelSize,
+        Text(I, rows[(size_t)i].label, rc.l + 22.0f, rc.t + 7.0f, 340.0f, 42.0f, labelSize,
              i == m.settingsFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
              rows[(size_t)i].readOnly ? th.textMuted : th.textPrimary);
         const std::string value = CompactPath(rows[(size_t)i].value, i == 14 ? 38 : 52);
-        Text(I, value, rc.l + 356.0f, rc.t + 8.0f, rc.r - rc.l - 370.0f, 42.0f, valueSize,
+        Text(I, value, rc.l + 368.0f, rc.t + 8.0f, rc.r - rc.l - 390.0f, 42.0f, valueSize,
              DWRITE_FONT_WEIGHT_SEMI_BOLD, i == m.settingsFocus() ? th.accent : th.textPrimary, false, true);
     }
 }
@@ -549,7 +721,7 @@ void DrawBrowser(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th)
     const Rect panel = { 96.0f, 220.0f, 1824.0f, 940.0f };
     FillRound(I, panel, 8.0f, th.surface); Outline(I, panel, 8.0f, th.border, 1.0f);
     Text(I, "USB & STORAGE FOLDER BROWSER", panel.l + 30.0f, panel.t + 20.0f, 1100.0f, 40.0f,
-         30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
+         30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
     const std::string path = m.browserPath().empty() ? "Choose a drive or LocalState" : m.browserPath();
     Text(I, path, panel.l + 30.0f, panel.t + 70.0f, 1120.0f, 34.0f, 23.0f,
          DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, true);
@@ -561,7 +733,7 @@ void DrawBrowser(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th)
     const Rect badgeRect = { 1252.0f, 244.0f, 1788.0f, 294.0f };
     FillRound(I, badgeRect, 18.0f, th.surfaceElevated);
     Outline(I, badgeRect, 18.0f, badgeColor, 1.5f);
-    Text(I, badge, badgeRect.l + 12.0f, badgeRect.t + 9.0f, badgeRect.r - badgeRect.l - 24.0f, 32.0f,
+    Text(I, badge, badgeRect.l + 20.0f, badgeRect.t + 9.0f, badgeRect.r - badgeRect.l - 40.0f, 32.0f,
          21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, badgeColor, false, true);
     if (!status.imagePath.empty())
         Text(I, CompactPath(status.imagePath, 66), panel.l + 30.0f, panel.t + 112.0f, 1180.0f, 30.0f,
@@ -581,15 +753,22 @@ void DrawBrowser(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th)
         }
         const BrowserEntry& e = entries[(size_t)i];
         const std::string label = e.name.empty() ? CompactPath(e.path, 88) : e.name;
-        Text(I, label, row.l + 18.0f, row.t + 8.0f, 1070.0f, 34.0f, 24.0f,
+        Text(I, label, row.l + 24.0f, row.t + 8.0f, 1064.0f, 34.0f, 24.0f,
              i == m.browserFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
              e.accessible ? th.textPrimary : th.textMuted);
-        Text(I, e.accessible ? "A  ENTER" : "UNAVAILABLE", row.r - 250.0f, row.t + 9.0f, 220.0f, 32.0f,
-             19.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, e.accessible ? th.accent : th.danger, false, true);
+        if (e.accessible) {
+            const bool parent = e.name == "..";
+            DrawIcon(I, parent ? "xbox_b" : "xbox_a", row.r - 238.0f, row.t + 7.0f, 34.0f, 34.0f);
+            Text(I, parent ? "UP" : "ENTER", row.r - 196.0f, row.t + 10.0f, 160.0f, 30.0f, 19.0f,
+                 DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, true);
+        } else {
+            Text(I, "UNAVAILABLE", row.r - 250.0f, row.t + 9.0f, 220.0f, 32.0f,
+                 19.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.danger, false, true);
+        }
     }
     ScrollBar(I, panel, (int)entries.size(), visible, first, th);
     if (entries.empty())
-        Text(I, "No folders found here. Press B to go up, or Y to choose this folder.", 132.0f, y0 + 18.0f,
+        Text(I, "No folders found here. Use B to go up, or Y to choose this folder.", 132.0f, y0 + 18.0f,
              1500.0f, 38.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     Text(I, "Any selected folder is accepted; validation is informational, not a folder-name requirement.",
          128.0f, 914.0f, 1600.0f, 28.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
@@ -597,16 +776,19 @@ void DrawBrowser(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th)
 
 void DrawLogs(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     /* Left: the hardware and output facts. */
-    Text(I, "System", kLogsLeft.l, kLogsLeft.t, 400.0f, 40.0f, 30.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
-    float y = kLogsLeft.t + 56.0f;
+    FillRound(I, kLogsLeft, 6.0f, th.surface);
+    Outline(I, kLogsLeft, 6.0f, th.border, 1.0f);
+    Text(I, "System", kLogsLeft.l + 28.0f, kLogsLeft.t + 20.0f, 400.0f, 40.0f, 30.0f,
+         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+    float y = kLogsLeft.t + 76.0f;
     for (Row const& r : m.SystemRows()) {
-        Text(I, r.text, kLogsLeft.l, y, kLogsLeft.r - kLogsLeft.l, 36.0f, 22.0f,
-             DWRITE_FONT_WEIGHT_NORMAL, ToneColor(r.tone, th), true);
+        const bool path = r.text.find("Boot log") != std::string::npos;
+        Text(I, r.text, kLogsLeft.l + 28.0f, y, kLogsLeft.r - kLogsLeft.l - 56.0f, 36.0f, 21.0f,
+             DWRITE_FONT_WEIGHT_NORMAL, ToneColor(r.tone, th), path);
         y += 40.0f;
     }
-    Text(I, "Debug Controls", kLogsLeft.l, 570.0f, 440.0f, 36.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
+    Text(I, "Debug Controls", kLogsLeft.l + 28.0f, 570.0f, 440.0f, 36.0f, 28.0f,
+         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
     const char* labels[3] = { "Verbose Logging", "Force Safe Mode on next boot", "Flush / Export Logs" };
     const char* values[3] = {
         m.verboseLogging() ? "ON" : "OFF",
@@ -614,28 +796,28 @@ void DrawLogs(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
         "Y  EXPORT TO LocalState\\ds_boot_export.log"
     };
     for (int i = 0; i < 3; ++i) {
-        const Rect rc = { kLogsLeft.l, 612.0f + i * 78.0f, kLogsLeft.r - 24.0f, 672.0f + i * 78.0f };
+        const Rect rc = { kLogsLeft.l + 24.0f, 612.0f + i * 78.0f, kLogsLeft.r - 24.0f, 672.0f + i * 78.0f };
         if (m.debugColumn() == 0 && i == m.debugFocus()) {
             FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
             Outline(I, rc, 7.0f, th.focusRing, 2.0f);
         }
-        Text(I, labels[i], rc.l + 18.0f, rc.t + 12.0f, 420.0f, 36.0f, 23.0f,
+        Text(I, labels[i], rc.l + 22.0f, rc.t + 12.0f, 420.0f, 36.0f, 23.0f,
              m.debugColumn() == 0 && i == m.debugFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
         Text(I, values[i], rc.l + 445.0f, rc.t + 14.0f, rc.r - rc.l - 460.0f, 34.0f, 17.0f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, i == 2 ? th.accent : th.textMuted, true, true);
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, i == 2 ? th.accent : th.textMuted, i == 2, true);
     }
 
     /* Right: the tail of ds_boot.log, scrollable. */
     FillRound(I, kLogsPanel, 6.0f, th.surface);
     Outline(I, kLogsPanel, 6.0f, m.debugColumn() == 1 ? th.focusRing : th.border,
             m.debugColumn() == 1 ? 2.0f : 1.0f);
-    Text(I, "ds_boot.log, last 40 lines", kLogsPanel.l + 24.0f, kLogsPanel.t + 16.0f, 700.0f, 36.0f,
-         26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
+    Text(I, "ds_boot.log, last 40 lines", kLogsPanel.l + 28.0f, kLogsPanel.t + 22.0f, 700.0f, 36.0f,
+         26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
     const auto& log = m.logTail();
     const int scroll = m.scroll(Tab::Logs);
-    float ly = kLogsPanel.t + 64.0f;
+    float ly = kLogsPanel.t + 68.0f;
     for (int i = scroll; i < (int)log.size() && i < scroll + kLogRows; i++) {
-        Text(I, log[(size_t)i], kLogsPanel.l + 24.0f, ly, kLogsPanel.r - kLogsPanel.l - 56.0f, 26.0f,
+        Text(I, log[(size_t)i], kLogsPanel.l + 28.0f, ly, kLogsPanel.r - kLogsPanel.l - 64.0f, 26.0f,
              18.0f, DWRITE_FONT_WEIGHT_NORMAL, LogColor(log[(size_t)i], th), true);
         ly += 26.0f;
     }
@@ -676,7 +858,8 @@ void DrawFocus(D3D12Overlay::Impl& I, UiModel const& m, uint64_t now, ThemeToken
 D3D12Overlay::D3D12Overlay() : p_(new Impl) {}
 D3D12Overlay::~D3D12Overlay() { Shutdown(); }
 
-bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain, std::string& error) {
+bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
+                        std::wstring const& assetDirectory, std::string& error) {
     Impl& I = *p_;
     Shutdown();
     error.clear();
@@ -686,6 +869,7 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain, 
         error = "backend device, queue or swap chain is missing";
         return false;
     }
+    I.assetDirectory = assetDirectory;
     I.device = Com<ID3D12Device>::Borrow(static_cast<ID3D12Device*>(d3d12Device));
     I.queue = Com<ID3D12CommandQueue>::Borrow(static_cast<ID3D12CommandQueue*>(commandQueue));
     I.swap = Com<IDXGISwapChain3>::Borrow(static_cast<IDXGISwapChain3*>(swapChain));
@@ -711,11 +895,10 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain, 
     hr = I.d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, I.d2d.put());
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateDeviceContext failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
 
-    /* 3. DirectWrite, system fonts only. */
+    /* 3. DirectWrite with packaged display/body font collections. */
     hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                              reinterpret_cast<IUnknown**>(I.dwrite.put()));
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "DWriteCreateFactory failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
-
     /* 4. Brushes and gradients, created once. */
     hr = I.d2d->CreateSolidColorBrush(Col(Rgba8{ 255, 255, 255, 255 }), I.brush.put());
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateSolidColorBrush failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
@@ -801,6 +984,14 @@ void D3D12Overlay::Shutdown() {
     }
 
     I.formats.clear();
+    I.icons.clear();
+    I.wic.Reset();
+    I.displayFonts.Reset();
+    I.bodyFonts.Reset();
+    if (I.fontLoaderRegistered && I.dwrite && I.fontLoader)
+        I.dwrite->UnregisterFontCollectionLoader(I.fontLoader.get());
+    I.fontLoaderRegistered = false;
+    I.fontLoader.Reset();
     I.brush.Reset();
     I.fog.Reset();
     I.vignette.Reset();
@@ -815,6 +1006,8 @@ void D3D12Overlay::Shutdown() {
     I.queue.Reset();
     I.device.Reset();
     I.ready = false;
+    I.assetsLoaded = false;
+    I.assetDirectory.clear();
     I.ringSeeded = false;
 }
 
@@ -906,6 +1099,7 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
 
     hr = I.swap->Present(1, 0);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "Present failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
+    if (!I.assetsLoaded) LoadPackageAssets(I); /* Frame 1 is visible before disk asset access. */
     return true;
 }
 
@@ -922,7 +1116,7 @@ struct D3D12Overlay::Impl {
 D3D12Overlay::D3D12Overlay() : p_(new Impl) {}
 D3D12Overlay::~D3D12Overlay() = default;
 
-bool D3D12Overlay::Init(void*, void*, void*, std::string& error) {
+bool D3D12Overlay::Init(void*, void*, void*, std::wstring const&, std::string& error) {
     error = "the D3D12 setup overlay is Windows-only";
     return false;
 }
