@@ -323,6 +323,9 @@ void XboxShell::Initialize(CoreApplicationView const& applicationView) {
     try {
         /* Both are static events; the delegate is EventHandler<T>, whose
          * signature is (IInspectable const& sender, T const& args). */
+        /* SuspendingEventArgs is in Windows::ApplicationModel, not ...::Core,
+         * so it needs its full name here. */
+        using SuspendingEventArgs = winrt::Windows::ApplicationModel::SuspendingEventArgs;
         m_suspendingToken = CoreApplication::Suspending(
             [this](winrt::Windows::Foundation::IInspectable const&, SuspendingEventArgs const& a) {
                 on_suspending(a);
