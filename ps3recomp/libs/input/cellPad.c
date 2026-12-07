@@ -1465,6 +1465,24 @@ static void pad_shutdown_backend(void)
     /* XInput needs no explicit shutdown */
 }
 
+
+void cellPad_silence_all_rumble(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        s_rumble[i].lo = 0;
+        s_rumble[i].hi = 0;
+        s_rumble[i].dirty = 0;
+        s_rumble[i].sent_ms = 0;
+    }
+    for (int port = 0; port < PAD_MAX_HOST_PORTS; port++) {
+        if (!p_xi_set_state || s_xi_slot_of_port[port] < 0) continue;
+        XINPUT_VIBRATION vib;
+        vib.wLeftMotorSpeed = 0;
+        vib.wRightMotorSpeed = 0;
+        p_xi_set_state((DWORD)s_xi_slot_of_port[port], &vib);
+    }
+}
+
 #endif /* PAD_BACKEND_XINPUT */
 
 /* ---------------------------------------------------------------------------
@@ -1510,19 +1528,6 @@ static u8 pad_sdl_analog(uint32_t bound, uint32_t in, u8 lt, u8 rt)
     if ((bound & (1u << PIM_PAD_TRIGGER_RIGHT)) && rt > v) v = rt;
     if (bound & in & ((1u << PIM_PAD_TRIGGER_LEFT) - 1u)) v = 255;
     return v;
-}
-
-static void pad_sdl_rumble_send(int i);
-
-void cellPad_silence_all_rumble(void)
-{
-    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        s_rumble[i].lo = 0;
-        s_rumble[i].hi = 0;
-        s_rumble[i].dirty = 0;
-        s_rumble[i].sent_ms = 0;
-        pad_sdl_rumble_send(i);
-    }
 }
 
 /* Send port i's rumble state to its controller, with a fresh duration. */
@@ -1787,6 +1792,18 @@ static void pad_shutdown_backend(void)
 {
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
     memset(s_rumble, 0, sizeof s_rumble);
+}
+
+
+void cellPad_silence_all_rumble(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        s_rumble[i].lo = 0;
+        s_rumble[i].hi = 0;
+        s_rumble[i].dirty = 0;
+        s_rumble[i].sent_ms = 0;
+        pad_sdl_rumble_send(i);
+    }
 }
 
 #endif /* PAD_BACKEND_SDL2 */

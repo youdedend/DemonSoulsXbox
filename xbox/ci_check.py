@@ -224,6 +224,29 @@ check("cellPad_silence_all_rumble" in _shell_cpp,
 
 print()
 print("== Saves are durable, not just renamed ==")
+# A symbol the UWP shell links against must exist in the backend the UWP build
+# actually compiles. Windows/UWP takes PAD_BACKEND_XINPUT, not SDL2, so a
+# function defined only inside #if PAD_BACKEND_SDL2 compiles fine on the host
+# and fails to link on Xbox -- which is what happened to
+# cellPad_silence_all_rumble.
+_pad = read(os.path.join(SDK, "libs", "input", "cellPad.c"))
+_bars = [m.start() for m in re.finditer(r"^void cellPad_silence_all_rumble\(void\)", _pad, re.M)]
+check(len(_bars) == 2,
+      f"cellPad_silence_all_rumble is defined for both backends (found {len(_bars)})")
+for _name in ("cellPad_silence_all_rumble",):
+    for _m in re.finditer(rf"^void {_name}\(void\)", _pad, re.M):
+        # Walk back to the nearest backend guard and confirm it is the XInput one.
+        _before = _pad[:_m.start()]
+        _last_x = _before.rfind("#if PAD_BACKEND_XINPUT")
+        _last_s = _before.rfind("#if PAD_BACKEND_SDL2")
+        _closes_x = _before.rfind("#endif /* PAD_BACKEND_XINPUT */")
+        _ok = _last_x > _closes_x and _last_x > _last_s
+        if _ok:
+            check(True, f"{_name}: the XInput (UWP) build defines it")
+            break
+    else:
+        check(False, f"{_name}: no definition reachable from the XInput build")
+
 _sd = read(os.path.join(SDK, "libs", "system", "cellSaveData.c"))
 check("save_flush_durable" in _sd, "cellSaveData flushes the save before closing")
 check("FlushFileBuffers" in _sd or "fsync" in _sd,
