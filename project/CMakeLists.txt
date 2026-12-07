@@ -110,6 +110,9 @@ endif()
 # background thread. The desktop import libs (dbghelp/user32/gdi32/winmm) are
 # dropped; WindowsApp/xinputuap/xaudio2 come in through ps3recomp_runtime.
 option(PS3RECOMP_UWP "Build for UWP / Xbox Dev Mode (AppContainer shell)" OFF)
+# MSVC Store CRT import libs (VC\Tools\MSVC\<ver>\lib\x64\store). Required for a
+# UWP build that must load on Xbox; see the PS3RECOMP_UWP link block below.
+set(PS3RECOMP_VC_STORE_LIBDIR "" CACHE PATH "MSVC Store CRT lib dir (lib/x64/store)")
 if(PS3RECOMP_UWP)
     if(NOT PS3RECOMP_UWP_INCLUDE_DIR)
         get_filename_component(_xbox_dir "${CMAKE_CURRENT_SOURCE_DIR}/../xbox" ABSOLUTE)
@@ -482,6 +485,20 @@ set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 if(WIN32)
     if(PS3RECOMP_UWP)
         target_link_libraries(${PROJECT_NAME} PRIVATE WindowsApp)
+        # Store CRT, not desktop CRT. With /MD the linker resolves vcruntime and
+        # msvcrt from the library path; the desktop lib dir yields VCRUNTIME140.dll,
+        # which an AppContainer cannot load (the title dies before wWinMain with
+        # no logs). The MSVC store lib dir is searched first, so /MD binds to
+        # VCRUNTIME140_APP.dll / VCRUNTIME140_1_APP.dll instead. The CI sets
+        # PS3RECOMP_VC_STORE_LIBDIR and fails if that dir is missing its libs.
+        if(PS3RECOMP_VC_STORE_LIBDIR)
+            target_link_directories(${PROJECT_NAME} BEFORE PRIVATE "${PS3RECOMP_VC_STORE_LIBDIR}")
+        else()
+            message(WARNING "PS3RECOMP_UWP: PS3RECOMP_VC_STORE_LIBDIR is unset; the exe will link the desktop CRT and will not load on Xbox.")
+        endif()
+        # kernel32.lib is the desktop import library. WindowsApp.lib is the UWP
+        # umbrella that provides the same API surface, so keep the desktop one out.
+        target_link_options(${PROJECT_NAME} PRIVATE "/NODEFAULTLIB:kernel32.lib")
     else()
         target_link_libraries(${PROJECT_NAME} PRIVATE
             dbghelp

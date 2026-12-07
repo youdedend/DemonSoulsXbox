@@ -269,6 +269,60 @@ jobs:
           echo "DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
           Write-Host "dumpbin: $dumpbin"
 
+      - name: Discover Store CRT libs and bundled runtime DLLs
+        shell: pwsh
+        # The exe must bind to the MSVC Store CRT (VCRUNTIME140_APP.dll and
+        # friends) and the AppContainer must find those DLLs beside the package.
+        # Every path is resolved here, and a missing one fails with a
+        # ::error:: annotation, which is readable through the check-run API.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Fail([string]$msg) { Write-Host "::error::$msg"; throw $msg }
+          $sdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) { Fail "vswhere.exe not found at $vswhere" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { Fail "no Visual Studio install with VC tools" }
+
+          $msvcRoot = Join-Path $vsPath 'VC\Tools\MSVC'
+          $toolset = Get-ChildItem -LiteralPath $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $toolset) { Fail "no MSVC toolset under $msvcRoot" }
+          $storeLib = Join-Path $toolset.FullName 'lib\x64\store'
+          if (-not (Test-Path -LiteralPath $storeLib)) { Fail "MSVC Store lib dir missing: $storeLib" }
+          $storeLibs = @(Get-ChildItem -LiteralPath $storeLib -Filter '*.lib' | ForEach-Object { $_.Name })
+          Write-Host "store lib dir: $storeLib"
+          Write-Host "store libs: $($storeLibs -join ', ')"
+          foreach ($need in @('vcruntime.lib', 'msvcrt.lib')) {
+            if ($storeLibs -notcontains $need) { Fail "store CRT lib dir lacks $need (has: $($storeLibs -join ', '))" }
+          }
+          "VC_STORE_LIB=$storeLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # Store-CRT redistributables. The x64 onecore copies are the *_APP
+          # builds; a desktop copy would not match the imports we are binding to.
+          $rtDir = Join-Path $env:GITHUB_WORKSPACE 'runtime-dlls'
+          if (Test-Path -LiteralPath $rtDir) { Remove-Item -LiteralPath $rtDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $rtDir -Force | Out-Null
+          $redistRoot = Join-Path $vsPath 'VC\Redist\MSVC'
+          foreach ($dll in @('vcruntime140_app.dll', 'vcruntime140_1_app.dll', 'msvcp140_app.dll')) {
+            $hits = @(Get-ChildItem -LiteralPath $redistRoot -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch '\\x86\\' })
+            if ($hits.Count -eq 0) { Fail "$dll not found under $redistRoot (x64)" }
+            $pick = $hits | Sort-Object @{ Expression = { if ($_.FullName -match 'onecore') { 0 } else { 1 } } }, FullName | Select-Object -First 1
+            Copy-Item -LiteralPath $pick.FullName -Destination $rtDir
+            Write-Host "bundled $dll <- $($pick.FullName)"
+          }
+
+          # The exe imports D3DCOMPILER_47.dll: rsx_d3d12_backend.c calls
+          # D3DCompile at run time. Bundle the SDK redistributable so it resolves
+          # inside the package rather than on the console.
+          $d3dc = Join-Path $sdkRoot 'Redist\D3D\x64\d3dcompiler_47.dll'
+          if (-not (Test-Path -LiteralPath $d3dc)) { Fail "d3dcompiler_47.dll not found at $d3dc" }
+          Copy-Item -LiteralPath $d3dc -Destination $rtDir
+          Write-Host "bundled d3dcompiler_47.dll <- $d3dc"
+
+          "RUNTIME_DLL_DIR=$rtDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem -LiteralPath $rtDir | ForEach-Object { Write-Host ("  runtime dll: {0}  {1} bytes" -f $_.Name, $_.Length) }
+
       - name: Configure CMake (WindowsStore / clang-cl)
         shell: pwsh
         run: |
@@ -279,6 +333,7 @@ jobs:
           # UnionMetadata/$env:SDK_VERSION/Windows.winmd.
           if (-not $env:SDK_VERSION) { throw 'SDK_VERSION was not set by the Discover step' }
           if (-not $env:CPPWINRT_ROOT) { throw 'CPPWINRT_ROOT was not set by the C++/WinRT step' }
+          if (-not $env:VC_STORE_LIB) { throw 'VC_STORE_LIB was not set by the Store CRT step' }
           Write-Host "CMAKE_SYSTEM_VERSION=$env:SDK_VERSION  CPPWINRT_ROOT=$env:CPPWINRT_ROOT"
 
           $cmakeArgs = @(
@@ -294,6 +349,11 @@ jobs:
             "-DRECOMP_DIR=$PWD/xbox/ci_stub_recomp",
             "-DSPU_DIR=$PWD/project/spu",
             '-DPORT_ENABLE_SPU=OFF',
+            # Store CRT lib dir, searched before the desktop one (see project/CMakeLists.txt).
+            "-DPS3RECOMP_VC_STORE_LIBDIR=$env:VC_STORE_LIB",
+            # UWP umbrella instead of the desktop kernel32/user32/... defaults.
+            '-DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib',
+            '-DCMAKE_CXX_STANDARD_LIBRARIES=WindowsApp.lib',
             "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT",
             '-DCMAKE_BUILD_TYPE=Release'
           )
@@ -347,6 +407,13 @@ jobs:
           $exe = Join-Path $root 'build\project\DemonsSoulsRecomp.exe'
           if (-not (Test-Path -LiteralPath $exe)) { throw "built exe missing: $exe" }
           Copy-Item -LiteralPath $exe -Destination $stage
+
+          # Store-CRT and D3D runtime DLLs go in the package root, so the
+          # AppContainer loader finds them beside the exe. Nothing depends on
+          # VCLibs or a desktop CRT being present on the console.
+          $rtDir = $env:RUNTIME_DLL_DIR
+          if (-not $rtDir -or -not (Test-Path -LiteralPath $rtDir)) { throw "runtime DLL dir missing: '$rtDir'" }
+          Get-ChildItem -LiteralPath $rtDir -Filter '*.dll' | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stage }
 
           # In-place upgrade: Xbox replaces an installed package (keeping
           # LocalState -- saves, settings, boot log) only when the new Version
@@ -560,20 +627,52 @@ jobs:
           Write-Host "AppContainer imports present: $($found -join ', ')"
           Write-Host "PE import audit: PASS (zero forbidden DLLs: user32, gdi32, dbghelp, winmm, avrt, xinput1_4, ntdll)"
 
-      - name: Upload artifacts
+      - name: Xbox dumpbin gate (no desktop CRT or kernel32 import)
+        shell: pwsh
+        # The same audit a developer runs locally: fails on a desktop
+        # VCRUNTIME140(_1).dll, a desktop KERNEL32.dll, or a missing
+        # VCRUNTIME140_APP.dll, and on an import listing it cannot parse.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $imports = Join-Path $env:GITHUB_WORKSPACE 'imports.txt'
+          if (-not (Test-Path -LiteralPath $imports)) { Write-Host "::error::imports.txt missing"; exit 1 }
+          $audit = Join-Path $env:GITHUB_WORKSPACE 'scripts\xbox_preflight_audit.py'
+          # Native stderr is the audit's report; read the exit code, do not let PowerShell throw on it.
+          $ErrorActionPreference = 'Continue'
+          $out = & python $audit --dumpbin $imports 2>&1
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          $out | ForEach-Object { Write-Host $_ }
+          $out | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'dumpbin-audit.log') -Encoding utf8
+          if ($code -ne 0) {
+            foreach ($line in $out) { Write-Host "::error::$line" }
+            exit 1
+          }
+
+      - name: Upload release package (signed .msix + certificate only)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: uwp-build-artifacts
+          name: uwp-release
           path: |
             DemonSoulsXbox.msix
             xbox/signing/DemonSoulsXbox.cer
+          if-no-files-found: ignore
+
+      - name: Upload diagnostics (exe, logs, imports, audit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uwp-diagnostics
+          path: |
             build/project/DemonsSoulsRecomp.exe
             build-output.log
             makeappx.log
             makeappx.log.err
             sign.log
             imports.txt
+            imports.err
+            dumpbin-audit.log
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
@@ -587,7 +686,7 @@ jobs:
             // Packaging runs after this step, so on a makeappx failure the
             // build log is green and makeappx.log is the one worth reading.
             // Prefer whichever actually exists rather than assuming the build.
-            for (const cand of ['sign.log', 'makeappx.log', 'build-output.log']) {
+            for (const cand of ['dumpbin-audit.log', 'sign.log', 'makeappx.log', 'build-output.log']) {
               try { logText = fs.readFileSync(cand, 'utf8'); break; } catch (e) {}
             }
             if (!logText) {

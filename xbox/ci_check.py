@@ -328,6 +328,25 @@ for rel in ["ps3recomp/libs/video/rsx_d3d12_backend.c",
     else:
         check(False, f"{rel}: no UWP guard")
 
+print("== Store CRT link, bundled runtime DLLs, dumpbin gate ==")
+check("PS3RECOMP_VC_STORE_LIBDIR" in projc
+      and "target_link_directories(${PROJECT_NAME} BEFORE PRIVATE" in projc,
+      "project CMake: MSVC Store CRT lib dir searched before the desktop one")
+check("/NODEFAULTLIB:kernel32.lib" in projc,
+      "project CMake: desktop kernel32.lib kept out of the UWP link")
+_wf = read(os.path.join(ROOT, ".github", "workflows", "uwp-port.yml"))
+check("-DPS3RECOMP_VC_STORE_LIBDIR=" in _wf,
+      "workflow passes the Store CRT lib dir to CMake")
+check("vcruntime140_app.dll" in _wf and "d3dcompiler_47.dll" in _wf,
+      "workflow bundles the Store CRT and D3DCompile runtime DLLs")
+check("--dumpbin $imports" in _wf,
+      "workflow runs the dumpbin import gate (xbox_preflight_audit.py)")
+check("name: uwp-release" in _wf and "name: uwp-diagnostics" in _wf,
+      "release artifact split from diagnostics")
+_sha = read(os.path.join(ROOT, ".xbox_playbook_sha")).strip()
+check(re.fullmatch(r"[0-9a-f]{40}", _sha) is not None,
+      ".xbox_playbook_sha records the synced playbook commit")
+
 print()
 if failures:
     print(f"CI CHECK FAILED: {len(failures)} problem(s)")
