@@ -111,6 +111,13 @@ inline ConsoleTier DetectConsoleTier(uint32_t* vendorOut = nullptr,
 #endif
 }
 
+/* The UWP memory ceiling for the tier, in MiB, for the System & Logs tab. 0
+ * means this build has no measured figure for the tier, and the screen says
+ * "not reported" rather than showing a guess. */
+inline uint32_t RamBudgetMiB(ConsoleTier tier) noexcept {
+    return tier == ConsoleTier::SeriesS ? 5120u : 0u;
+}
+
 inline RenderPresetConfig GetDefaultPreset(ConsoleTier tier, QualityPreset preset) noexcept {
     if (tier == ConsoleTier::SeriesX) {
         switch (preset) {

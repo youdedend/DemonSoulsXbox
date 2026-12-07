@@ -24,9 +24,11 @@
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Graphics.Display.Core.h>
-#include <winrt/Windows.UI.Popups.h>
+#include <winrt/Windows.Gaming.Input.h>   /* Gamepad, GamepadReading: controller input */
+#include <winrt/Windows.System.h>         /* VirtualKey: keyboard fallback */
 #include <winrt/base.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
@@ -362,8 +364,8 @@ void apply_ini(std::string const& path) {
 /* Query the real output resolution via HdmiDisplayInformation. CoreWindow
  * reports 1080p even on a 4K HDMI output. Wrapped because the WinRT call can
  * throw (no display bound yet, or the API absent on the SKU). */
-void query_hdmi_resolution(uint32_t& w, uint32_t& h) {
-    w = 1920; h = 1080;
+void query_hdmi_resolution(uint32_t& w, uint32_t& h, uint32_t& refresh) {
+    w = 1920; h = 1080; refresh = 0;
     try {
         auto hdmi = HdmiDisplayInformation::GetForCurrentView();
         if (hdmi) {
@@ -372,6 +374,8 @@ void query_hdmi_resolution(uint32_t& w, uint32_t& h) {
                 uint32_t rw = mode.ResolutionWidthInRawPixels();
                 uint32_t rh = mode.ResolutionHeightInRawPixels();
                 if (rw > 0 && rh > 0) { w = rw; h = rh; }
+                const double hz = mode.RefreshRate();
+                if (hz > 0.0) refresh = (uint32_t)(hz + 0.5);
             }
         }
     } catch (winrt::hresult_error const& e) {
@@ -380,7 +384,7 @@ void query_hdmi_resolution(uint32_t& w, uint32_t& h) {
     } catch (...) {
         bootlog("ds_boot: HdmiDisplayInformation threw; using %ux%u", w, h);
     }
-    bootlog("ds_boot: HDMI output %ux%u", w, h);
+    bootlog("ds_boot: HDMI output %ux%u @ %u Hz", w, h, refresh);
 }
 
 /* ----------------------------------------------------- EBOOT discovery */
@@ -399,8 +403,10 @@ constexpr int kEbootDirCap   = 1500;   /* bounds the walk over a large USB drive
 
 struct EbootHit {
     std::wstring path;
+    uint64_t size = 0;
+    unsigned char magic[4] = { 0, 0, 0, 0 };
     bool elf  = false;   /* 7F 'E' 'L' 'F': loadable by the PPU loader */
-    bool self = false;   /* 'S' 'C' 'E' 00: encrypted SELF, not loadable here */
+    bool self = false;   /* 'S' 'C' 'E' 00 (53 43 45 00): encrypted SELF, not loadable here */
 };
 
 struct EbootScan {
@@ -410,10 +416,32 @@ struct EbootScan {
 
 /* The AppContainer token blocks the CRT stat on USB paths; these are the
  * FromApp variants that reach them. */
-bool app_path_info(std::wstring const& p, bool& isDir) {
+bool app_path_info(std::wstring const& p, bool& isDir, uint64_t* size = nullptr) {
     WIN32_FILE_ATTRIBUTE_DATA d{};
     if (!GetFileAttributesExFromAppW(p.c_str(), GetFileExInfoStandard, &d)) return false;
     isDir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (size) *size = ((uint64_t)d.nFileSizeHigh << 32) | (uint64_t)d.nFileSizeLow;
+    return true;
+}
+
+/* Reads up to `cap` bytes through CreateFile2FromAppW. False if it cannot be opened. */
+bool app_read_bytes(std::wstring const& p, std::vector<uint8_t>& out, size_t cap) {
+    out.clear();
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE const h = CreateFile2FromAppW(p.c_str(), GENERIC_READ,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         OPEN_EXISTING, &params);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    uint8_t buf[4096];
+    while (out.size() < cap) {
+        DWORD got = 0;
+        DWORD const want = (DWORD)std::min<size_t>(sizeof buf, cap - out.size());
+        if (!ReadFile(h, buf, want, &got, nullptr) || got == 0) break;
+        out.insert(out.end(), buf, buf + got);
+    }
+    CloseHandle(h);
     return true;
 }
 
@@ -438,7 +466,8 @@ void eboot_scan_dir(std::wstring const& dir, int depth, EbootScan& s) {
     for (wchar_t const* rel : kEbootRel) {
         std::wstring const p = dir + L"\\" + rel;
         bool isDir = false;
-        if (!app_path_info(p, isDir) || isDir) continue;
+        uint64_t sz = 0;
+        if (!app_path_info(p, isDir, &sz) || isDir) continue;
 
         unsigned char m[4] = { 0, 0, 0, 0 };
         if (!app_read_head4(p, m)) {
@@ -448,7 +477,10 @@ void eboot_scan_dir(std::wstring const& dir, int depth, EbootScan& s) {
         }
         EbootHit h;
         h.path = p;
+        h.size = sz;
+        for (int k = 0; k < 4; k++) h.magic[k] = m[k];
         h.elf  = (m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F');
+        /* Encrypted SELF: the magic is 'SCE' + NUL (53 43 45 00). Reported, never launched. */
         h.self = (m[0] == 'S' && m[1] == 'C' && m[2] == 'E' && m[3] == 0x00);
         bootlog("ds_boot: EBOOT candidate %ls magic %02X %02X %02X %02X (%s)",
                 p.c_str(), m[0], m[1], m[2], m[3],
@@ -470,26 +502,126 @@ void eboot_scan_dir(std::wstring const& dir, int depth, EbootScan& s) {
     FindClose(hf);
 }
 
-/* Walks each root and returns the first ELF image. An encrypted SELF is never
- * launched; it is reported through `encrypted` so the screen can say why. */
-bool locate_eboot(std::vector<std::wstring> const& roots, std::wstring& out, bool& encrypted) {
+/* Walks every root and returns all game images found, in scan order. The
+ * decision (ELF beats SELF) is made by the model, not here. */
+EbootScan scan_roots(std::vector<std::wstring> const& roots) {
     EbootScan s;
     for (auto const& r : roots) {
-        bool isDir = false;
-        bool const reachable = app_path_info(r + L"\\", isDir) && isDir;
-        bootlog("ds_boot: EBOOT search root %ls -- %s", r.c_str(),
-                reachable ? "reachable" : "not reachable");
-        if (reachable) eboot_scan_dir(r, 0, s);
+        bootlog("ds_boot: EBOOT search root %ls", r.c_str());
+        eboot_scan_dir(r, 0, s);
     }
     bootlog("ds_boot: EBOOT search done -- %d folder(s) visited, %zu candidate(s)",
             s.dirsVisited, s.hits.size());
-    for (auto const& h : s.hits) {
-        if (h.elf) { out = h.path; return true; }
+    return s;
+}
+
+/* One root's reachability. Access Denied (5) is kept apart from Not Found,
+ * because it is the one the Install Guide's ACL step fixes. */
+xbox::ui::RootVerdict probe_root(std::wstring const& path, uint32_t& err) {
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (GetFileAttributesExFromAppW(path.c_str(), GetFileExInfoStandard, &d)) {
+        err = 0;
+        return (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            ? xbox::ui::RootVerdict::Accessible : xbox::ui::RootVerdict::Unknown;
     }
-    for (auto const& h : s.hits) {
-        if (h.self) encrypted = true;
+    err = GetLastError();
+    return xbox::ui::RootVerdictFromError(err);
+}
+
+/* Boot-log tail for the System & Logs tab: the last `maxLines` complete lines
+ * of the open log, reading at most the final 32 KB. Shares delete with the
+ * writer, so the log keeps growing while it is read. */
+std::vector<std::string> bootlog_tail(size_t maxLines) {
+    std::vector<std::string> out;
+    std::wstring path;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        path = g_log_path;
     }
-    return false;
+    if (path.empty()) return out;
+
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE const h = CreateFile2FromAppW(path.c_str(), GENERIC_READ,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         OPEN_EXISTING, &params);
+    if (h == INVALID_HANDLE_VALUE) return out;
+
+    LARGE_INTEGER size{};
+    GetFileSizeEx(h, &size);
+    const LONGLONG cap = 32 * 1024;
+    const LONGLONG start = size.QuadPart > cap ? size.QuadPart - cap : 0;
+    LARGE_INTEGER pos{};
+    pos.QuadPart = start;
+    SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
+
+    std::string text;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got > 0) text.append(buf, got);
+    CloseHandle(h);
+
+    std::vector<std::string> lines;
+    size_t a = 0;
+    while (a < text.size()) {
+        size_t b = text.find('\n', a);
+        if (b == std::string::npos) b = text.size();
+        std::string ln = text.substr(a, b - a);
+        while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+        if (!ln.empty()) lines.push_back(ln);
+        a = b + 1;
+    }
+    /* A tail read starts mid-line: drop that partial first line. */
+    if (start > 0 && !lines.empty()) lines.erase(lines.begin());
+    if (lines.size() > maxLines) lines.erase(lines.begin(), lines.begin() + (long)(lines.size() - maxLines));
+    return lines;
+}
+
+/* Controller and keyboard, merged into one held-button mask. Every pad counts.
+ * Keyboard fallback: Enter/Space = A, Esc/Backspace = B, X or F5 = X,
+ * PageUp/Q = LB, PageDown/E = RB, arrow keys = D-Pad. Each source is wrapped:
+ * a missing device or API must never end the input loop. */
+uint32_t read_input(CoreWindow const& window) {
+    uint32_t m = 0;
+    try {
+        using winrt::Windows::Gaming::Input::Gamepad;
+        using winrt::Windows::Gaming::Input::GamepadButtons;
+        for (auto const& pad : Gamepad::Gamepads()) {
+            auto const r = pad.GetCurrentReading();
+            const uint32_t b = static_cast<uint32_t>(r.Buttons);
+            auto has = [b](GamepadButtons x) { return (b & static_cast<uint32_t>(x)) != 0; };
+            if (has(GamepadButtons::A))             m |= xbox::ui::kBtnA;
+            if (has(GamepadButtons::B))             m |= xbox::ui::kBtnB;
+            if (has(GamepadButtons::X))             m |= xbox::ui::kBtnX;
+            if (has(GamepadButtons::LeftShoulder))  m |= xbox::ui::kBtnLB;
+            if (has(GamepadButtons::RightShoulder)) m |= xbox::ui::kBtnRB;
+            if (has(GamepadButtons::DPadUp))        m |= xbox::ui::kBtnUp;
+            if (has(GamepadButtons::DPadDown))      m |= xbox::ui::kBtnDown;
+            if (has(GamepadButtons::DPadLeft))      m |= xbox::ui::kBtnLeft;
+            if (has(GamepadButtons::DPadRight))     m |= xbox::ui::kBtnRight;
+            m |= xbox::ui::StickToMask(static_cast<float>(r.LeftThumbstickX),
+                                       static_cast<float>(r.LeftThumbstickY));
+        }
+    } catch (...) { /* no gamepad API on this build: keyboard only */ }
+    try {
+        using winrt::Windows::System::VirtualKey;
+        using winrt::Windows::UI::Core::CoreVirtualKeyStates;
+        auto down = [&window](VirtualKey k) {
+            return (static_cast<uint32_t>(window.GetKeyState(k)) &
+                    static_cast<uint32_t>(CoreVirtualKeyStates::Down)) != 0;
+        };
+        if (down(VirtualKey::Enter) || down(VirtualKey::Space))  m |= xbox::ui::kBtnA;
+        if (down(VirtualKey::Escape) || down(VirtualKey::Back))  m |= xbox::ui::kBtnB;
+        if (down(VirtualKey::X) || down(VirtualKey::F5))         m |= xbox::ui::kBtnX;
+        if (down(VirtualKey::PageUp) || down(VirtualKey::Q))     m |= xbox::ui::kBtnLB;
+        if (down(VirtualKey::PageDown) || down(VirtualKey::E))   m |= xbox::ui::kBtnRB;
+        if (down(VirtualKey::Up))    m |= xbox::ui::kBtnUp;
+        if (down(VirtualKey::Down))  m |= xbox::ui::kBtnDown;
+        if (down(VirtualKey::Left))  m |= xbox::ui::kBtnLeft;
+        if (down(VirtualKey::Right)) m |= xbox::ui::kBtnRight;
+    } catch (...) { /* keyboard state unavailable: pad only */ }
+    return m;
 }
 
 } // namespace
@@ -588,8 +720,9 @@ void XboxShell::SetWindow(CoreWindow const& window) {
         bootlog("ds_boot: PointerCursor threw 0x%08X (ignored)", static_cast<unsigned>(e.code().value));
     } catch (...) { bootlog("ds_boot: PointerCursor threw (ignored)"); }
 
-    uint32_t w = 0, h = 0;
-    query_hdmi_resolution(w, h);
+    uint32_t w = 0, h = 0, hz = 0;
+    query_hdmi_resolution(w, h, hz);
+    m_outW = w; m_outH = h; m_outHz = hz;
 
     /* Pick the render preset from the detected console and hand it to the
      * backend through the environment, the same channel the PC build uses for
@@ -630,10 +763,15 @@ void XboxShell::SetWindow(CoreWindow const& window) {
                 m_safeMode ? ", SAFE MODE" : "");
     }
 
-    if (rsx_d3d12_backend_init(w, h, "Demon's Souls Recomp (ps3recomp)") != 0)
+    if (rsx_d3d12_backend_init(w, h, "Demon's Souls Recomp (ps3recomp)") != 0) {
         bootlog("ds_boot: ERROR D3D12 backend init failed");
-    else
+    } else {
         bootlog("ds_boot: D3D12 backend up at %ux%u", w, h);
+        /* The setup screens draw on the backend's swap chain until the guest
+         * starts. Failure leaves the window up with the reason in the log. */
+        start_overlay();
+    }
+    refresh_hardware();
 
     /* Follow window resizes. */
     try {
@@ -650,24 +788,132 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
     (void)entryPoint;
     bootlog("ds_boot: Load");
 
-    std::string eboot;
+    /* Load only scans. The guest does not start here: the Home screen shows
+     * what was found, and the player picks Launch. */
+    try {
+        m_localRoot = ws2s(std::wstring(ApplicationData::Current().LocalFolder().Path()));
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: LocalFolder threw 0x%08X (scan continues without LocalState)",
+                static_cast<unsigned>(e.code().value));
+    } catch (...) {
+        bootlog("ds_boot: LocalFolder threw (scan continues without LocalState)");
+    }
+    refresh_scan();
+}
+
+/* Re-probes the storage roots and game images. Runs at Load and on every X
+ * press, so a USB drive plugged in mid-session is found without a restart. */
+void XboxShell::refresh_scan() {
+    using xbox::ui::ScanResult;
+    using xbox::ui::RootProbe;
+    using xbox::ui::EbootCandidate;
+    ScanResult s;
+
+    char usb_root[512] = "";
+    uwp_fs_probe_usb("DemonsSouls", usb_root, sizeof usb_root);
+
+    struct Named { std::string label; std::string path; };
+    std::vector<Named> named;
+    if (usb_root[0]) named.push_back({ "USB game folder", usb_root });
+    named.push_back({ "E:\\", "E:\\" });
+    named.push_back({ "D:\\", "D:\\" });
+    named.push_back({ "D:\\DevelopmentFiles", "D:\\DevelopmentFiles" });
+    if (!m_localRoot.empty()) named.push_back({ "LocalState", m_localRoot });
+    for (auto const& n : named) {
+        RootProbe r;
+        r.label = n.label;
+        r.path = n.path;
+        r.verdict = probe_root(s2w(n.path), r.error);
+        s.roots.push_back(r);
+    }
+
+    std::vector<std::wstring> eroots;
+    if (usb_root[0]) eroots.push_back(s2w(std::string(usb_root)));
+    if (!m_localRoot.empty()) eroots.push_back(s2w(m_localRoot));
+    eroots.push_back(L"E:");
+    eroots.push_back(L"D:\\DevelopmentFiles");
+
+    EbootScan const found = scan_roots(eroots);
+    for (auto const& h : found.hits) {
+        EbootCandidate c;
+        c.path = ws2s(h.path);
+        c.size = h.size;
+        for (int k = 0; k < 4; k++) c.magic[k] = h.magic[k];
+        c.verdict = xbox::ui::ClassifyMagic(c.magic);
+        s.candidates.push_back(c);
+    }
+    xbox::ui::ClassifyScan(s);
+
+    /* The title id comes from PARAM.SFO beside the chosen image. A bad or
+     * missing file costs only the title id. */
+    if (!s.readyPath.empty()) {
+        std::vector<uint8_t> sfo;
+        if (app_read_bytes(s2w(xbox::ui::ParamSfoPathFor(s.readyPath)), sfo, 64 * 1024))
+            s.titleId = xbox::ui::ParseSfoTitleId(sfo);
+    }
+
+    const char* status =
+        s.status == xbox::ui::GameStatus::Ready ? "READY" :
+        s.status == xbox::ui::GameStatus::Encrypted ? "ENCRYPTED" : "NOT FOUND";
+    bootlog("ds_boot: scan -- %s, %zu root(s), %zu game image(s)",
+            status, s.roots.size(), s.candidates.size());
+    m_ui.SetScan(std::move(s));
+    refresh_hardware();
+}
+
+void XboxShell::refresh_hardware() {
+    xbox::ui::HardwareInfo h;
+    h.tier = xbox::hw::TierName(m_tier);
+    h.adapter = m_adapter.empty() ? std::string("unavailable") : m_adapter;
+    h.width = m_outW;
+    h.height = m_outH;
+    h.refreshHz = m_outHz;
+    h.ramBudgetMiB = xbox::hw::RamBudgetMiB(m_tier);
+    h.logPath = bootlog_path();
+    h.safeMode = m_safeMode;
+    m_ui.SetHardware(std::move(h));
+}
+
+/* Brings up the D3D12 overlay on the backend's swap chain. The swap chain is
+ * the same one the guest will present on later, so Shutdown() must run before
+ * the guest starts (begin_launch). */
+void XboxShell::start_overlay() {
+    void* dev = nullptr;
+    void* q = nullptr;
+    void* sc = nullptr;
+    rsx_d3d12_backend_ui_handles(&dev, &q, &sc);
+    if (!dev || !q || !sc) {
+        bootlog("ds_boot: UI overlay unavailable (backend has no device or swap chain)");
+        return;
+    }
+    auto ov = std::make_unique<xbox::ui::D3D12Overlay>();
+    std::string err;
+    if (!ov->Init(dev, q, sc, err)) {
+        bootlog("ds_boot: UI overlay init failed: %s", err.c_str());
+        return;
+    }
+    m_adapter = ov->AdapterName();
+    m_overlay = std::move(ov);
+    bootlog("ds_boot: UI overlay up on %s", m_adapter.c_str());
+}
+
+/* The one place the guest starts. Called only from Run, on a player's Launch
+ * press (or the no-overlay fallback), so nothing presents before it. */
+void XboxShell::begin_launch(std::string const& eboot) {
+    if (m_launched) return;
+    bootlog("ds_boot: launch requested -> %s", eboot.c_str());
+
     if (setup_filesystem_and_env(eboot) != 0) {
-        /* setup_filesystem_and_env logged the reason and set m_fatal. The
-         * window stays up and Run() shows it; the process does not exit. */
-        if (m_fatal.empty()) m_fatal = "game setup failed (see ds_boot.log)";
-        m_bootRc = 1;
-        m_bootDone = true;
+        bootlog("ds_boot: launch cancelled -- setup failed (see the lines above)");
         return;
     }
 
-    bootlog("ds_boot: starting ds_boot_main on a background thread (%s)", eboot.c_str());
+    /* The guest owns the swap chain from here. The overlay lets go first. */
+    if (m_overlay) {
+        m_overlay->Shutdown();
+        bootlog("ds_boot: UI overlay released; the guest owns the swap chain");
+    }
 
-    /* Run the PC port's main on a background thread. It blocks in ppu_run
-     * until the guest exits; the UI thread (Run) pumps the CoreWindow
-     * dispatcher and the frame-clock thread (started inside ds_boot_main)
-     * presents. Exceptions are caught here: an unhandled one unwinds through
-     * the thread's entry point and terminates the process with no diagnosis,
-     * which on a Series S is a black screen and nothing else. */
     /* Arm the crash-loop guard BEFORE guest code runs: if the process dies
      * from here on, the next launch finds the marker and knows this launch
      * never got healthy. */
@@ -676,6 +922,15 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
         bootlog("ds_boot: boot guard armed (safe mode if the next launch finds it)");
     }
 
+    m_launched = true;
+    bootlog("ds_boot: starting ds_boot_main on a background thread");
+
+    /* Run the PC port's main on a background thread. It blocks in ppu_run
+     * until the guest exits; the UI thread (Run) pumps the CoreWindow
+     * dispatcher and the frame-clock thread (started inside ds_boot_main)
+     * presents. Exceptions are caught here: an unhandled one unwinds through
+     * the thread's entry point and terminates the process with no diagnosis,
+     * which on a Series S is a black screen and nothing else. */
     m_bootThread = std::thread([this, eboot]() {
         try {
             char arg0[] = "DemonsSoulsRecomp";
@@ -700,59 +955,84 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
     });
 }
 
-void XboxShell::show_fatal_dialog() {
-    m_fatalShown = true;
-    bootlog("ds_boot: showing the setup message on screen");
-    try {
-        std::wstring const body = s2w(m_fatal);
-        winrt::Windows::UI::Popups::MessageDialog dlg(winrt::hstring{ body },
-                                                      winrt::hstring{ L"Demon's Souls -- cannot start" });
-        (void)dlg.ShowAsync();   /* fire and forget: the window keeps pumping */
-    } catch (winrt::hresult_error const& e) {
-        bootlog("ds_boot: message dialog unavailable (0x%08X); the reason is in this log",
-                static_cast<unsigned>(e.code().value));
-    } catch (...) {
-        bootlog("ds_boot: message dialog unavailable; the reason is in this log");
-    }
-}
-
 void XboxShell::Run() {
     bootlog("ds_boot: Run");
 
     if (!m_window) {
-        /* Nothing to pump. Wait for the boot to settle. A fatal setup error
-         * keeps the process up as well: it must not exit without a screen. */
-        while (!m_quit && (!m_bootDone || !m_fatal.empty())) Sleep(10);
+        /* Nothing can be shown without a window. Start the title only if the
+         * scan found it, so a headless start still runs the game. */
+        if (m_ui.status() == xbox::ui::GameStatus::Ready) begin_launch(m_ui.scan().readyPath);
+        if (m_launched) while (!m_quit && !m_bootDone) Sleep(10);
         bootlog("ds_boot: Run returning with no window");
         return;
     }
 
-    /* Pump the CoreWindow dispatcher on the UI thread for input / resize /
-     * lifecycle events while the guest and frame clock run elsewhere. */
+    /* No overlay (its init failed, already logged) means the player cannot
+     * press anything. Launch a READY image directly rather than sit dark. */
+    if (!(m_overlay && m_overlay->Ready()) && m_ui.status() == xbox::ui::GameStatus::Ready) {
+        bootlog("ds_boot: UI overlay unavailable -- launching the ready image directly");
+        begin_launch(m_ui.scan().readyPath);
+    }
+
+    /* Pump the CoreWindow dispatcher and read input on the UI thread. Before
+     * launch, this loop draws the setup UI. After launch, it only pumps and
+     * runs the guard's healthy-frame timer until the guest returns. */
     try {
-        /* A fatal setup error keeps the window up until the player closes the
-         * app; it is never a silent exit. */
-        while ((!m_bootDone || !m_fatal.empty()) && !m_quit) {
-            if (!m_fatal.empty() && !m_fatalShown) show_fatal_dialog();
+        uint64_t lastLogMs = 0;
+        while (!m_quit) {
             m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
 
-            /* Disarm the crash-loop guard once the title has survived long
-             * enough to be considered healthy. This has to happen on a timer
-             * rather than on ds_boot_main returning: the guest runs for the
-             * whole session and only returns when the player quits, so a
-             * returning main is not the healthy signal -- a session that
-             * simply kept running is. */
-            if (m_bootGuard && m_bootGuard->Armed()) {
-                m_bootGuard->TickHealthyFrame(15000);
-                if (!m_bootGuard->Armed()) {
-                    bootlog("ds_boot: healthy for 15 s -- crash-loop guard disarmed");
-                    if (m_safeMode) {
-                        m_safeMode = false;
-                        bootlog("ds_boot: leaving safe mode on the next launch");
+            if (m_launched) {
+                if (m_bootDone) break;   /* the guest returned: leave Run */
+
+                /* Disarm the crash-loop guard once the title has survived long
+                 * enough to be considered healthy. This has to happen on a timer
+                 * rather than on ds_boot_main returning: the guest runs for the
+                 * whole session and only returns when the player quits, so a
+                 * returning main is not the healthy signal -- a session that
+                 * simply kept running is. */
+                if (m_bootGuard && m_bootGuard->Armed()) {
+                    m_bootGuard->TickHealthyFrame(15000);
+                    if (!m_bootGuard->Armed()) {
+                        bootlog("ds_boot: healthy for 15 s -- crash-loop guard disarmed");
+                        if (m_safeMode) {
+                            m_safeMode = false;
+                            bootlog("ds_boot: leaving safe mode on the next launch");
+                        }
                     }
                 }
+                Sleep(1);
+                continue;
             }
-            Sleep(1);
+
+            const uint64_t now = GetTickCount64();
+            const uint32_t presses = m_input.Update(read_input(m_window), now);
+            for (int i = 0; i < xbox::ui::kBtnCount; i++) {
+                const uint32_t bit = 1u << i;
+                if (!(presses & bit)) continue;
+                const auto effect = m_ui.Apply(xbox::ui::ActionForBit(bit));
+                if (effect == xbox::ui::UiModel::Effect::Launch) {
+                    begin_launch(m_ui.scan().readyPath);
+                    break;
+                }
+                if (effect == xbox::ui::UiModel::Effect::Rescan) refresh_scan();
+            }
+            if (m_launched) continue;
+
+            if (m_ui.tab() == xbox::ui::Tab::Logs && now - lastLogMs >= 1000) {
+                m_ui.SetLogTail(bootlog_tail(40));
+                lastLogMs = now;
+            }
+
+            if (m_overlay && m_overlay->Ready()) {
+                std::string err;
+                if (!m_overlay->DrawFrame(m_ui, now, err) && err != m_lastOverlayErr) {
+                    bootlog("ds_boot: overlay frame failed: %s", err.c_str());
+                    m_lastOverlayErr = err;
+                }
+            } else {
+                Sleep(16);
+            }
         }
     } catch (winrt::hresult_error const& e) {
         bootlog("ds_boot: dispatcher threw 0x%08X; leaving Run",
@@ -814,6 +1094,7 @@ void XboxShell::Uninitialize() {
 
     /* Ask the frame clock to stop presenting and go idle, then give its ~4 ms
      * loop a moment to see the quit before the backend releases the device. */
+    if (m_overlay) m_overlay->Shutdown();   /* no-op after launch */
     rsx_d3d12_backend_request_quit();
     Sleep(30);
     rsx_d3d12_backend_shutdown();
@@ -843,7 +1124,7 @@ void XboxShell::Uninitialize() {
 
 /* ------------------------------------------------------ filesystem + env */
 
-int XboxShell::setup_filesystem_and_env(std::string& eboot_path) {
+int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     /* The app's local folder (no capability needed for the app's own data).
      * Everything the game reads/writes lives under here, mirroring the
      * Android layout: <local>/game/PS3_GAME/USRDIR/EBOOT.elf, <local>/hdd0,
@@ -853,12 +1134,10 @@ int XboxShell::setup_filesystem_and_env(std::string& eboot_path) {
         F = ws2s(std::wstring(ApplicationData::Current().LocalFolder().Path()));
     } catch (winrt::hresult_error const& e) {
         bootlog("ds_boot: LocalFolder threw 0x%08X", static_cast<unsigned>(e.code().value));
-        m_fatal = "the app's LocalState folder is unavailable";
         return 1;
     }
     if (F.empty()) {
         bootlog("ds_boot: ERROR no local folder path");
-        m_fatal = "the app's LocalState folder path is empty";
         return 1;
     }
     bootlog("ds_boot: LocalFolder = %s", F.c_str());
@@ -938,33 +1217,12 @@ int XboxShell::setup_filesystem_and_env(std::string& eboot_path) {
     def("SPU_DISPQ_WAIT", "1");
     def("PS3_VERBOSE", "0");
 
-    /* Game image: the USB game folder, LocalState, then the two sideload
-     * locations Dev Mode exposes. Depth-limited (kEbootMaxDepth). */
-    std::vector<std::wstring> roots;
-    if (usb_root[0]) roots.push_back(s2w(std::string(usb_root)));
-    roots.push_back(s2w(F));
-    roots.push_back(L"E:");
-    roots.push_back(L"D:\\DevelopmentFiles");
-
-    std::wstring found;
-    bool encrypted = false;
-    if (locate_eboot(roots, found, encrypted)) {
-        eboot_path = ws2s(found);
-        bootlog("ds_boot: EBOOT (ELF) -> %s", eboot_path.c_str());
-        return 0;
+    if (eboot_path.empty()) {
+        bootlog("ds_boot: launch with no game image");
+        return 1;
     }
-    if (encrypted) {
-        m_fatal = "The game image is an encrypted SELF (its first bytes are 'SCE'). "
-                  "This port needs the decrypted ELF: decrypt EBOOT.BIN to EBOOT.elf "
-                  "(RPCS3, rpcs3 --decrypt), then copy EBOOT.elf to " +
-                  F + "\\game\\PS3_GAME\\USRDIR\\.";
-    } else {
-        m_fatal = "No EBOOT.BIN or EBOOT.elf was found. Copy PS3_GAME\\USRDIR\\EBOOT.BIN to " +
-                  F + "\\game\\PS3_GAME\\USRDIR\\, or to E:\\ or D:\\DevelopmentFiles "
-                  "(up to three folders deep).";
-    }
-    bootlog("ds_boot: FATAL %s", m_fatal.c_str());
-    return 1;
+    bootlog("ds_boot: game image -> %s", eboot_path.c_str());
+    return 0;
 }
 
 /* ------------------------------------------------------------------ entry */

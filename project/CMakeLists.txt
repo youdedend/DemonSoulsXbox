@@ -264,6 +264,7 @@ elseif(PS3RECOMP_UWP)
     list(APPEND DS_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/../xbox/XboxShell.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../xbox/uwp_fs.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../xbox/ui/ui_d3d12.cpp"
     )
     add_executable(${PROJECT_NAME} ${DS_SOURCES})
     set_target_properties(${PROJECT_NAME} PROPERTIES WIN32_EXECUTABLE TRUE)

@@ -7788,6 +7788,15 @@ static rsx_backend s_d3d12_backend = {0};
  * Public API
  * -----------------------------------------------------------------------*/
 
+#ifdef PS3RECOMP_UWP
+void rsx_d3d12_backend_ui_handles(void** device, void** cmd_queue, void** swap_chain)
+{
+    if (device)     *device = (void*)s_d3d.device;
+    if (cmd_queue)  *cmd_queue = (void*)s_d3d.cmd_queue;
+    if (swap_chain) *swap_chain = (void*)s_d3d.swap_chain;
+}
+#endif
+
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
 #ifdef PS3RECOMP_UWP

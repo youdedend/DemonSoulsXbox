@@ -14,13 +14,13 @@
  *                       (rsx_d3d12_backend_set_core_window), because
  *                       CreateSwapChainForCoreWindow needs it. Also where the
  *                       pointer is hidden and the cursor is set.
- *   Load(hstring)                  -- set up the app-local filesystem and the
- *                       environment, then start the PC port's ds_boot_main on
- *                       a background thread.
- *   Run()                          -- activate the window and pump its
- *                       dispatcher on the UI thread while the guest runs on
- *                       the background thread and the frame clock (started
- *                       inside ds_boot_main) presents.
+ *   Load(hstring)                  -- scan the storage roots and game images for
+ *                       the Home screen. The guest does NOT start here.
+ *   Run()                          -- draws the in-app setup UI (D3D12 overlay,
+ *                       tabs, controller and keyboard input) until the player
+ *                       picks Launch. Launch releases the overlay and starts the
+ *                       PC port's ds_boot_main on a background thread; the
+ *                       frame clock (started inside ds_boot_main) then presents.
  *   Uninitialize()                 -- stop the frame clock, shut the D3D12
  *                       backend down, join the boot thread.
  *
@@ -65,6 +65,8 @@
 
 #include "xbox_hardware_tier.h"   /* ConsoleTier, DetectConsoleTier, presets */
 #include "xbox_safe_mode.h"       /* recovery::BootGuard: crash-loop safe mode */
+#include "ui/ui_model.h"          /* the setup screens' state and input (no WinRT) */
+#include "ui/ui_d3d12.h"          /* D3D12 overlay drawn on the backend's swap chain */
 
 
 /* ---- the app's own WinRT types, under the names the docs use ---- */
@@ -84,6 +86,7 @@ extern "C" int rsx_d3d12_backend_init(uint32_t width, uint32_t height, const cha
 extern "C" void rsx_d3d12_backend_set_core_window(void* core_window);
 extern "C" void rsx_d3d12_backend_shutdown(void);
 extern "C" void rsx_d3d12_backend_request_quit(void);
+extern "C" void rsx_d3d12_backend_ui_handles(void** device, void** cmd_queue, void** swap_chain);
 
 struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFrameworkView>
 {
@@ -105,9 +108,18 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
     void Uninitialize();
 
 private:
-    /* App-local filesystem + environment setup (mirrors android/android_main.cpp).
-     * Returns 0 on success, nonzero if the game EBOOT is missing. */
-    int  setup_filesystem_and_env(std::string& eboot_path);
+    /* App-local filesystem + environment setup (mirrors android/android_main.cpp)
+     * for the image the player chose. Returns 0 on success. Runs once, at launch. */
+    int  setup_filesystem_and_env(std::string const& eboot_path);
+
+    /* The setup UI. refresh_scan probes the storage roots and game images
+     * (Load, and each X press); refresh_hardware publishes the facts the System
+     * tab shows; start_overlay brings up the D3D12 overlay on the backend's
+     * swap chain; begin_launch is the only place the guest starts. */
+    void refresh_scan();
+    void refresh_hardware();
+    void start_overlay();
+    void begin_launch(std::string const& eboot);
 
     /* PLM: a UWP app gets a hard 5-second deadline to get its state on disk
      * before suspension, after which the process is killed. The deferral keeps
@@ -117,9 +129,6 @@ private:
     void on_resuming();
     void zero_rumble();
 
-    /* Shows m_fatal as a message on screen (once). The window stays up. */
-    void show_fatal_dialog();
-
     CoreWindow              m_window{ nullptr };
     winrt::event_token      m_sizeChangedToken{};
     winrt::event_token      m_suspendingToken{};
@@ -128,8 +137,17 @@ private:
     std::atomic<bool>       m_bootDone{ false };
     std::atomic<bool>       m_quit{ false };
     std::atomic<int>        m_bootRc{ 0 };
-    std::string             m_fatal;   /* non-empty: setup failed; Run() keeps the window up and shows it */
-    bool                    m_fatalShown{ false };
+    /* Setup UI state. Only the UI thread touches these. */
+    xbox::ui::UiModel       m_ui;
+    xbox::ui::InputRouter   m_input;
+    std::unique_ptr<xbox::ui::D3D12Overlay> m_overlay;
+    std::string             m_lastOverlayErr;
+    std::string             m_adapter;      /* DXGI adapter the overlay runs on */
+    std::string             m_localRoot;    /* LocalState path, for the scan */
+    uint32_t                m_outW = 1920;  /* HDMI output, for the System tab */
+    uint32_t                m_outH = 1080;
+    uint32_t                m_outHz = 0;
+    bool                    m_launched{ false };   /* the guest has been started */
 
     /* Detected once at Initialize(), used for the preset and the OSD. */
     xbox::hw::ConsoleTier   m_tier{ xbox::hw::ConsoleTier::DesktopOrUnknown };

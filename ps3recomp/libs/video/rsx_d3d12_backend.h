@@ -47,6 +47,14 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title);
  * (Declared with void* so this header does not pull in <windows.h>.) */
 void rsx_d3d12_backend_set_core_window(void* core_window);
 
+/* UWP only: the backend's D3D12 device, command queue and swap chain, for the
+ * setup overlay (xbox/ui/ui_d3d12.cpp). The overlay presents only before the
+ * guest starts; the shell calls its Shutdown() before ds_boot_main, so the
+ * guest owns the swap chain from then on. Each out-parameter may be NULL.
+ * Returns the objects as void* (ID3D12Device*, ID3D12CommandQueue*,
+ * IDXGISwapChain3*), not owned. */
+void rsx_d3d12_backend_ui_handles(void** device, void** cmd_queue, void** swap_chain);
+
 /* UWP only: ask the frame-clock thread to stop presenting and go idle, so a
  * subsequent rsx_d3d12_backend_shutdown cannot race a present. The frame clock
  * observes it through rsx_d3d12_backend_pump_messages, which then returns -1.

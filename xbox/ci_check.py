@@ -184,6 +184,42 @@ else:
             pass
 
 print()
+print("== 10-foot setup UI: model tests, MessageDialog gone, overlay wired ==")
+# The navigation, tab state, EBOOT classification and scanner/system rows are
+# pure C++ (xbox/ui/ui_model.h), so they run on any host and gate every push.
+if _cc is None:
+    print("  skip no host C++ compiler; UI model test not run")
+else:
+    _uexe = os.path.join(ROOT, "xbox", "ui", "tests", ".ui_model_test_bin")
+    _ub = subprocess.run([_cc, "-std=c++17", "-Wall", "-Wextra", "-pedantic", "-I" + ROOT,
+                          os.path.join(ROOT, "xbox", "ui", "tests", "test_ui_model.cpp"),
+                          "-o", _uexe], capture_output=True, text=True)
+    if _ub.returncode != 0:
+        check(False, "UI model test did not compile: " + _ub.stderr.strip()[:400])
+    else:
+        _ur = subprocess.run([_uexe], capture_output=True, text=True)
+        for _ln in _ur.stdout.splitlines():
+            if "PASS" in _ln or "FAIL" in _ln:
+                print("  " + _ln.strip())
+        check(_ur.returncode == 0, "UI model: tabs, focus, input repeat, EBOOT verdicts and rows pass")
+        try:
+            os.remove(_uexe)
+        except OSError:
+            pass
+_ui_shell = read(os.path.join(XBOX, "XboxShell.cpp"))
+check("MessageDialog" not in _ui_shell and "show_fatal_dialog" not in _ui_shell,
+      "the MessageDialog popup is gone (the in-app UI replaces it)")
+check("rsx_d3d12_backend_ui_handles" in _ui_shell and "D3D12Overlay" in _ui_shell,
+      "the shell brings the D3D12 overlay up on the backend's swap chain")
+check("m_overlay->Shutdown()" in _ui_shell and
+      _ui_shell.index("m_overlay->Shutdown()") < _ui_shell.index("m_bootThread = std::thread"),
+      "the overlay releases the swap chain before the guest thread starts")
+check("ui/ui_d3d12.cpp" in read(os.path.join(ROOT, "project", "CMakeLists.txt")),
+      "the overlay renderer is in the UWP build")
+check("eboot_scan_dir" in _ui_shell and "ds_boot_main(2, argv)" in _ui_shell,
+      "the game still launches through ds_boot_main with the chosen image")
+
+print()
 print("== 10-foot UI: one theme, no scattered literals in the overlay ==")
 _ov = read(os.path.join(SDK, "libs", "video", "rsx_live_draw.c"))
 check('#include "../../../xbox/ui/ui_theme_c.h"' in _ov,

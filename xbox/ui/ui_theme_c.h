@@ -14,12 +14,17 @@
 #define XBOX_UI_THEME_C_H
 
 /* Colours, straight sRGB 0..1 for ClearRenderTargetView. */
-static const float LD_THEME_BG[4] = { 0.0627f, 0.0745f, 0.0941f, 1.0f };  /* #101318 */
-static const float LD_THEME_SURFACE[4] = { 0.1020f, 0.1255f, 0.1569f, 1.0f };  /* #1A2028 */
-static const float LD_THEME_TEXT[4] = { 0.9490f, 0.9373f, 0.9020f, 1.0f };  /* #F2EFE6 */
-static const float LD_THEME_MUTED[4] = { 0.6902f, 0.7294f, 0.7765f, 1.0f };  /* #B0BAC6 */
-static const float LD_THEME_ACCENT[4] = { 0.4902f, 0.6627f, 0.8118f, 1.0f };  /* #7DA9CF */
-static const float LD_THEME_BORDER[4] = { 0.3529f, 0.3961f, 0.4510f, 1.0f };  /* #5A6573 */
+static const float LD_THEME_BG[4] = { 0.0549f, 0.0627f, 0.0784f, 1.0f };  /* #0E1014 */
+static const float LD_THEME_SURFACE[4] = { 0.0902f, 0.1020f, 0.1255f, 1.0f };  /* #171A20 */
+static const float LD_THEME_TEXT[4] = { 0.9490f, 0.9373f, 0.9137f, 1.0f };  /* #F2EFE9 */
+static const float LD_THEME_MUTED[4] = { 0.7059f, 0.6902f, 0.6588f, 1.0f };  /* #B4B0A8 */
+static const float LD_THEME_ACCENT[4] = { 0.8314f, 0.6431f, 0.2902f, 1.0f };  /* #D4A44A */
+static const float LD_THEME_ACCENT_SOFT[4] = { 0.2275f, 0.1882f, 0.1255f, 1.0f };  /* #3A3020 */
+static const float LD_THEME_SURFACE_ELEVATED[4] = { 0.1176f, 0.1333f, 0.1608f, 1.0f };  /* #1E2229 */
+static const float LD_THEME_FOCUS[4] = { 0.8314f, 0.6431f, 0.2902f, 1.0f };  /* #D4A44A */
+static const float LD_THEME_DANGER[4] = { 0.9098f, 0.4392f, 0.3725f, 1.0f };  /* #E8705F */
+static const float LD_THEME_SUCCESS[4] = { 0.4980f, 0.7490f, 0.4784f, 1.0f };  /* #7FBF7A */
+static const float LD_THEME_BORDER[4] = { 0.2275f, 0.2510f, 0.2902f, 1.0f };  /* #3A404A */
 
 /* 5% TV safe area at 1080p. */
 #define LD_THEME_SAFE_X 96

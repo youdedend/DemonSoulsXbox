@@ -32,6 +32,11 @@ def main() -> int:
         "LD_THEME_TEXT": "textPrimary",
         "LD_THEME_MUTED": "textMuted",
         "LD_THEME_ACCENT": "accent",
+        "LD_THEME_ACCENT_SOFT": "accentSoft",
+        "LD_THEME_SURFACE_ELEVATED": "surfaceElevated",
+        "LD_THEME_FOCUS": "focusRing",
+        "LD_THEME_DANGER": "danger",
+        "LD_THEME_SUCCESS": "success",
         "LD_THEME_BORDER": "border",
     }
     lines = []
