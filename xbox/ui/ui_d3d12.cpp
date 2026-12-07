@@ -618,6 +618,8 @@ void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
         y += 34.0f;
     }
     if (sel == 4 && scroll == 0) {
+        const float mapX = kGuidePanel.l + 36.0f;
+        const float mapW = kGuidePanel.r - mapX - 60.0f;
         struct MapRow { const char* source; const char* icon; const char* label; };
         const MapRow map[] = {
             { "Cross (X)", "xbox_a", "A" }, { "Circle", "xbox_b", "B" },
@@ -627,21 +629,21 @@ void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
             { "Start", "xbox_menu", "Menu" }, { "Select", "xbox_view", "View" },
         };
         float rowY = kGuidePanel.t + 166.0f;
-        Text(I, "PlayStation input", x, kGuidePanel.t + 126.0f, 470.0f, 32.0f, 20.0f,
+        Text(I, "PlayStation input", mapX, kGuidePanel.t + 126.0f, 470.0f, 32.0f, 20.0f,
              DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
-        Text(I, "Xbox Series X|S", x + 560.0f, kGuidePanel.t + 126.0f, 480.0f, 32.0f, 20.0f,
+        Text(I, "Xbox Series X|S", mapX + 560.0f, kGuidePanel.t + 126.0f, 480.0f, 32.0f, 20.0f,
              DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
         for (const MapRow& row : map) {
-            FillRound(I, { x, rowY, x + w - 12.0f, rowY + 48.0f }, 5.0f, th.surfaceElevated);
-            Text(I, row.source, x + 22.0f, rowY + 8.0f, 430.0f, 32.0f, 22.0f,
+            FillRound(I, { mapX, rowY, mapX + mapW - 12.0f, rowY + 48.0f }, 5.0f, th.surfaceElevated);
+            Text(I, row.source, mapX + 22.0f, rowY + 8.0f, 430.0f, 32.0f, 22.0f,
                  DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
-            if (row.icon) DrawIcon(I, row.icon, x + 574.0f, rowY + 6.0f, 36.0f, 36.0f);
-            Text(I, row.label, x + 620.0f, rowY + 8.0f, 300.0f, 32.0f, 22.0f,
+            if (row.icon) DrawIcon(I, row.icon, mapX + 574.0f, rowY + 6.0f, 36.0f, 36.0f);
+            Text(I, row.label, mapX + 620.0f, rowY + 8.0f, 300.0f, 32.0f, 22.0f,
                  DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
             rowY += 50.0f;
         }
-        Text(I, "Menus follow the same mapping: LB/RB switch tabs; B goes back.", x, kPanelBottom - 34.0f,
-             w - 8.0f, 26.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+        Text(I, "Menus follow the same mapping: LB/RB switch tabs; B goes back.", mapX, kPanelBottom - 34.0f,
+             mapW - 8.0f, 26.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     }
     ScrollBar(I, kGuidePanel, (int)lines.size(), kGuideRows, scroll, th);
 }
