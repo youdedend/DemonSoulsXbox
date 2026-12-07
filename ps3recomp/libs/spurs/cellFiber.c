@@ -171,15 +171,27 @@ static int all_done(const Sched* s)
 static void fiber_body(Fiber* f);
 
 #ifdef _WIN32
+#if !defined(PS3RECOMP_UWP)
 static VOID CALLBACK fiber_entry(void* p)
 {
     fiber_body((Fiber*)p);
 }
+#endif
 
 static int host_create(Fiber* f)
 {
+#if defined(PS3RECOMP_UWP)
+    /* A UWP thread cannot become a fiber host: ConvertThreadToFiber is not in the
+     * AppContainer libraries, so there is nothing to switch from. Fail closed, as
+     * the Android branch does, and report CELL_FIBER_ERROR_NOMEM to the caller.
+     * Demon's Souls does not import libfiber, so no title path reaches this. */
+    (void)f;
+    fprintf(stderr, "[cellFiber] no fibers under UWP (ConvertThreadToFiber is not in the AppContainer libraries): CreateFiber fails\n");
+    return 0;
+#else
     f->host_fiber = CreateFiberEx(0, FIBER_HOST_STACK, 0, fiber_entry, f);
     return f->host_fiber != NULL;
+#endif
 }
 
 /* Releases the host stack. The fiber must not be the one running, nor be resumed again. */
@@ -192,7 +204,9 @@ static void host_destroy(Fiber* f)
 /* RunFibers -> fiber. The calling thread becomes a fiber itself on first use. */
 static void host_resume(Sched* s, Fiber* f)
 {
+#if !defined(PS3RECOMP_UWP)
     if (!IsThreadAFiber()) ConvertThreadToFiber(NULL);
+#endif
     s->back = GetCurrentFiber();
     SwitchToFiber(f->host_fiber);
 }

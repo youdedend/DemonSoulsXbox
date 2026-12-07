@@ -214,7 +214,14 @@ static int hot_init(void)
 {
     const char* e = getenv("DES_HOTCORES");
     if (e && e[0] == '0') return 0;
-    if (GetActiveProcessorGroupCount() > 1) {
+#if defined(PS3RECOMP_UWP)
+    /* An Xbox is one processor group. GetActiveProcessorGroupCount is not in the
+     * AppContainer libraries, so the single-group answer is taken directly. */
+    const int several_groups = 0;
+#else
+    const int several_groups = GetActiveProcessorGroupCount() > 1;
+#endif
+    if (several_groups) {
         fprintf(stderr, "[hotcores] several processor groups: left to the scheduler\n");
         return 0;
     }
