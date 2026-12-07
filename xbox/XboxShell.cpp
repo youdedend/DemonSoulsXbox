@@ -304,11 +304,16 @@ void XboxShell::Initialize(CoreApplicationView const& applicationView) {
         std::wstring const p(ApplicationData::Current().LocalFolder().Path());
         local.assign(p);
         m_bootGuard = std::make_unique<xbox::recovery::BootGuard>(local);
-        if (m_bootGuard->PreviousLaunchCrashed()) {
-            m_safeMode = true;
-            const std::string stage = m_bootGuard->LastCrashedStage();
-            bootlog("ds_boot: SAFE MODE -- previous launch died before it was healthy (%s)",
-                    stage.empty() ? "stage unknown" : stage.c_str());
+        const xbox::recovery::BootGuardState st = m_bootGuard->LoadState();
+        if (st.crashedLastRun) {
+            bootlog("ds_boot: previous launch did not reach a healthy state "
+                    "(attempt %d, last stage '%s')",
+                    st.consecutive, st.stage.empty() ? "unknown" : st.stage.c_str());
+        }
+        m_safeMode = m_bootGuard->ShouldEnterSafeMode(2);
+        if (m_safeMode) {
+            bootlog("ds_boot: SAFE MODE -- %d launches in a row failed to get healthy",
+                    st.consecutive);
         }
     } catch (winrt::hresult_error const& e) {
         bootlog("ds_boot: boot guard unavailable (0x%08X); continuing without safe mode",

@@ -202,6 +202,18 @@ check("xbox_hardware_tier.h" in _shell_h, "shell includes the hardware tier head
 check("DetectConsoleTier" in _shell_cpp, "shell detects the console tier at startup")
 check("BootGuard" in _shell_h and "m_bootGuard" in _shell_cpp,
       "shell owns a BootGuard")
+# The shell must only call names the guard header actually declares. A stale
+# call site rebuilds into "no member named ..." -- which is a whole CI round
+# per typo. Extract the BootGuard members and check every m_bootGuard->X call.
+_guard_hdr = read(os.path.join(XBOX, "xbox_safe_mode.h"))
+_body = _guard_hdr.split("class BootGuard")[1] if "class BootGuard" in _guard_hdr else ""
+_members = set(re.findall(r"^\s+(?:bool|void|int|BootGuardState|std::string)\s+(\w+)\s*\(", _body, re.M))
+_called = set(re.findall(r"m_bootGuard->(\w+)\s*\(", _shell_cpp))
+_unknown = sorted(_called - _members)
+check(not _unknown,
+      "every m_bootGuard-> call exists in BootGuard" +
+      (f" (unknown: {', '.join(_unknown)})" if _unknown else ""))
+
 check("Arm(" in _shell_cpp, "boot guard is armed before guest code")
 check("TickHealthyFrame" in _shell_cpp or "Clear()" in _shell_cpp,
       "boot guard can disarm after a healthy run")
