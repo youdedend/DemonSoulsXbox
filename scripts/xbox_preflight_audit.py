@@ -30,40 +30,17 @@ HLSL_FMA_RE = re.compile(r"\bfma\s*\(")
 MANIFEST_TOP_ORDER = ["Identity", "Properties", "Dependencies", "Resources", "Applications", "Capabilities"]
 
 
-def strip_line_comment(line: str) -> str:
-    idx = line.find("//")
-    return line[:idx] if idx != -1 else line
+BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 
 def strip_block_comments(text: str) -> str:
-    """Blank out /* ... */ spans while keeping every newline.
+    """Replace /* ... */ block comments with spaces while preserving newlines/line numbers."""
+    return BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
-    Without this the scan reports a forbidden token that only appears inside
-    prose -- this repo documents the W^X rule directly above the code that
-    implements it, so the comment mentions PAGE_EXECUTE_READWRITE by name.
-    Newlines are preserved so reported line numbers stay correct.
-    """
-    out = []
-    i = 0
-    n = len(text)
-    in_block = False
-    while i < n:
-        if in_block:
-            if text.startswith("*/", i):
-                in_block = False
-                i += 2
-            else:
-                out.append("\n" if text[i] == "\n" else " ")
-                i += 1
-            continue
-        if text.startswith("/*", i):
-            in_block = True
-            out.append("  ")
-            i += 2
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
+
+def strip_line_comment(line: str) -> str:
+    idx = line.find("//")
+    return line[:idx] if idx != -1 else line
 
 
 def audit_sources(root: Path) -> list[str]:
@@ -76,14 +53,16 @@ def audit_sources(root: Path) -> list[str]:
             if ext not in SOURCE_EXTS and ext not in HLSL_EXTS:
                 continue
             try:
-                text = fpath.read_text(encoding="utf-8", errors="ignore")
+                raw_text = fpath.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
             rel = fpath.relative_to(root)
-            for lineno, raw in enumerate(strip_block_comments(text).splitlines(), 1):
-                code = strip_line_comment(raw)
+            raw_lines = raw_text.splitlines()
+            cleaned_lines = strip_block_comments(raw_text).splitlines()
+            for lineno, (raw, cleaned) in enumerate(zip(raw_lines, cleaned_lines), 1):
                 if "xbox-audit-ignore" in raw:
                     continue
+                code = strip_line_comment(cleaned)
                 if ext in SOURCE_EXTS:
                     for pat, msg in FORBIDDEN_CODE_PATTERNS:
                         if pat.search(code):
@@ -112,17 +91,50 @@ def audit_manifest(manifest_path: Path) -> list[str]:
     if seen_indices != sorted(seen_indices):
         errors.append(f"{manifest_path}: Gate C: Top-level elements out of schema order ({children}); expected subset of {MANIFEST_TOP_ORDER}.")
 
-    # Check Capabilities order: <Capability> / <uap:Capability> MUST precede <rescap:Capability>
+    # Check TargetDeviceFamily: Xbox Dev Mode rejects Windows.Desktop-only packages
+    tdf_names = []
+    for elem in root.iter():
+        if local_tag(elem.tag) == "TargetDeviceFamily":
+            name = elem.attrib.get("Name", "")
+            if name:
+                tdf_names.append(name)
+    if tdf_names and not any(n in ("Windows.Universal", "Windows.Xbox") for n in tdf_names):
+        errors.append(
+            f"{manifest_path}: Xbox Install Blocker: TargetDeviceFamily is {tdf_names}; Xbox Dev Mode requires 'Windows.Universal' (or 'Windows.Xbox'), NOT 'Windows.Desktop'."
+        )
+
+    # Check Application EntryPoint: Windows.FullTrustApplication is Desktop Bridge only (rejected on Xbox)
+    for elem in root.iter():
+        if local_tag(elem.tag) == "Application":
+            ep = elem.attrib.get("EntryPoint", "")
+            if ep == "Windows.FullTrustApplication":
+                errors.append(
+                    f"{manifest_path}: Xbox Install Blocker: EntryPoint='Windows.FullTrustApplication' is Desktop Bridge only; use '<AppName>.App' for Xbox UWP."
+                )
+
+    # Check Capabilities order + forbidden runFullTrust + required expandedResources
+    has_expanded_resources = False
     for child in root:
         if local_tag(child.tag) == "Capabilities":
             seen_rescap = False
             for cap in child:
                 is_rescap = "restrictedcapabilities" in cap.tag.lower()
+                cap_name = cap.attrib.get("Name", "")
+                if cap_name == "runFullTrust":
+                    errors.append(
+                        f"{manifest_path}: Xbox Install Blocker: <rescap:Capability Name=\"runFullTrust\"/> is Desktop Bridge only and is rejected by Xbox Dev Mode."
+                    )
+                if cap_name == "expandedResources":
+                    has_expanded_resources = True
                 if is_rescap:
                     seen_rescap = True
                 elif seen_rescap and local_tag(cap.tag) == "Capability":
                     errors.append(f"{manifest_path}: Gate C: <rescap:Capability> must appear AFTER standard/uap <Capability> elements.")
                     break
+    if not has_expanded_resources:
+        errors.append(
+            f"{manifest_path}: Xbox Memory Blocker: Missing <rescap:Capability Name=\"expandedResources\"/> (required to unlock 5,120 MiB in Xbox Game Mode)."
+        )
     return errors
 
 
@@ -184,22 +196,24 @@ def compute_scorecard(root: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Xbox Series X|S Dev Mode UWP Pre-Flight Audit & Scorecard")
+    parser.add_argument("root_pos", nargs="?", type=Path, help="Optional positional repository root to scan (alternative to --root)")
     parser.add_argument("--root", type=Path, help="Repository root to scan for forbidden UWP/D3D12/HLSL patterns")
     parser.add_argument("--manifest", type=Path, help="Path to Package.appxmanifest / AppxManifest.xml to validate")
     parser.add_argument("--dumpbin", type=Path, help="Path to dumpbin /DEPENDENTS /IMPORTS output file")
-    parser.add_argument("--scorecard", action="store_true", help="Print 0-100%% Xbox Port Readiness Scorecard for --root")
+    parser.add_argument("--scorecard", action="store_true", help="Print 0-100%% Xbox Port Readiness Scorecard for root")
     args = parser.parse_args()
 
+    scan_root = args.root or args.root_pos
     all_errors: list[str] = []
-    if args.root:
-        all_errors.extend(audit_sources(args.root))
+    if scan_root:
+        all_errors.extend(audit_sources(scan_root))
     if args.manifest:
         all_errors.extend(audit_manifest(args.manifest))
     if args.dumpbin:
         all_errors.extend(audit_dumpbin(args.dumpbin))
 
-    if args.scorecard and args.root:
-        compute_scorecard(args.root)
+    if args.scorecard and scan_root:
+        compute_scorecard(scan_root)
 
     if all_errors:
         print(f"XBOX PRE-FLIGHT AUDIT FAILED ({len(all_errors)} issue(s)):", file=sys.stderr)

@@ -195,6 +195,65 @@ check("0.92f, 0.86f, 0.70f" not in _ov,
 check("LD_THEME_SAFE_X" in _ov, "overlay uses the 5% TV safe area")
 
 print()
+print("== Manifest is an Xbox-installable UWP package, not a Desktop Bridge one ==")
+# This is the check whose absence let a green CI ship a package Xbox Dev Mode
+# rejects at install: makeappx validates a Windows.Desktop + FullTrust +
+# runFullTrust package on a desktop just fine. Each assertion below is one
+# install blocker that only shows up on the console.
+import xml.etree.ElementTree as _ET
+_manifest = os.path.join(XBOX, "Package.appxmanifest")
+_mroot = _ET.parse(_manifest).getroot()
+_locs = lambda e: e.tag.split("}", 1)[-1]
+_mchildren = [_locs(c) for c in _mroot]
+check("Capabilities" in _mchildren, "manifest has a Capabilities element")
+
+_mdev = []
+_mcaps = []          # (namespace, name) in document order
+_mentry = None
+_mexe = None
+for _e in _mroot.iter():
+    _t = _locs(_e)
+    if _t == "TargetDeviceFamily":
+        _mdev.append(_e.attrib.get("Name", ""))
+    elif _t == "Application":
+        _mentry = _e.attrib.get("EntryPoint")
+        _mexe = _e.attrib.get("Executable")
+    elif _t == "Capabilities":
+        for _c in _e:
+            _ns = ("rescap" if "restrictedcapabilities" in _c.tag
+                   else "uap" if "/uap/" in _c.tag else "std")
+            _mcaps.append((_ns, _c.attrib.get("Name", "")))
+
+check(_mdev == ["Windows.Universal"] or _mdev == ["Windows.Xbox"],
+      f"TargetDeviceFamily is Windows.Universal (got {_mdev}); "
+      "Windows.Desktop packages are rejected by Xbox Dev Mode at install")
+check(_mentry != "Windows.FullTrustApplication",
+      "EntryPoint is not Windows.FullTrustApplication (Desktop Bridge / mediumIL)")
+check(_mentry and _mentry.endswith(".App"),
+      f"EntryPoint names an App class (got {_mentry!r})")
+check(_mexe == "DemonsSoulsRecomp.exe",
+      f"Executable matches the CI-built exe (got {_mexe!r})")
+
+_names = [n for _, n in _mcaps]
+check("runFullTrust" not in _names,
+      "<rescap:runFullTrust/> is absent (Desktop Bridge only; rejected on Xbox)")
+check("expandedResources" in _names,
+      "expandedResources is declared (unlocks the 5,120 MiB Game Mode budget)")
+check("codeGeneration" in _names,
+      "codeGeneration is declared (grants VirtualProtectFromApp for the JIT)")
+check("broadFileSystemAccess" in _names,
+      "broadFileSystemAccess is declared (game data outside the app folder)")
+check(("uap", "removableStorage") in _mcaps,
+      "uap:removableStorage is declared (USB drives)")
+
+# Schema order: standard CAPABILITY and uap: before the first rescap:.
+_rescap_at = next((i for i, (ns, _) in enumerate(_mcaps) if ns == "rescap"), len(_mcaps))
+check(all(ns != "rescap" for ns, _ in _mcaps[:_rescap_at]),
+      f"all standard/uap capabilities precede rescap ones (order: {_names})")
+check(_mchildren.index("Capabilities") > _mchildren.index("Applications"),
+      "Capabilities follows Applications (schema order)")
+
+print()
 print("== Console detection + crash-loop safe mode wired into the shell ==")
 _shell_h = read(os.path.join(XBOX, "XboxShell.h"))
 _shell_cpp = read(os.path.join(XBOX, "XboxShell.cpp"))
