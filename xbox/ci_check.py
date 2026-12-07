@@ -131,6 +131,98 @@ def unguarded_forbidden(path, text):
     # forbidden API appears in a file that has NO UWP guard at all.
     return text
 
+print()
+print("== 10-foot UI theme: generated mirror in sync ==")
+# ui_theme_c.h is generated from ui_theme.h (the palette source of truth).
+# Regenerating into memory and comparing catches hand-edits that would make
+# the overlay disagree with DESIGN.md and the contrast test.
+import shutil
+import subprocess
+
+_theme_c = os.path.join(XBOX, "ui", "ui_theme_c.h")
+_before = read(_theme_c)
+_gen = subprocess.run([sys.executable, os.path.join(XBOX, "ui", "gen_theme_c.py")],
+                      capture_output=True, text=True)
+if _gen.returncode != 0:
+    check(False, "xbox/ui/gen_theme_c.py failed: " + (_gen.stderr.strip() or _gen.stdout.strip()))
+else:
+    # The generator only rewrites on a real change, so "in sync" means the
+    # committed header already matched ui_theme.h. A hand-edit shows up here
+    # and is corrected by the run.
+    check("already in sync" in _gen.stdout,
+          "ui_theme_c.h matches ui_theme.h (no hand-edits)")
+    check(_before == read(_theme_c),
+          "ui_theme_c.h needed no regeneration")
+
+print()
+print("== 10-foot UI theme: contrast floor ==")
+# The contrast floor is a documented promise in DESIGN.md; verify it rather
+# than trusting it. Needs a host C++ compiler; skipped (not failed) if none.
+_cc = None
+for _cand in ("g++", "clang++"):
+    if shutil.which(_cand):
+        _cc = _cand
+        break
+if _cc is None:
+    print("  skip no host C++ compiler; contrast test not run")
+else:
+    _exe = os.path.join(ROOT, "xbox", "ui", "tests", ".theme_test_bin")
+    _build = subprocess.run([_cc, "-std=c++17", "-I" + ROOT,
+                             os.path.join(ROOT, "xbox", "ui", "tests", "test_theme_contrast.cpp"),
+                             "-o", _exe], capture_output=True, text=True)
+    if _build.returncode != 0:
+        check(False, "theme contrast test did not compile: " + _build.stderr.strip()[:400])
+    else:
+        _run = subprocess.run([_exe], capture_output=True, text=True)
+        for _ln in _run.stdout.splitlines():
+            if "PASS" in _ln or "FAIL" in _ln:
+                print("  " + _ln.strip())
+        check(_run.returncode == 0, "theme contrast + type scale + safe margins all pass")
+        try:
+            os.remove(_exe)
+        except OSError:
+            pass
+
+print()
+print("== 10-foot UI: one theme, no scattered literals in the overlay ==")
+_ov = read(os.path.join(SDK, "libs", "video", "rsx_live_draw.c"))
+check('#include "../../../xbox/ui/ui_theme_c.h"' in _ov,
+      "rsx_live_draw.c includes the generated theme")
+check("LD_THEME_TEXT" in _ov and "LD_THEME_BG" in _ov,
+      "overlay colours come from LD_THEME_* tokens")
+check("0.92f, 0.86f, 0.70f" not in _ov,
+      "the old hardcoded overlay text colour is gone")
+check("LD_THEME_SAFE_X" in _ov, "overlay uses the 5% TV safe area")
+
+print()
+print("== Console detection + crash-loop safe mode wired into the shell ==")
+_shell_h = read(os.path.join(XBOX, "XboxShell.h"))
+_shell_cpp = read(os.path.join(XBOX, "XboxShell.cpp"))
+check("xbox_hardware_tier.h" in _shell_h, "shell includes the hardware tier header")
+check("DetectConsoleTier" in _shell_cpp, "shell detects the console tier at startup")
+check("BootGuard" in _shell_h and "m_bootGuard" in _shell_cpp,
+      "shell owns a BootGuard")
+check("Arm(" in _shell_cpp, "boot guard is armed before guest code")
+check("TickHealthyFrame" in _shell_cpp or "Clear()" in _shell_cpp,
+      "boot guard can disarm after a healthy run")
+check("on_suspending" in _shell_cpp and "GetDeferral" in _shell_cpp,
+      "PLM Suspending uses a deferral")
+check("cellPad_silence_all_rumble" in _shell_cpp,
+      "PLM Suspending zeroes rumble")
+
+print()
+print("== Saves are durable, not just renamed ==")
+_sd = read(os.path.join(SDK, "libs", "system", "cellSaveData.c"))
+check("save_flush_durable" in _sd, "cellSaveData flushes the save before closing")
+check("FlushFileBuffers" in _sd or "fsync" in _sd,
+      "durability reaches the OS, not just the C buffer")
+# The WRITE handler is one case block; check that block, not the whole file.
+_wr = _sd.find("case CELL_SAVEDATA_FILEOP_WRITE:")
+_wr_end = _sd.find("case CELL_SAVEDATA_FILEOP_DELETE:", _wr) if _wr >= 0 else -1
+_sd_write = _sd[_wr:_wr_end] if _wr >= 0 and _wr_end > _wr else ""
+check("save_flush_durable(fp)" in _sd_write,
+      "the file-write path flushes before closing")
+
 # Hard check: project/launcher is desktop-only (not compiled into the UWP app),
 # so its CreateFileW use is fine. The SDK + project game sources must carry the
 # guards the per-file checks above assert.

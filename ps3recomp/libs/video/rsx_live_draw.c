@@ -4595,6 +4595,8 @@ static u32 g_ld_out_w, g_ld_out_h;     /* swap chain size: the window's client a
  * ClearRenderTargetView rect (no shaders, no textures). Line 0 is large, the others smaller. NULL or
  * "" clears a line; nothing is drawn while every line is empty.
  * --------------------------------------------------------------------------------------------- */
+#include "../../../xbox/ui/ui_theme_c.h"   /* generated from xbox/ui/ui_theme.h */
+
 #define LD_OV_LINES 4
 #define LD_OV_CHARS 48
 static CRITICAL_SECTION g_ld_ov_lock;
@@ -4680,19 +4682,40 @@ static void ld_overlay_draw(ID3D12Resource* bb, u32 bbi)
     enum { MAXR = 3000 };
     static D3D12_RECT fg[MAXR], bgr[LD_OV_LINES];
     int nfg = 0, nbg = 0;
-    int y = oh / 30;
+    /* TV safe area: 5% of each edge in 1080p reference units (96 px across,
+     * 54 px down), scaled to the real output, so text never lands in the
+     * overscan band a television may crop. */
+    const int safeX = (ow * LD_THEME_SAFE_X + 960) / 1920;   /* 5% of 1080p, scaled */
+    const int safeY = (oh * LD_THEME_SAFE_Y + 540) / 1080;
+    const int safe  = safeY > safeX ? safeY : safeX;
+    int y = safe;
     for (int li = 0; li < LD_OV_LINES; li++) {
         const int len = (int)strlen(text[li]);
         if (!len) continue;
         int px = li == 0 ? oh / 200 : oh / 320;
         if (px < 1) px = 1;
-        const int cw = 6 * px, w = len * cw - px, h = 7 * px;
+        int cw = 6 * px, w = len * cw - px, h = 7 * px;
+        /* Rows wider than the safe box shrink their glyph pitch until they fit.
+         * px follows cw down (a 5 px glyph needs at least 5 px of pitch), so a
+         * compressed row gets smaller letters rather than overflowing glyphs. */
+        const int maxw = ow - 2 * safeX;
+        if (maxw > 0 && w > maxw) {
+            cw = maxw / (len ? len : 1);
+            if (cw < 5) cw = 5;
+            px = cw / 6;
+            if (px < 1) px = 1;
+            w = len * cw - px;
+            h = 7 * px;
+        }
         const int x0 = (ow - w) / 2, pad = 2 * px;
         if (nbg < LD_OV_LINES) {
             D3D12_RECT r = { x0 - pad, y - pad, x0 + w + pad, y + h + pad };
             if (r.left < 0) r.left = 0;
             if (r.right > ow) r.right = ow;
-            bgr[nbg++] = r;
+            /* Vertical: keep the whole row inside the safe area. */
+            if (r.top < safe) r.top = safe;
+            if (r.bottom > oh - safe) r.bottom = oh - safe;
+            if (r.bottom > r.top) bgr[nbg++] = r;
         }
         for (int ci = 0; ci < len; ci++) {
             const unsigned char* gl = ld_ov_glyph(text[li][ci]);
@@ -4713,8 +4736,10 @@ static void ld_overlay_draw(ID3D12Resource* bb, u32 bbi)
         y += h + 3 * pad;
     }
     if (!nfg && !nbg) return;
-    static const float bgc[4] = { 0.03f, 0.03f, 0.03f, 1.0f };
-    static const float fgc[4] = { 0.92f, 0.86f, 0.70f, 1.0f };
+    /* Colours come from the theme mirror (xbox/ui/ui_theme_c.h), which is
+     * generated from xbox/ui/ui_theme.h and checked in sync by ci_check.py. */
+    const float* bgc = LD_THEME_BG;
+    const float* fgc = LD_THEME_TEXT;
     D3D12_RESOURCE_BARRIER kb = {0};
     kb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     kb.Transition.pResource = bb;

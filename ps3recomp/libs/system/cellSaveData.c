@@ -16,6 +16,12 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <time.h>
+#ifdef _WIN32
+#  include <io.h>      /* _get_osfhandle, _fileno */
+#else
+#  include <unistd.h>  /* fsync, fileno */
+#  include <fcntl.h>   /* F_FULLFSYNC (macOS) */
+#endif
 
 /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros (st_atim.tv_sec
  * etc.) that collide with the identically named members of CellSaveData*Stat; undef
@@ -151,6 +157,34 @@ static int dir_has_save(const char* path)
     snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", path);
     HOST_STAT_T st;
     return HOST_STAT(sfo, &st) == 0;
+}
+
+/* Make a finished save durable before it is committed.
+ *
+ * fclose() flushes the C library buffer, but not the OS write cache: a power
+ * cut or an Xbox "Quit" moments after a save can leave a truncated file, and
+ * the title then refuses to load it. CellSaveData's contract is that a save
+ * it reported as successful is on the medium.
+ *
+ * fsync is the POSIX durability call (and on macOS F_FULLFSYNC is what
+ * actually reaches the platter); the UCRT has neither, and the Win32
+ * equivalent is FlushFileBuffers on the CRT's OS handle. The handle is
+ * borrowed, so the flush happens before the fclose and the handle is not
+ * closed twice.
+ */
+static void save_flush_durable(FILE* fp)
+{
+    if (!fp) return;
+    if (fflush(fp) != 0) return;
+#if defined(_WIN32)
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(fp));
+    if (h != INVALID_HANDLE_VALUE) FlushFileBuffers(h);
+#else
+    fsync(fileno(fp));
+#  if defined(__APPLE__) && defined(F_FULLFSYNC)
+    fcntl(fileno(fp), F_FULLFSYNC);
+#  endif
+#endif
 }
 
 /* Saves that the AutoSave2 double mapping (see cellSaveDataAutoSave2) wrote
@@ -835,6 +869,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
         size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
         int failed = wrote != write_size;
+        if (!failed) save_flush_durable(fp);
         if (fclose(fp) != 0) failed = 1;
         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
             pfd_add(save_path, name);

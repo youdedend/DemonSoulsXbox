@@ -1512,6 +1512,19 @@ static u8 pad_sdl_analog(uint32_t bound, uint32_t in, u8 lt, u8 rt)
     return v;
 }
 
+static void pad_sdl_rumble_send(int i);
+
+void cellPad_silence_all_rumble(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        s_rumble[i].lo = 0;
+        s_rumble[i].hi = 0;
+        s_rumble[i].dirty = 0;
+        s_rumble[i].sent_ms = 0;
+        pad_sdl_rumble_send(i);
+    }
+}
+
 /* Send port i's rumble state to its controller, with a fresh duration. */
 static void pad_sdl_rumble_send(int i)
 {

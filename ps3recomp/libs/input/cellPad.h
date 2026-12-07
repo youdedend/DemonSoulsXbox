@@ -202,6 +202,14 @@ s32 cellPadClearBuf(u32 port_no);
 /* Internal: call once per frame to update pad state from host input */
 void cellPad_poll(void);
 
+/* Internal: stop vibration on every connected pad immediately.
+ *
+ * Called when the app is about to lose the foreground or the process: PLM
+ * Suspending, controller disconnect, pause menu. A pad left buzzing after the
+ * title is gone is a failure the player cannot ignore, so this is
+ * unconditional and does not wait for the next poll. */
+void cellPad_silence_all_rumble(void);
+
 #ifdef __cplusplus
 }
 #endif
