@@ -302,14 +302,45 @@ jobs:
           $rtDir = Join-Path $env:GITHUB_WORKSPACE 'runtime-dlls'
           if (Test-Path -LiteralPath $rtDir) { Remove-Item -LiteralPath $rtDir -Recurse -Force }
           New-Item -ItemType Directory -Path $rtDir -Force | Out-Null
+          $wanted = @('vcruntime140_app.dll', 'vcruntime140_1_app.dll', 'msvcp140_app.dll')
+          $found = @{}
+          # 1) The VS redist tree, if this toolset ships the *_APP builds there.
           $redistRoot = Join-Path $vsPath 'VC\Redist\MSVC'
-          foreach ($dll in @('vcruntime140_app.dll', 'vcruntime140_1_app.dll', 'msvcp140_app.dll')) {
+          foreach ($dll in $wanted) {
             $hits = @(Get-ChildItem -LiteralPath $redistRoot -Recurse -Filter $dll -ErrorAction SilentlyContinue |
                       Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch '\\x86\\' })
-            if ($hits.Count -eq 0) { Fail "$dll not found under $redistRoot (x64)" }
-            $pick = $hits | Sort-Object @{ Expression = { if ($_.FullName -match 'onecore') { 0 } else { 1 } } }, FullName | Select-Object -First 1
-            Copy-Item -LiteralPath $pick.FullName -Destination $rtDir
-            Write-Host "bundled $dll <- $($pick.FullName)"
+            if ($hits.Count -gt 0) {
+              $found[$dll] = ($hits | Sort-Object @{ Expression = { if ($_.FullName -match 'onecore') { 0 } else { 1 } } }, FullName | Select-Object -First 1).FullName
+            }
+          }
+          # 2) The UWP VCLibs package in the Windows SDK. It is a zip-format .appx
+          #    that carries the *_APP runtime DLLs for Store/AppContainer apps.
+          $missing = @($wanted | Where-Object { -not $found.ContainsKey($_) })
+          if ($missing.Count -gt 0) {
+            $ext = Join-Path $sdkRoot 'ExtensionSDKs'
+            $vclibs = @()
+            if (Test-Path -LiteralPath $ext) {
+              $vclibs = @(Get-ChildItem -LiteralPath $ext -Recurse -Filter 'Microsoft.VCLibs.x64.14.00.appx' -ErrorAction SilentlyContinue |
+                          Where-Object { $_.FullName -notmatch 'Desktop' })
+            }
+            Write-Host "::notice::VCLibs UWP appx candidates: $(($vclibs | ForEach-Object { $_.FullName }) -join '; ')"
+            if ($vclibs.Count -eq 0) { Fail "missing $($missing -join ', '): not in VS redist, and no Microsoft.VCLibs.x64.14.00.appx under $ext" }
+            $pkg = $vclibs | Sort-Object @{ Expression = { if ($_.FullName -match '\\Retail\\') { 0 } else { 1 } } }, FullName | Select-Object -First 1
+            $zip = Join-Path $env:RUNNER_TEMP 'vclibs-x64.zip'
+            $x = Join-Path $env:RUNNER_TEMP 'vclibs-x64'
+            if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Recurse -Force }
+            Copy-Item -LiteralPath $pkg.FullName -Destination $zip -Force
+            Expand-Archive -LiteralPath $zip -DestinationPath $x -Force
+            foreach ($dll in $missing) {
+              $h = Get-ChildItem -LiteralPath $x -Recurse -Filter $dll -ErrorAction SilentlyContinue | Select-Object -First 1
+              if (-not $h) { Fail "$dll not inside $($pkg.FullName)" }
+              $found[$dll] = $h.FullName
+            }
+            Write-Host "::notice::runtime DLLs taken from $($pkg.FullName)"
+          }
+          foreach ($dll in $wanted) {
+            Copy-Item -LiteralPath $found[$dll] -Destination $rtDir
+            Write-Host "bundled $dll <- $($found[$dll])"
           }
 
           # The exe imports D3DCOMPILER_47.dll: rsx_d3d12_backend.c calls
