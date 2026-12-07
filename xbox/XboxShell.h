@@ -49,6 +49,7 @@
 #include <windows.h>
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.ApplicationModel.h>         /* SuspendingEventArgs, SuspendingOperation */
 #include <winrt/Windows.ApplicationModel.Core.h>   /* CoreApplication, IFrameworkView(Source) */
 #include <winrt/Windows.UI.Core.h>                 /* CoreWindow, CoreDispatcher */
 #include <winrt/Windows.UI.Input.h>                /* CoreCursor, CoreCursorType */
@@ -57,9 +58,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+
+#include "xbox_hardware_tier.h"   /* ConsoleTier, DetectConsoleTier, presets */
+#include "xbox_safe_mode.h"       /* recovery::BootGuard: crash-loop safe mode */
 
 
 /* ---- the app's own WinRT types, under the names the docs use ---- */
@@ -104,13 +109,28 @@ private:
      * Returns 0 on success, nonzero if the game EBOOT is missing. */
     int  setup_filesystem_and_env(std::string& eboot_path);
 
+    /* PLM: a UWP app gets a hard 5-second deadline to get its state on disk
+     * before suspension, after which the process is killed. The deferral keeps
+     * the app alive while that happens; without one, an Xbox "Quit" during a
+     * save loses it. */
+    void on_suspending(winrt::Windows::ApplicationModel::SuspendingEventArgs const& args);
+    void on_resuming();
+    void zero_rumble();
+
     CoreWindow              m_window{ nullptr };
     winrt::event_token      m_sizeChangedToken{};
+    winrt::event_token      m_suspendingToken{};
+    winrt::event_token      m_resumingToken{};
     std::thread             m_bootThread;
     std::atomic<bool>       m_bootDone{ false };
     std::atomic<bool>       m_quit{ false };
     std::atomic<int>        m_bootRc{ 0 };
     std::string             m_fatal;   /* non-empty: setup failed, see Run() */
+
+    /* Detected once at Initialize(), used for the preset and the OSD. */
+    xbox::hw::ConsoleTier   m_tier{ xbox::hw::ConsoleTier::DesktopOrUnknown };
+    std::unique_ptr<xbox::recovery::BootGuard> m_bootGuard;
+    bool                    m_safeMode{ false };
 };
 
 /* ---------------------------------------------------------------------------

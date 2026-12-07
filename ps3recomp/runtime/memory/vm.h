@@ -19,6 +19,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>    /* fprintf: the W^X refusal below reports once */
 #include <string.h>
 #include <assert.h>
 
@@ -340,11 +341,35 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
 
 #ifdef _WIN32
     DWORD prot = PAGE_NOACCESS;
-    if (read && write && exec) prot = PAGE_EXECUTE_READWRITE;
+#if defined(PS3RECOMP_UWP)
+    /* Xbox (AppContainer) is strict W^X, and this port never needs an
+     * executable guest page: the lifted game code is host-native and guest RAM
+     * holds only data. A request for read+write+exec is therefore a bug in the
+     * caller, not a legitimate mapping -- granting it would be the one thing
+     * that can get the process terminated on real hardware. Refuse it loudly
+     * and fall back to plain read+write so the guest keeps running.
+     *
+     * (Nothing sets execution bits on guest memory today: vm_protect is only
+     * reached with exec==0 from the loaders, so this branch is a guard against
+     * a future call site, not a behaviour change.) */
+    if (write && exec) {
+        static volatile LONG reported;
+        if (InterlockedCompareExchange(&reported, 1, 0) == 0)
+            fprintf(stderr, "[vm] refusing W+X guest mapping at 0x%08X (Xbox W^X); using RW\n",
+                    (unsigned)addr);
+        exec = 0;
+    }
+    if (read && write) prot = PAGE_READWRITE;
+    else if (read && exec) prot = PAGE_EXECUTE_READ;
+    else if (read)         prot = PAGE_READONLY;
+    else if (exec)         prot = PAGE_EXECUTE;
+#else
+    if (read && write && exec) prot = PAGE_EXECUTE_READWRITE;  // xbox-audit-ignore: non-UWP branch; PS3RECOMP_UWP takes the W^X path above
     else if (read && write)    prot = PAGE_READWRITE;
     else if (read && exec)     prot = PAGE_EXECUTE_READ;
     else if (read)             prot = PAGE_READONLY;
     else if (exec)             prot = PAGE_EXECUTE;
+#endif
 
     DWORD old;
     if (!PS3_PROTECT(vm_base + addr, size, prot, &old))

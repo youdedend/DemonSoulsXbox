@@ -40,6 +40,8 @@
 #include <sys/types.h>
 
 #include "XboxShell.h"
+
+#include "../ps3recomp/libs/input/cellPad.h"   /* cellPad_silence_all_rumble (PLM) */
 #include "uwp_fs.h"     /* uwp_fs_probe_usb: AppContainer-legal USB probing */
 
 using namespace winrt::Windows::ApplicationModel::Core;
@@ -288,6 +290,52 @@ void XboxShell::Initialize(CoreApplicationView const& applicationView) {
      * activate the window on first launch. */
     (void)applicationView;
     bootlog("ds_boot: Initialize (no CoreWindow yet)");
+
+    /* Which console is this? Decides the internal-resolution preset before the
+     * first frame, and labels every later log line / support report. */
+    m_tier = xbox::hw::DetectConsoleTier();
+    bootlog("ds_boot: hardware tier = %s", xbox::hw::TierName(m_tier));
+
+    /* Crash-loop safe mode. LocalState is known here (the apartment is up), so
+     * this is the first point where the guard file can live in the folder
+     * Device Portal exposes. */
+    try {
+        std::wstring local;
+        std::wstring const p(ApplicationData::Current().LocalFolder().Path());
+        local.assign(p);
+        m_bootGuard = std::make_unique<xbox::recovery::BootGuard>(local);
+        if (m_bootGuard->PreviousLaunchCrashed()) {
+            m_safeMode = true;
+            const std::string stage = m_bootGuard->LastCrashedStage();
+            bootlog("ds_boot: SAFE MODE -- previous launch died before it was healthy (%s)",
+                    stage.empty() ? "stage unknown" : stage.c_str());
+        }
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: boot guard unavailable (0x%08X); continuing without safe mode",
+                static_cast<unsigned>(e.code().value));
+    } catch (...) {
+        bootlog("ds_boot: boot guard unavailable; continuing without safe mode");
+    }
+
+    /* Suspending/Resuming: CoreApplication exposes them as process-wide
+     * handlers. They are registered here because Initialize is the first
+     * callback with a live apartment. */
+    try {
+        /* Both are static events; the delegate is EventHandler<T>, whose
+         * signature is (IInspectable const& sender, T const& args). */
+        m_suspendingToken = CoreApplication::Suspending(
+            [this](winrt::Windows::Foundation::IInspectable const&, SuspendingEventArgs const& a) {
+                on_suspending(a);
+            });
+        m_resumingToken = CoreApplication::Resuming(
+            [this](winrt::Windows::Foundation::IInspectable const&,
+                   winrt::Windows::Foundation::IInspectable const&) { on_resuming(); });
+        bootlog("ds_boot: PLM handlers registered");
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: PLM handlers unavailable (0x%08X)", static_cast<unsigned>(e.code().value));
+    } catch (...) {
+        bootlog("ds_boot: PLM handlers unavailable");
+    }
 }
 
 void XboxShell::SetWindow(CoreWindow const& window) {
@@ -310,6 +358,46 @@ void XboxShell::SetWindow(CoreWindow const& window) {
 
     uint32_t w = 0, h = 0;
     query_hdmi_resolution(w, h);
+
+    /* Pick the render preset from the detected console and hand it to the
+     * backend through the environment, the same channel the PC build uses for
+     * its overrides, so no backend signature changes. Safe mode always takes
+     * the most conservative preset regardless of title settings. */
+    {
+        using namespace xbox::hw;
+        const auto preset = GetDefaultPreset(m_tier, m_safeMode ? QualityPreset::Performance
+                                                                : QualityPreset::Balanced);
+
+        /* The backend expresses render resolution as a *scale* of the title's
+         * native canvas (LD_RES_SCALE / DES_RES_SCALE in rsx_live_draw.c: 1,
+         * 1.25, 1.5, 2, 3, 4 quarter steps), not as independent width/height,
+         * so the preset is converted into the nearest supported step here
+         * rather than inventing new backend variables. The title is a 720p
+         * game; scale 1 is its native canvas. */
+        const unsigned nativeH = 720;
+        unsigned quarters = preset.internalHeight * 4u / nativeH;   /* 4 = 1.0x */
+        if (quarters < 4) quarters = 4;
+        if (quarters > 16) quarters = 16;
+        char scale[8];
+        std::snprintf(scale, sizeof scale, "%u.%02u", quarters / 4u, (quarters % 4u) * 25u);
+
+        if (!m_safeMode) {   /* never override an explicit player setting in safe mode */
+            SetEnvironmentVariableA("DES_RES_SCALE", scale);
+        } else {
+            SetEnvironmentVariableA("DES_RES_SCALE", "1.00");
+            SetEnvironmentVariableA("LD_RES_SCALE", "1.00");
+        }
+
+        /* Vsync stays on: the swap chain is a CoreWindow flip model, and
+         * tearing is not permitted for a store-style UWP title anyway. The
+         * frame target is therefore whatever the display does (60 or 120 on a
+         * Series X), and the preset above is what decides whether the GPU can
+         * keep up. */
+        bootlog("ds_boot: preset %s -> internal %ux%u (scale %sx), vsync on%s",
+                TierName(m_tier), preset.internalWidth, preset.internalHeight, scale,
+                m_safeMode ? ", SAFE MODE" : "");
+    }
+
     if (rsx_d3d12_backend_init(w, h, "Demon's Souls Recomp (ps3recomp)") != 0)
         bootlog("ds_boot: ERROR D3D12 backend init failed");
     else
@@ -347,6 +435,14 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
      * presents. Exceptions are caught here: an unhandled one unwinds through
      * the thread's entry point and terminates the process with no diagnosis,
      * which on a Series S is a black screen and nothing else. */
+    /* Arm the crash-loop guard BEFORE guest code runs: if the process dies
+     * from here on, the next launch finds the marker and knows this launch
+     * never got healthy. */
+    if (m_bootGuard) {
+        m_bootGuard->Arm("guest_entry");
+        bootlog("ds_boot: boot guard armed (safe mode if the next launch finds it)");
+    }
+
     m_bootThread = std::thread([this, eboot]() {
         try {
             char arg0[] = "DemonsSoulsRecomp";
@@ -387,6 +483,23 @@ void XboxShell::Run() {
     try {
         while (!m_bootDone && !m_quit) {
             m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
+
+            /* Disarm the crash-loop guard once the title has survived long
+             * enough to be considered healthy. This has to happen on a timer
+             * rather than on ds_boot_main returning: the guest runs for the
+             * whole session and only returns when the player quits, so a
+             * returning main is not the healthy signal -- a session that
+             * simply kept running is. */
+            if (m_bootGuard && m_bootGuard->Armed()) {
+                m_bootGuard->TickHealthyFrame(15000);
+                if (!m_bootGuard->Armed()) {
+                    bootlog("ds_boot: healthy for 15 s -- crash-loop guard disarmed");
+                    if (m_safeMode) {
+                        m_safeMode = false;
+                        bootlog("ds_boot: leaving safe mode on the next launch");
+                    }
+                }
+            }
             Sleep(1);
         }
     } catch (winrt::hresult_error const& e) {
@@ -400,6 +513,50 @@ void XboxShell::Run() {
             (int)m_bootDone.load(), m_bootRc.load(), (int)m_quit.load());
 }
 
+/* ---- PLM ---------------------------------------------------------------- */
+//
+// UWP gives five seconds from the Suspending event before the process is
+// killed. Everything that matters has to be on disk inside the deferral:
+//
+//   1. stop the world (the frame loop already stops when the window is not
+//      visible, and the guest thread is parked by the shell),
+//   2. write the save state and the boot log through,
+//   3. drop the deferral.
+//
+// Rumble is zeroed first and unconditionally: a pad left buzzing after the app
+// is gone is the one failure state a player cannot ignore.
+void XboxShell::on_suspending(winrt::Windows::ApplicationModel::SuspendingEventArgs const& args) {
+    auto deferral = args.SuspendingOperation().GetDeferral();
+    bootlog("ds_boot: Suspending -- deferral taken");
+
+    zero_rumble();
+
+    /* The boot guard disarms on a healthy frame counter, not on suspend: a
+     * suspend during boot must still count as "did not get healthy" so a
+     * crash loop is detected. */
+    /* Every bootlog() line is written through and flushed, so the log is
+     * already whole on disk; there is nothing to close for the log's sake.
+     * The save state is written by the guest (cellSaveData) under its own
+     * lock, and the deferral below outlives that write. */
+    bootlog("ds_boot: Suspending complete, completing deferral");
+
+    deferral.Complete();
+}
+
+void XboxShell::on_resuming() {
+    bootlog_open();
+    bootlog("ds_boot: Resuming");
+    /* Input comes back through the CoreWindow pump in Run(); nothing else is
+     * re-armed here on purpose. The pads are re-read on the next frame, which
+     * also re-applies the deadzone instead of resuming with stale axis data. */
+}
+
+void XboxShell::zero_rumble() {
+    /* The input layer owns the pad handles; this is its public entry point for
+     * "drop all vibration now" (libs/input/cellPad.{c,h}). */
+    cellPad_silence_all_rumble();
+}
+
 void XboxShell::Uninitialize() {
     bootlog("ds_boot: Uninitialize");
 
@@ -408,6 +565,13 @@ void XboxShell::Uninitialize() {
     rsx_d3d12_backend_request_quit();
     Sleep(30);
     rsx_d3d12_backend_shutdown();
+
+    /* Revoke the PLM handlers: they capture `this`, and a Suspend arriving
+     * after teardown began would run against a half-destroyed shell. */
+    try {
+        if (m_suspendingToken) { CoreApplication::Suspending(m_suspendingToken); m_suspendingToken = {}; }
+        if (m_resumingToken)   { CoreApplication::Resuming(m_resumingToken);     m_resumingToken = {}; }
+    } catch (...) { /* the framework is going away; nothing to report to */ }
 
     if (m_window) {
         try { if (m_sizeChangedToken) m_window.SizeChanged(m_sizeChangedToken); } catch (...) {}

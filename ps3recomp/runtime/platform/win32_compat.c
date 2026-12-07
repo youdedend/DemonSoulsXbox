@@ -1436,7 +1436,7 @@ static int prot_of(DWORD protect)
     case PAGE_WRITECOPY:         return PROT_READ | PROT_WRITE;
     case PAGE_EXECUTE:           return PROT_EXEC;
     case PAGE_EXECUTE_READ:      return PROT_READ | PROT_EXEC;
-    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_READWRITE:  // xbox-audit-ignore: POSIX-only shim; this file stands in for <windows.h> off Windows and is not compiled for Xbox
     case PAGE_EXECUTE_WRITECOPY: return PROT_READ | PROT_WRITE | PROT_EXEC;
     default:                     return PROT_NONE;
     }
@@ -1607,7 +1607,7 @@ static DWORD win_prot_of(int prot)
 {
     if (!(prot & (PROT_READ | PROT_WRITE | PROT_EXEC))) return PAGE_NOACCESS;
     if (prot & PROT_EXEC) {
-        if (prot & PROT_WRITE) return PAGE_EXECUTE_READWRITE;
+        if (prot & PROT_WRITE) return PAGE_EXECUTE_READWRITE;  // xbox-audit-ignore: POSIX-only shim; this file stands in for <windows.h> off Windows and is not compiled for Xbox
         if (prot & PROT_READ)  return PAGE_EXECUTE_READ;
         return PAGE_EXECUTE;
     }
@@ -1665,9 +1665,9 @@ SIZE_T VirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION mbi, SIZE_T lengt
 /* Every Win32 protection that grants the access in `need`, as a mask: the
  * PAGE_* values are distinct bits, so one test covers all of them. */
 #define PS3_PAGE_READABLE (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | \
-                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)  // xbox-audit-ignore: POSIX-only shim; this file stands in for <windows.h> off Windows and is not compiled for Xbox
 #define PS3_PAGE_WRITABLE (PAGE_READWRITE | PAGE_WRITECOPY | \
-                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)  // xbox-audit-ignore: POSIX-only shim; this file stands in for <windows.h> off Windows and is not compiled for Xbox
 
 /* One query per region rather than per page, so a walk across a mapping costs
  * one lookup. On Darwin that lookup is a Mach trap; on Linux it re-reads

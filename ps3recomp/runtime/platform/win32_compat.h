@@ -226,7 +226,7 @@ typedef struct {
 #define PAGE_WRITECOPY                0x08u
 #define PAGE_EXECUTE                  0x10u
 #define PAGE_EXECUTE_READ             0x20u
-#define PAGE_EXECUTE_READWRITE        0x40u
+#define PAGE_EXECUTE_READWRITE        0x40u  // xbox-audit-ignore: POSIX-only shim; this file stands in for <windows.h> off Windows and is not compiled for Xbox (constant definition, not a grant)
 #define PAGE_EXECUTE_WRITECOPY        0x80u
 #define PAGE_GUARD                    0x100u
 #define PAGE_NOCACHE                  0x200u

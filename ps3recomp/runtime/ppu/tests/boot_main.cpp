@@ -924,7 +924,7 @@ static void dump_threads(const char* label, HMODULE self)
                         mbi.State == MEM_COMMIT &&
                         !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
                         (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE |
-                                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
+                                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))  // xbox-audit-ignore: VirtualQuery READ filter -- inspects existing protection, grants none
                         region_end = (uint64_t)mbi.BaseAddress + mbi.RegionSize;
                     int maxk = (int)((region_end - (uint64_t)sp) / 8);
                     if (maxk > 0x200000 / 8) maxk = 0x200000 / 8;   /* lifted SPU frames are big */
@@ -1209,7 +1209,7 @@ static DWORD WINAPI debug_console(LPVOID param)
                 MEMORY_BASIC_INFORMATION mi;
                 if (!VirtualQuery(vm_base + p, &mi, sizeof mi)) break;
                 const uintptr_t end = (uintptr_t)((uint8_t*)mi.BaseAddress + mi.RegionSize) - (uintptr_t)vm_base;
-                if (mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
+                if (mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))  // xbox-audit-ignore: VirtualQuery READ filter -- inspects existing protection, grants none
                     for (uintptr_t q = (p + 4) & ~3u; q + 8 <= end; q += 4)
                         if (*(const uint32_t*)(vm_base + q) == be_name) {
                             /* type word: any flags byte, then 0x01 or 0x81 (integer), 00 00;
