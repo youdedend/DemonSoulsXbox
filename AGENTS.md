@@ -1,3 +1,11 @@
+> **MANDATORY PRE-TASK PLAYBOOK SYNC (before every new task).**
+> 1. Get the latest commit of `youdedend/xbox-uwp-playbook` `main`:
+>    `gh api repos/youdedend/xbox-uwp-playbook/commits/main --jq '.sha'`
+> 2. Compare it with `.xbox_playbook_sha`. If they differ, read the diff, sync
+>    `scripts/xbox_preflight_audit.py` and `docs/XBOX_LANDMINES.md` from the
+>    playbook (keep this repo's extra checks), run `xbox/ci_check.py` and the
+>    audit, then write the new SHA to `.xbox_playbook_sha`.
+
 # AGENTS.md
 
 Instructions for anyone — human or AI — changing this repository.

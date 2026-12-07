@@ -112,17 +112,24 @@ def audit_manifest(manifest_path: Path) -> list[str]:
                     f"{manifest_path}: Xbox Install Blocker: EntryPoint='Windows.FullTrustApplication' is Desktop Bridge only; use '<AppName>.App' for Xbox UWP."
                 )
 
-    # Check Capabilities order + forbidden runFullTrust + required expandedResources
+    # Check Capabilities order + forbidden runFullTrust + required expandedResources + namespace placement
+    foundation_caps = {"internetClient", "internetClientServer", "privateNetworkClientServer", "codeGeneration"}
     has_expanded_resources = False
     for child in root:
         if local_tag(child.tag) == "Capabilities":
             seen_rescap = False
             for cap in child:
-                is_rescap = "restrictedcapabilities" in cap.tag.lower()
+                tag_low = cap.tag.lower()
+                is_rescap = "restrictedcapabilities" in tag_low
+                is_uap = "/uap/" in tag_low
                 cap_name = cap.attrib.get("Name", "")
                 if cap_name == "runFullTrust":
                     errors.append(
                         f"{manifest_path}: Xbox Install Blocker: <rescap:Capability Name=\"runFullTrust\"/> is Desktop Bridge only and is rejected by Xbox Dev Mode."
+                    )
+                if is_uap and cap_name in foundation_caps:
+                    errors.append(
+                        f"{manifest_path}: Gate C (MakeAppx C00CE169): '{cap_name}' is a foundation <Capability>, NOT <uap:Capability>."
                     )
                 if cap_name == "expandedResources":
                     has_expanded_resources = True
