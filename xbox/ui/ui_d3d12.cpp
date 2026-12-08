@@ -1427,22 +1427,23 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     }
 
     D2D1_TAG tag1 = 0, tag2 = 0;
-    hr = I.d2d->EndDraw(&tag1, &tag2);
+    const HRESULT draw_hr = I.d2d->EndDraw(&tag1, &tag2);
     I.d2d->SetTarget(nullptr);
     I.d3d11on12->ReleaseWrappedResources(&res, 1);
     I.ctx11->Flush();
-    if (FAILED(hr)) {
+    // Even failed EndDraw can have submitted work. Fence it before returning,
+    // so a healthy-device target recreation drains THIS frame, not frame N-1.
+    const UINT64 retirement = ++I.submitted;
+    const HRESULT retirement_hr = I.queue->Signal(I.frameFence.get(), retirement);
+    if (SUCCEEDED(retirement_hr)) I.retired[idx] = retirement;
+    if (FAILED(draw_hr)) {
         char b[192];
         std::snprintf(b, sizeof b, "D2D EndDraw failed (0x%08lX) tab_tag=%llu revision=%llu",
-                      (unsigned long)hr, (unsigned long long)tag1, (unsigned long long)tag2);
+                      (unsigned long)draw_hr, (unsigned long long)tag1, (unsigned long long)tag2);
         error = b;
         return false;
     }
-
-    const UINT64 retirement = ++I.submitted;
-    hr = I.queue->Signal(I.frameFence.get(), retirement);
-    if (FAILED(hr)) { error = "overlay frame Signal failed"; return false; }
-    I.retired[idx] = retirement;
+    if (FAILED(retirement_hr)) { error = "overlay frame Signal failed"; return false; }
     hr = I.swap->Present(1, 0);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "Present failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
     if (!I.assetsLoaded) {

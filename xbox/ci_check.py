@@ -218,6 +218,8 @@ check("if (I.assetsLoaded) {" in _draw_frame
 check("I.ready = false" in _draw_frame and "I.failureLogged = true" in _draw_frame
       and "GetDeviceRemovedReason" in _draw_frame and "ReleaseTargets(); /* balanced" not in _draw_frame,
       "failed overlay frames latch stopped state and log removal reason once, not target-retry spam")
+check(_draw_frame.index("I.queue->Signal(I.frameFence.get(), retirement)") < _draw_frame.index("if (FAILED(draw_hr))"),
+      "failed EndDraw still fences its submitted work before healthy-device target recreation")
 for _screen in [
     "home-1920x1080.png", "install-guide-1920x1080.png",
     "usb-browser-1920x1080.png", "options-settings-1920x1080.png",
