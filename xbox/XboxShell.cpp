@@ -272,6 +272,7 @@ void bootlog(char const* fmt, ...) {
 
 /* C entry point for the D3D12 backend (rsx_d3d12_backend.c, UWP build), so its
  * step-by-step init log lands in ds_boot.log instead of a stdout copy. */
+static std::atomic<bool> g_runtimeLogReady{false};
 extern "C" void ds_boot_log_c(char const* fmt, ...) {
     char text[1024];
     va_list ap;
@@ -281,6 +282,7 @@ extern "C" void ds_boot_log_c(char const* fmt, ...) {
     size_t n = strlen(text);
     while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = '\0';
     bootlog("%s", text);
+    if (g_runtimeLogReady.load()) { fprintf(stdout, "%s\n", text); fflush(stdout); }
 }
 
 void bootlog_last_error(char const* what) {
@@ -390,66 +392,62 @@ static LONG boot_seh_filter(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-/* Redirect a CRT stream to a FromApp handle that remains readable while the
- * title is running. CRT freopen() opens with implementation-defined sharing;
- * Device Portal needs read/write/delete sharing to tail or download the log. */
-/* GUI/UWP stdout starts with _fileno == -2 (no console), not a usable
- * _dup2 destination. Bootstrap the FILE first, then replace its descriptor
- * with a FromApp append handle. Never close fd when it IS the destination. */
-bool redirect_runtime_log(std::string const& path, FILE* stream) {
-    if (!stream || path.empty()) return false;
+/* Bootstrap GUI FILE objects against NUL, NEVER against the runtime path:
+ * freopen's exclusive sharing would collide with our own FromApp handle.
+ * _dup2 duplicates the single CRT-owned file handle for both streams. */
+bool redirect_runtime_log(std::string const& path) {
+    if (path.empty()) return false;
     const std::wstring wide = s2w(path);
     if (wide.empty()) return false;
-    int target = _fileno(stream);
-    bootlog("ds_boot: runtime redirect initial fileno=%d -> %s", target, path.c_str());
-    if (target < 0) {
-        FILE* reopened = nullptr;
-        const errno_t rc = _wfreopen_s(&reopened, wide.c_str(), L"a", stream);
-        if (rc != 0 || !reopened) {
-            unsigned long dos = 0; _get_doserrno(&dos);
-            bootlog("ds_boot: runtime _wfreopen_s failed errno=%d doserrno=%lu", (int)rc, dos);
-            return false;
+    FILE* streams[] = { stdout, stderr };
+    for (FILE* stream : streams) {
+        if (_fileno(stream) < 0) {
+            FILE* reopened = nullptr;
+            const errno_t rc = _wfreopen_s(&reopened, L"NUL", L"w", stream);
+            if (rc || !reopened || _fileno(stream) < 0) {
+                unsigned long dos = 0; _get_doserrno(&dos);
+                bootlog("ds_boot: runtime NUL bootstrap failed errno=%d doserrno=%lu", (int)rc, dos);
+                return false;
+            }
         }
-        target = _fileno(stream);
-    }
-    if (target < 0) {
-        bootlog("ds_boot: runtime _fileno still invalid (%d)", target);
-        return false;
     }
     CREATEFILE2_EXTENDED_PARAMETERS params{};
     params.dwSize = sizeof(params);
     params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
     params.dwFileFlags = FILE_FLAG_WRITE_THROUGH;
     HANDLE h = CreateFile2FromAppW(wide.c_str(), FILE_APPEND_DATA,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   OPEN_ALWAYS, &params);
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_ALWAYS, &params);
     if (h == INVALID_HANDLE_VALUE) {
         bootlog("ds_boot: runtime CreateFile2FromAppW failed win32=%lu", (unsigned long)GetLastError());
         return false;
     }
-    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_APPEND | _O_TEXT);
+    int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_APPEND | _O_TEXT);
     if (fd < 0) {
-        const int e = errno; unsigned long dos = 0; _get_doserrno(&dos);
         CloseHandle(h);
-        bootlog("ds_boot: runtime _open_osfhandle failed errno=%d doserrno=%lu", e, dos);
+        unsigned long dos = 0; _get_doserrno(&dos);
+        bootlog("ds_boot: runtime _open_osfhandle failed errno=%d doserrno=%lu", errno, dos);
         return false;
     }
-    (void)fflush(stream);
-    const int rc = fd == target ? 0 : _dup2(fd, target);
-    const int e = errno;
-    if (fd != target) _close(fd);
-    if (rc != 0) {
-        bootlog("ds_boot: runtime _dup2(%d,%d) failed errno=%d", fd, target, e);
-        return false;
+    bool ok = true;
+    for (FILE* stream : streams) {
+        int target = _fileno(stream);
+        (void)fflush(stream);
+        if (fd != target && _dup2(fd, target) != 0) {
+            bootlog("ds_boot: runtime _dup2(%d,%d) failed errno=%d", fd, target, errno);
+            ok = false;
+            break;
+        }
+        clearerr(stream);
+        if (setvbuf(stream, nullptr, _IONBF, 0) != 0 ||
+            fprintf(stream, "[runtime] shared log stream fd=%d attached\n", target) < 0 || fflush(stream) != 0) {
+            bootlog("ds_boot: runtime stream write/flush failed errno=%d", errno);
+            ok = false;
+            break;
+        }
     }
-    clearerr(stream);
-    if (setvbuf(stream, nullptr, _IONBF, 0) != 0 ||
-        fprintf(stream, "[runtime] stream fd=%d attached\n", target) < 0 || fflush(stream) != 0) {
-        bootlog("ds_boot: runtime stream write/flush failed errno=%d", errno);
-        return false;
-    }
-    bootlog("ds_boot: runtime stream fd=%d attached and flushed", target);
-    return true;
+    if (fd != _fileno(stdout) && fd != _fileno(stderr)) _close(fd);
+    if (ok) bootlog("ds_boot: stdout + stderr attached to ONE shared FromApp runtime log");
+    return ok;
 }
 
 /* A default: set only when the variable is not already set. */
@@ -1302,11 +1300,12 @@ void XboxShell::begin_launch(std::string const& eboot) {
         return;
     }
 
-    if (ds_boot_lifted_function_count() == 0) {
-        bootlog("ds_boot: ERROR this package has zero lifted PPU functions (ci_stub_recomp); cannot execute Demon's Souls");
-        m_ui.SetLaunchError("No lifted PPU game code. Rebuild with the generated RECOMP_DIR.");
+    m_dryRun = ds_boot_lifted_function_count() == 0;
+    if (m_dryRun && m_dryRunAttempted) {
+        m_ui.SetLaunchError("Dry-run already attempted. Restart the app before another test.");
         return;
     }
+    if (m_dryRun) bootlog("ds_boot: Full Hardware Dry-Run selected (no PPU dispatch)");
 
     SetUnhandledExceptionFilter(boot_seh_filter);
     m_bootPath = eboot;
@@ -1332,6 +1331,7 @@ void XboxShell::begin_launch(std::string const& eboot) {
         bootlog("ds_boot: boot guard armed (safe mode if the next launch finds it)");
     }
 
+    if (m_dryRun) m_dryRunAttempted = true;
     m_launched = true;
     bootlog("ds_boot: starting ds_boot_main on an 8 MiB reserved-stack thread");
     if (ResumeThread(m_bootThread) == (DWORD)-1) {
@@ -1380,6 +1380,7 @@ DWORD WINAPI XboxShell::guest_thread_entry(void* self) {
 
 void XboxShell::Run() {
     bootlog("ds_boot: Run");
+    m_ui.SetDryRunMode(ds_boot_lifted_function_count() == 0);
 
     if (!m_window) {
         bootlog("ds_boot: ERROR no CoreWindow; guest launch blocked");
@@ -1400,7 +1401,16 @@ void XboxShell::Run() {
             m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
 
             if (m_launched) {
-                if (m_bootDone) break;   /* the guest returned: leave Run */
+                if (m_bootDone) {
+                    if (!m_dryRun) break;
+                    if (WaitForSingleObject(m_bootThread, 0) != WAIT_OBJECT_0) { Sleep(1); continue; }
+                    CloseHandle(m_bootThread); m_bootThread = nullptr;
+                    m_launched = false;
+                    if (m_bootGuard) m_bootGuard->Clear();
+                    start_overlay();
+                    m_ui.SetDryRunResult(m_bootRc == 0);
+                    continue;
+                }
 
                 /* Disarm the crash-loop guard once the title has survived long
                  * enough to be considered healthy. This has to happen on a timer
@@ -1607,13 +1617,12 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     /* One append-only shared runtime log, visible from Device Portal while
      * running. Boot milestones never depend on the CRT stream succeeding. */
     const std::string runtimeLog = F + "\\ds_runtime.log";
-    const bool stdoutReady = redirect_runtime_log(runtimeLog, stdout);
-    const bool stderrReady = redirect_runtime_log(runtimeLog, stderr);
-    if (!stdoutReady || !stderrReady) {
+    if (!redirect_runtime_log(runtimeLog)) {
         bootlog("ds_boot: ERROR runtime diagnostics unavailable; cancelling launch before releasing UI");
         return 1;
     }
 
+    g_runtimeLogReady.store(true);
     apply_ini(F + "\\des.ini");
     /* The runtime's default 64-KiB stdio buffers would hide the latest guest
      * lines from Device Portal until its timer fires. These shared log handles

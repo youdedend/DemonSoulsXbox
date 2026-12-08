@@ -518,7 +518,7 @@ check("__except (boot_seh_filter(GetExceptionInformation()))" in _shell_cpp and
       "InterlockedCompareExchange(&g_crashLogging" in _shell_cpp and
       all(t in _shell_cpp for t in ("ctx->Rip", "ctx->Rsp", "tib->StackLimit", "tib->StackBase", "rsp_in_bounds", "SetThreadStackGuarantee")),
       "guest SEH records code/address/RIP/RSP/module offset with reentrancy and stack bounds guards")
-_crash = _shell_cpp.split("static LONG boot_seh_filter", 1)[1].split("/* Redirect a CRT stream", 1)[0]
+_crash = _shell_cpp.split("static LONG boot_seh_filter", 1)[1].split("/* Bootstrap GUI FILE", 1)[0]
 check("WriteFile(g_log" in _crash and "FlushFileBuffers(g_log)" in _crash and
       "std::lock_guard" not in _crash and "fflush(" not in _crash,
       "emergency crash writes bypass heap/boot-log mutex/CRT stream locks")
@@ -536,15 +536,32 @@ check('FILE* f = uwp_fopen(path, "rb")' in _loader and "int is_external" not in 
 check(all(stage in _runner for stage in ("ds_boot_main entry", "args EBOOT=", "VM/memory init begin",
       "ELF/EBOOT load begin", "HLE registration begin", "RSX backend init begin", "PPU entry dispatch", "first RSX flip")),
       "boot milestones bypass CRT streams from entry through first RSX flip")
-check(_shell_cpp.index("if (ds_boot_lifted_function_count() == 0)") < _shell_cpp.index("m_overlay->Shutdown()") and
-      "launchError_" in _model_h and "return g_sys_process_exit_called ? (int)g_sys_process_exit_code : rc;" in _runner,
-      "empty diagnostic builds stay on Home with a visible error; guest return failures keep their status")
+check("m_dryRun = ds_boot_lifted_function_count() == 0" in _shell_cpp and
+      "m_ui.SetDryRunResult(m_bootRc == 0)" in _shell_cpp and "if (dry_run)" in _runner and
+      "ppu_fs_hardware_dry_run(scratch)" in _runner and "rsx_d3d12_backend_test_frames(3)" in _runner and
+      "cellAudioHardwareDryRun()" in _runner and "XInputGetState" in _runner and
+      _runner.index("if (dry_run)") < _runner.index("int rc = run_guest(") and "return g_sys_process_exit_called ? (int)g_sys_process_exit_code : rc;" in _runner,
+      "stub builds run hardware checks without PPU dispatch and return to Home; gameplay preserves exit status")
 check("CreateCustomFontFileReference" in _overlay_cpp and "PackageFontStream" in _overlay_cpp and
       "CreateFontFileReference(" not in _overlay_cpp and "ERROR_CROSS_PARTITION_VIOLATION" in _overlay_cpp and
       "DWRITE_FACTORY_TYPE_ISOLATED" in _overlay_cpp and "SetFontFallback(localOnlyFallback.get())" in _overlay_cpp and
       "layout->GetMetrics" in _overlay_cpp and "EndDraw(&tag1, &tag2)" in _overlay_cpp,
       "overlay avoids broker font fallback, validates text layouts and tags deferred draw errors")
+_prepare = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_prepare_recomp.py")],
+                          capture_output=True, text=True)
+print(_prepare.stdout, end="")
+if _prepare.returncode: print(_prepare.stderr)
+check(_prepare.returncode == 0, "private recomp input selection/archive safety tests pass")
+_workflow = read(os.path.join(ROOT, ".github", "workflows", "uwp-port.yml"))
+check("secrets.RECOMP_ARCHIVE_URL" in _workflow and "secrets.RECOMP_EBOOT_URL" in _workflow and
+      "-DRECOMP_DIR=$env:RECOMP_DIR" in _workflow and "recomp_mode:" in _workflow,
+      "workflow supports optional private PPU input and explicit stub/full dispatch modes")
 if _cc:
+    _dry = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_hardware_dry_run.py")],
+                          capture_output=True, text=True)
+    print(_dry.stdout, end="")
+    if _dry.returncode: print(_dry.stderr)
+    check(_dry.returncode == 0, "actual dry-run and cellFs ABI wrappers fail closed at every tested stage")
     _guards = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_guest_boot_guards.py")],
                              capture_output=True, text=True, timeout=90)
     print(_guards.stdout.strip())

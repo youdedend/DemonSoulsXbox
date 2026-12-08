@@ -545,7 +545,14 @@ public:
     HardwareInfo const& hardware() const { return hw_; }
     std::vector<std::string> const& logTail() const { return log_; }
     GameStatus status() const { return scan_.status; }
-    void SetLaunchError(std::string message) { launchError_ = std::move(message); }
+    void SetDryRunMode(bool enabled) { dryRunMode_ = enabled; }
+    void SetDryRunResult(bool passed) {
+        launchError_ = passed ? "Hardware Dry-Run PASSED - Ready for Full Static Recomp Build"
+            : "Hardware Dry-Run FAILED - See ds_boot.log / ds_runtime.log for the exact check.";
+        dryRunPassed_ = passed;
+        dryRunResult_ = true;
+    }
+    void SetLaunchError(std::string message) { launchError_ = std::move(message); dryRunResult_ = false; }
     std::string const& launchError() const { return launchError_; }
 
     void SetScan(ScanResult s) {
@@ -603,9 +610,11 @@ public:
         return "";
     }
     std::string PrimaryLabel() const {
-        return scan_.status == GameStatus::Ready ? "[A] Launch Demon's Souls" : "[A] Open Step-by-Step Setup Guide";
+        return scan_.status == GameStatus::Ready ? (dryRunMode_ ? "[A] Full Hardware Dry-Run" : "[A] Launch Demon's Souls") : "[A] Open Step-by-Step Setup Guide";
     }
     std::vector<Row> HomeDetail() const {
+        if (dryRunResult_) return { { dryRunPassed_ ? Tone::Good : Tone::Bad, launchError_ },
+            { Tone::Body, "Loader / I-O / device readiness only. No guest code executed. Restart to test again." } };
         if (!launchError_.empty()) return { { Tone::Bad, "Launch blocked" }, { Tone::Warn, launchError_ } };
         std::vector<Row> rows;
         if (scan_.status == GameStatus::Ready) {
@@ -811,6 +820,7 @@ private:
         }
     }
 
+    bool dryRunMode_ = false, dryRunResult_ = false, dryRunPassed_ = false;
     std::string launchError_;
     Tab tab_ = Tab::Home;
     Tab browserReturnTab_ = Tab::Settings;

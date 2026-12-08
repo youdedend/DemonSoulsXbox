@@ -162,6 +162,8 @@ private:
     uint32_t                m_outW = 1920;  /* HDMI output, for the System tab */
     uint32_t                m_outH = 1080;
     uint32_t                m_outHz = 0;
+    bool                    m_dryRun = false;
+    bool                    m_dryRunAttempted = false;
     bool                    m_launched{ false };   /* the guest has been started */
 
     /* Detected once at Initialize(), used for the preset and the OSD. */

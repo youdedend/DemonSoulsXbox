@@ -40,16 +40,25 @@ constexpr int FILE_ATTRIBUTE_NORMAL=1, FILE_FLAG_WRITE_THROUGH=2, FILE_APPEND_DA
 constexpr int FILE_SHARE_READ=1, FILE_SHARE_WRITE=2, FILE_SHARE_DELETE=4, OPEN_ALWAYS=4;
 constexpr int _O_WRONLY=1, _O_APPEND=2, _O_TEXT=4, _IONBF_MOCK=0;
 struct CREATEFILE2_EXTENDED_PARAMETERS { unsigned dwSize{},dwFileAttributes{},dwFileFlags{}; };
-static int nextFd=5, closedFd=-99, dupCalls=0, closeHandles=0, reopenCalls=0;
+static Stream outStream, errStream;
+#undef stdout
+#undef stderr
+#define stdout (&outStream)
+#define stderr (&errStream)
+static int nextFd=5, closedFd=-99, dupCalls=0, closeHandles=0, reopenCalls=0, opens=0;
 static bool failReopen=false, failDup=false, failOpen=false, failWrite=false;
 static std::wstring s2w(std::string const& s) { return {s.begin(),s.end()}; }
 static void bootlog(const char*, ...) {}
 static int _fileno(Stream* s) { return s->fd; }
-static int _wfreopen_s(Stream** out,const wchar_t*,const wchar_t*,Stream* s) {
-    ++reopenCalls; if(failReopen) return EACCES; s->fd=1; *out=s; return 0;
+static int _wfreopen_s(Stream** out,const wchar_t* path,const wchar_t*,Stream* s) {
+    assert(std::wstring(path)==L"NUL"); // never exclusively reopen the log
+    ++reopenCalls; if(failReopen) return EACCES; s->fd=(s==stdout ? 1 : 2); *out=s; return 0;
 }
 static int _get_doserrno(unsigned long* e) { *e=0; return 0; }
-static HANDLE CreateFile2FromAppW(const wchar_t*,int,int,int,CREATEFILE2_EXTENDED_PARAMETERS*) { return failOpen ? -1 : 42; }
+static HANDLE CreateFile2FromAppW(const wchar_t*,int,int sharing,int,CREATEFILE2_EXTENDED_PARAMETERS*) {
+    ++opens; assert(sharing==(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE));
+    return failOpen ? -1 : 42;
+}
 static unsigned long GetLastError() { return 5; }
 static int _open_osfhandle(intptr_t,int) { return nextFd; }
 static void CloseHandle(HANDLE) { ++closeHandles; }
@@ -61,23 +70,23 @@ static int setvbuf(Stream*,void*,int,int) { return 0; }
 static int fprintf(Stream*,const char*,...) { return failWrite ? -1 : 1; }
 ''' + redirect + r'''
 int main() {
-    Stream s;
-    assert(redirect_runtime_log("LocalState\\ds_runtime.log", &s));
-    assert(reopenCalls==1 && dupCalls==1 && closedFd==5 && s.fd==1);
+    assert(redirect_runtime_log("LocalState\\ds_runtime.log"));
+    assert(opens==1 && reopenCalls==2 && dupCalls==2 && closedFd==5);
+    assert(outStream.fd==1 && errStream.fd==2);
     nextFd=1; closedFd=-99; dupCalls=0;
-    assert(redirect_runtime_log("log", &s));
-    assert(dupCalls==0 && closedFd==-99); // never close the destination itself
+    assert(redirect_runtime_log("log"));
+    assert(dupCalls==1 && closedFd==-99); // source is stdout, still dup stderr
     nextFd=-1;
-    assert(!redirect_runtime_log("log", &s) && closeHandles==1);
+    assert(!redirect_runtime_log("log") && closeHandles==1);
     nextFd=5; failDup=true;
-    assert(!redirect_runtime_log("log", &s) && closedFd==5);
-    failDup=false; s.fd=-2; failReopen=true;
-    assert(!redirect_runtime_log("log", &s));
-    failReopen=false; s.fd=1; failOpen=true;
-    assert(!redirect_runtime_log("log", &s));
+    assert(!redirect_runtime_log("log") && closedFd==5);
+    failDup=false; outStream.fd=-2; failReopen=true;
+    assert(!redirect_runtime_log("log"));
+    failReopen=false; outStream.fd=1; failOpen=true;
+    assert(!redirect_runtime_log("log"));
     failOpen=false; failWrite=true;
-    assert(!redirect_runtime_log("log", &s));
-    std::puts("PASS runtime redirect: no-console, self-dup, CRT/Win32/write failures");
+    assert(!redirect_runtime_log("log"));
+    std::puts("PASS runtime redirect: single shared open, NUL bootstrap, both streams, self-dup, failures");
 }
 ''')
     vm = (ROOT / "ps3recomp/runtime/memory/vm.h").read_text()

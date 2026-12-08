@@ -68,6 +68,9 @@
  * Needed under UWP; harmless on desktop where the ordinary VirtualAlloc is
  * used instead. */
 #include <memoryapi.h>
+#ifdef PS3RECOMP_UWP
+#include <Xinput.h>
+#endif
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -78,6 +81,11 @@ uint32_t ppu_load_elf(const char* path);      /* ELF -> guest RAM, returns entry
 void     ppu_recomp_register(void);           /* generated: lifted table -> address map */
 void     ppu_hle_init(void);                  /* firmware import NID -> HLE handler */
 void     ppu_sysprx_register(void);           /* boot-critical CRT (sys_initialize_tls, ...) */
+#ifdef PS3RECOMP_UWP
+int      ppu_fs_hardware_dry_run(uint32_t scratch);
+int      rsx_d3d12_backend_test_frames(unsigned count);
+int      cellAudioHardwareDryRun(void);
+#endif
 void     ppu_fs_register(void);               /* cellFs over the real game directory */
 void     lv2_init_syscalls(void);             /* the lv2 syscall table */
 int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
@@ -505,10 +513,8 @@ int main(int argc, char** argv)
     derive_vfs_root(argv[1]);
     ds_boot_log_c("[boot] args EBOOT=%s VFS root=%s", argv[1], ppu_vfs_root);
 #ifdef PS3RECOMP_UWP
-    if (!function_table_count) {
-        ds_boot_log_c("[boot] ERROR empty lifted PPU function table: diagnostic CI package, not a gameplay build; returning 1");
-        return 1;
-    }
+    const bool dry_run = function_table_count == 0;
+    if (dry_run) ds_boot_log_c("[dry-run] BEGIN real ELF / VFS / RSX / XAudio2 / XInput; NO PPU dispatch");
 #endif
     ds_boot_log_c("[boot] VM/memory init begin");
 
@@ -528,6 +534,52 @@ int main(int argc, char** argv)
 
     derive_vfs_root(argv[1]);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
+
+#ifdef PS3RECOMP_UWP
+    if (dry_run) {
+        /* Use a bounded stack scratch page for real cellFs guest ABI calls.
+         * Single-shot until app restart: don't register HLE/frame threads or
+         * execute PRX/PPU callbacks in a zero-code diagnostic package. */
+        const uint32_t scratch = STACK_TOP - 0x10000;
+        if (!VirtualAllocFromApp(vm_base + scratch, 0x10000, MEM_COMMIT, PAGE_READWRITE)) {
+            ds_boot_log_c("[dry-run] FAIL cellFs scratch commit win32=%lu", (unsigned long)GetLastError());
+            return 1;
+        }
+        ds_boot_log_c("[dry-run] ELF segments verified/loaded entry=0x%08X; VFS root=%s", entry, ppu_vfs_root);
+        if (ppu_fs_hardware_dry_run(scratch) != 0) {
+            ds_boot_log_c("[dry-run] FAIL cellFsOpen/Read/Close EBOOT header round-trip");
+            return 1;
+        }
+        ds_boot_log_c("[dry-run] PASS cellFsOpen/Read/Close /dev_bdvd/PS3_GAME/USRDIR/EBOOT.elf (ELF64 BE PPC64)");
+        ds_boot_log_c("[dry-run] RSX D3D12 init and 3 checked test frames begin");
+        if (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, "Hardware Dry-Run") != 0 ||
+            rsx_d3d12_backend_test_frames(3) != 0) {
+            ds_boot_log_c("[dry-run] FAIL RSX initialization / test presentation");
+            return 1;
+        }
+        ds_boot_log_c("[dry-run] PASS RSX D3D12 test frames presented, device healthy");
+        ds_boot_log_c("[dry-run] XAudio2 engine/master/source voice + silent buffer begin");
+        if (cellAudioHardwareDryRun() != 0) {
+            ds_boot_log_c("[dry-run] FAIL XAudio2 initialization / buffer completion");
+            return 1;
+        }
+        ds_boot_log_c("[dry-run] PASS XAudio2 silent buffer completed (not an audible-output test)");
+        bool pad = false;
+        for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
+            XINPUT_STATE state{};
+            DWORD result = XInputGetState(i, &state);
+            ds_boot_log_c("[dry-run] XInputGetState slot=%lu result=%lu packet=%lu", i, result, state.dwPacketNumber);
+            if (result == ERROR_SUCCESS) pad = true;
+        }
+        if (!pad) {
+            ds_boot_log_c("[dry-run] FAIL no XInput controller connected; connect a pad and restart to retry");
+            return 1;
+        }
+        ds_boot_log_c("[dry-run] Hardware Dry-Run PASSED - Ready for Full Static Recomp Build");
+        ds_boot_log_c("[dry-run] Scope: loader/I-O/device readiness only; lifted code, gameplay and HLE completeness NOT tested");
+        return 0;
+    }
+#endif
 
     ds_boot_log_c("[boot] ELF loaded entry=0x%08X; HLE registration begin", entry);
     ppu_recomp_register();   /* lifted function table -> address map */

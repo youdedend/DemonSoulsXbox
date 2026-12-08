@@ -1,12 +1,59 @@
 # Demon's Souls Recomp — UWP / Xbox Series X|S Dev Mode port
 
-> **Rolling release scope:** The current GitHub Actions package uses
-> `xbox/ci_stub_recomp` (zero lifted PPU functions). It is a **launcher/runtime
-> diagnostic build**, not a playable Demon's Souls build. Selecting Launch now
-> explains this on Home and in `LocalState/ds_boot.log` instead of surrendering
-> the UI and exiting. A valid EBOOT alone does not supply native lifted code.
-> For gameplay, generate/provide the matching PPU sources and build with
-> `xbox/SETUP_XBOX.bat <lifted_ppu_dir> <lifted_spu_dir>` / `-DRECOMP_DIR=...`.
+> **Rolling release scope:** Without private recomp inputs, GitHub Actions uses
+> `xbox/ci_stub_recomp` (zero lifted PPU functions). Home offers **Full Hardware
+> Dry-Run**, not gameplay. A valid EBOOT does not supply native lifted code.
+> Real PPU sources can now be selected privately in CI (see below), or locally
+> with `xbox/SETUP_XBOX.bat <lifted_ppu_dir> <lifted_spu_dir>` / `-DRECOMP_DIR=...`.
+
+## Full Hardware Dry-Run (stub package)
+
+Select your decrypted PS3 EBOOT, then press **A: Full Hardware Dry-Run**.
+The 8 MiB guest worker enters `ds_boot_main`, reserves demand-committed RAM,
+validates/loads real ELF PT_LOAD segments, derives the disc VFS root, calls the
+actual cellFsOpen/Read/Close guest handlers against
+`/dev_bdvd/PS3_GAME/USRDIR/EBOOT.elf`, initializes/reuses the RSX D3D12 backend,
+checks three test-frame Present results and device health, creates XAudio2
+master/source voices and waits up to two seconds for a silent buffer completion,
+and requires at least one connected XInput pad. No PRX/PPU guest code or frame
+clock is dispatched. Milestones go to both `ds_boot.log` and `ds_runtime.log`.
+The overlay is restored on completion with a green pass or red failure summary.
+
+A pass means **loader / I-O / device readiness**, not playable recompilation,
+visual correctness, audible output, full HLE coverage, or measured gameplay
+memory usage. Any missing controller/device/read or failed Present fails the
+run. Restart the app before another attempt (VM/image state is single-shot).
+These new checks need hardware verification; prior Series S feedback confirmed
+only font memory streams and boot-log export at `7d8542f`.
+
+## Optional private full PPU sources in CI
+
+Configure repository Actions secrets (never commit game files or URLs):
+
+- `RECOMP_ARCHIVE_URL`: HTTPS signed/private URL for a zip or tar archive with
+  exactly one directory containing `ppu_recomp.h`, generated `.c`/`.cpp` files
+  and a nonzero literal `function_table_count` from this repository's lifter.
+  Include all companion headers in that directory. Archive takes precedence.
+- `RECOMP_EBOOT_URL`: HTTPS URL to your legally obtained **decrypted ELF64 BE
+  PPC64** EBOOT. CI runs `ps3recomp/tools/ppu_lifter.py --jobs 2` to create PPU
+  sources. Encrypted SELF is rejected; CI does not decrypt or fetch firmware.
+
+Push builds use the inputs automatically when configured. **Run workflow →
+recomp_mode** supports `auto` (default), `stub` (force public dry-run), or `full`
+(require private input; fail instead of silently falling back). PR builds
+always use the public stub. URLs are passed only through secret environment
+variables. Downloads/extraction are bounded, archive traversal/links are
+rejected, and EBOOT/source archives stay in runner temporary storage outside
+MSIX staging. Generated code and EBOOT are never uploaded as separate artifacts;
+full-build compiler diagnostics are suppressed to avoid leaking guest strings.
+**The signed full executable is still published in the rolling MSIX**; only
+supply inputs you are authorized to compile and distribute in that form.
+
+This selects real lifted **PPU** sources, not an interpreter or dummy table.
+The workflow still has SPU lifting disabled; game-specific PRX/SPU integration,
+HLE coverage, lifter correctness and performance remain separate requirements.
+A successful full PPU build is not a promise of full gameplay. No private
+input was available to validate that optional path end-to-end in this change.
 
 ## Live Series S guest-start diagnostics
 
@@ -18,7 +65,8 @@ in this revision still need fresh hardware verification:
   dispatch, first guest flip and explicit guest/host exit reasons.
 - `ds_runtime.log` in LocalState: both stdout and stderr append here, with
   read/write/delete sharing and write-through handles. UWP GUI streams may
-  start at `_fileno == -2`; reopen their FILE before `_dup2`, preserve a
+  start at `_fileno == -2`; bootstrap their FILE against **NUL**, open the log
+  exactly once, duplicate that shared descriptor into both streams, preserve a
   self-duplicated descriptor, and report CRT `errno`/`doserrno` separately from
   Win32 errors. A failed redirect cancels launch while Home is still visible.
 - The guest uses an 8 MiB **reserved** native stack plus a 64 KiB overflow
@@ -70,7 +118,7 @@ forked. The shell supplies only the UWP window, lifecycle and filesystem root.
 | Thread | Owned by | Job |
 | --- | --- | --- |
 | UI thread | `IFrameworkView` (`XboxShell`) | pumps the `CoreWindow` dispatcher for input / resize / lifecycle |
-| Boot thread | `XboxShell::Load` (`std::thread`) | runs `ds_boot_main`, which blocks in `ppu_run` until the guest exits |
+| Boot thread | `XboxShell::begin_launch` (`CreateThread`, 8 MiB reserve) | runs `ds_boot_main`: dry-run returns a readiness result; real PPU builds block in `ppu_run` until guest exit |
 | Frame-clock thread | `CreateThread` inside `ds_boot_main` | ticks vblank/flip, drains the RSX FIFO, presents the swap chain |
 
 The `CoreWindow` is captured on the UI thread in `Initialize` and handed to the

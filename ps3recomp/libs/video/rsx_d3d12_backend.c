@@ -4402,6 +4402,8 @@ static void ds_convert(int i, int rt)
  * Present, 0 = execute the recorded draws only. An OFFSCREEN-only batch (a
  * render-to-texture pass) must still run -- it is what fills the texture a
  * later batch samples -- but presenting it would show a half-built frame. */
+static HRESULT s_test_present_result = E_PENDING;
+static unsigned s_test_present_count = 0;
 static int s_present_this_frame = 1;
 
 /* Resolve a DRAW_*_TEX value: a hex raw offset, or the literal "duck" for the
@@ -6087,10 +6089,11 @@ skip_dump_consider: ;
      * title past the display's rate. Skipped for an offscreen-only batch. */
     if (s_present_this_frame) {
         if (!d3d12_vsync_off())
-            s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
+            s_test_present_result = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
         else
-            s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
+            s_test_present_result = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
                                               s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        ++s_test_present_count;
     }
     rdoc_frame_end();
 
@@ -8048,6 +8051,22 @@ int rsx_d3d12_backend_pump_messages(void)
     return s_d3d.window_closed ? -1 : 0;
 #endif
 }
+
+#ifdef PS3RECOMP_UWP
+int rsx_d3d12_backend_test_frames(unsigned count)
+{
+    if (!s_d3d.device || !s_d3d.swap_chain || !count || count > 60) return -1;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned before = s_test_present_count;
+        rsx_d3d12_backend_present();
+        HRESULT device = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+        D3D_LOG("[dry-run] RSX test frame=%u Present=0x%08lX device=0x%08lX submitted=%u",
+            i + 1, (unsigned long)s_test_present_result, (unsigned long)device, s_test_present_count - before);
+        if (s_test_present_count == before || s_test_present_result != S_OK || FAILED(device)) return -1;
+    }
+    return 0;
+}
+#endif
 
 void rsx_d3d12_backend_present(void)
 {

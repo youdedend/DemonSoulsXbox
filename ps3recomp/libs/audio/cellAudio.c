@@ -597,6 +597,39 @@ static void audio_backend_shutdown(void)
     ReleaseSRWLockExclusive(&s_xa_engine_lock);
 }
 
+#ifdef PS3RECOMP_UWP
+int cellAudioHardwareDryRun(void)
+{
+    HRESULT apartment = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int result = -1;
+    if (FAILED(apartment)) {
+        ds_boot_log_c("[dry-run] CoInitializeEx(XAudio2) failed hr=0x%08lX", (unsigned long)apartment);
+        return -1;
+    }
+    if (audio_backend_init() == 0) {
+        static const float silence[CELL_AUDIO_BLOCK_SAMPLES * 2] = {0};
+        XAUDIO2_BUFFER buffer;
+        memset(&buffer, 0, sizeof buffer);
+        buffer.AudioBytes = sizeof silence;
+        buffer.pAudioData = (const BYTE*)silence;
+        HRESULT start = IXAudio2SourceVoice_Start(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+        InterlockedIncrement(&s_xa_busy);
+        HRESULT submit = IXAudio2SourceVoice_SubmitSourceBuffer(s_xa_source, &buffer, NULL);
+        if (FAILED(submit)) InterlockedDecrement(&s_xa_busy);
+        ULONGLONG deadline = GetTickCount64() + 2000;
+        while (SUCCEEDED(start) && SUCCEEDED(submit) &&
+               InterlockedCompareExchange(&s_xa_busy, 0, 0) != 0 && GetTickCount64() < deadline) Sleep(1);
+        result = SUCCEEDED(start) && SUCCEEDED(submit) &&
+                 InterlockedCompareExchange(&s_xa_busy, 0, 0) == 0 ? 0 : -1;
+        ds_boot_log_c("[dry-run] XAudio2 start=0x%08lX submit=0x%08lX completed=%d",
+            (unsigned long)start, (unsigned long)submit, result == 0);
+    }
+    audio_backend_shutdown(); /* also clean partial initialization on failure */
+    CoUninitialize();
+    return result;
+}
+#endif
+
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
 {
     if (!s_xa_source) return;

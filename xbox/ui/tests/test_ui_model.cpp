@@ -565,6 +565,19 @@ int main() {
         CHECK(m.tab() == Tab::Home, "a rejected launch stays on Home");
         CHECK(m.HomeDetail().size() == 2 && m.HomeDetail()[1].text == m.launchError(),
               "rejected launches expose their exact reason in Home details");
+        ScanResult dryReady;
+        dryReady.candidates = { Elf("D:/DevelopmentFiles/game/PS3_GAME/USRDIR/EBOOT.elf") };
+        ClassifyScan(dryReady);
+        m.SetScan(dryReady);
+        m.SetDryRunMode(true);
+        CHECK(m.PrimaryLabel() == "[A] Full Hardware Dry-Run", "stub Home explicitly offers hardware dry-run");
+        m.SetDryRunResult(true);
+        CHECK(m.HomeDetail()[0].tone == Tone::Good, "dry-run pass is visibly green");
+        CHECK(m.HomeDetail()[0].text.find("Ready for Full Static Recomp Build") != std::string::npos,
+              "dry-run pass summary states readiness, not gameplay");
+        m.SetDryRunResult(false);
+        CHECK(m.HomeDetail()[0].tone == Tone::Bad, "dry-run failure is visibly red");
+
     }
     TestParamSfo();
     TestSystemRows();

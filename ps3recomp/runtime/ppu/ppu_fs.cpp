@@ -1047,3 +1047,28 @@ extern "C" void ppu_fs_register(void)
     ps3_hle_register_ctx(0xC1C507E7u, "cellFsAioRead",   cellFsAioRead);
     ps3_hle_register_ctx(0x7F13FC8Cu, "cellFsAioCancel", cellFsAioCancel);
 }
+
+#ifdef PS3RECOMP_UWP
+/* Host diagnostic, but executes the same guest-ABI handlers as lifted code.
+ * Caller commits a 64 KiB scratch page; no generated function is invoked. */
+extern "C" int ppu_fs_hardware_dry_run(uint32_t scratch)
+{
+    static const char path[] = "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.elf";
+    memcpy(vm_base + scratch, path, sizeof path);
+    memset(vm_base + scratch + 256, 0, 64);
+    ppu_context ctx{};
+    ctx.gpr[3] = scratch; ctx.gpr[4] = 0; ctx.gpr[5] = scratch + 256;
+    cellFsOpen(&ctx);
+    if (ctx.gpr[3] != 0) return -1;
+    uint32_t fd = guest_be32(scratch + 256);
+    ctx = {}; ctx.gpr[3] = fd; ctx.gpr[4] = scratch + 272;
+    ctx.gpr[5] = 20; ctx.gpr[6] = scratch + 264;
+    cellFsRead(&ctx);
+    const uint8_t* h = vm_base + scratch + 272;
+    bool ok = ctx.gpr[3] == 0 && guest_be64(scratch + 264) == 20 &&
+        h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F' &&
+        h[4] == 2 && h[5] == 2 && h[18] == 0 && h[19] == 21;
+    ctx = {}; ctx.gpr[3] = fd; cellFsClose(&ctx);
+    return ok && ctx.gpr[3] == 0 ? 0 : -1;
+}
+#endif
