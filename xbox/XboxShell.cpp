@@ -798,12 +798,48 @@ std::vector<std::string> bootlog_tail(size_t maxLines) {
  * Keyboard fallback: Enter/Space = A, Esc/Backspace = B, X or F5 = X,
  * PageUp/Q = LB, PageDown/E = RB, arrow keys = D-Pad. Each source is wrapped:
  * a missing device or API must never end the input loop. */
+// Enumerate once; hot-plug events update the cache off the per-frame ASTA path.
+using CachedGamepad = winrt::Windows::Gaming::Input::Gamepad;
+std::mutex g_padMutex;
+std::vector<CachedGamepad> g_pads;
+winrt::event_token g_padAdded{}, g_padRemoved{};
+void cache_gamepads() {
+    try {
+        g_padAdded = CachedGamepad::GamepadAdded([](winrt::Windows::Foundation::IInspectable const&, CachedGamepad const& pad) {
+            std::lock_guard<std::mutex> lock(g_padMutex);
+            if (std::find(g_pads.begin(), g_pads.end(), pad) == g_pads.end()) g_pads.push_back(pad);
+        });
+        g_padRemoved = CachedGamepad::GamepadRemoved([](winrt::Windows::Foundation::IInspectable const&, CachedGamepad const& pad) {
+            std::lock_guard<std::mutex> lock(g_padMutex);
+            g_pads.erase(std::remove(g_pads.begin(), g_pads.end(), pad), g_pads.end());
+        });
+        std::vector<CachedGamepad> initial;
+        for (auto const& pad : CachedGamepad::Gamepads()) initial.push_back(pad);
+        std::lock_guard<std::mutex> lock(g_padMutex);
+        for (auto const& pad : initial)
+            if (std::find(g_pads.begin(), g_pads.end(), pad) == g_pads.end()) g_pads.push_back(pad);
+    } catch (...) { /* keyboard-only remains available */ }
+}
+std::vector<CachedGamepad> cached_gamepads() {
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    return g_pads;
+}
+void uncache_gamepads() {
+    try {
+        if (g_padAdded) CachedGamepad::GamepadAdded(g_padAdded);
+        if (g_padRemoved) CachedGamepad::GamepadRemoved(g_padRemoved);
+    } catch (...) {}
+    g_padAdded = {}; g_padRemoved = {};
+    std::lock_guard<std::mutex> lock(g_padMutex);
+    g_pads.clear();
+}
+
 uint32_t read_input(CoreWindow const& window) {
     uint32_t m = 0;
     try {
         using winrt::Windows::Gaming::Input::Gamepad;
         using winrt::Windows::Gaming::Input::GamepadButtons;
-        for (auto const& pad : Gamepad::Gamepads()) {
+        for (auto const& pad : cached_gamepads()) {
             auto const r = pad.GetCurrentReading();
             const uint32_t b = static_cast<uint32_t>(r.Buttons);
             auto has = [b](GamepadButtons x) { return (b & static_cast<uint32_t>(x)) != 0; };
@@ -846,7 +882,25 @@ uint32_t read_input(CoreWindow const& window) {
     return m;
 }
 
+// 0 idle, 1 requested, 2 processing, 3 ready, 4 failed, 5 timed out.
+std::atomic<int> g_rsxPrepare{0};
+
 } // namespace
+
+extern "C" int ds_boot_prepare_rsx_dry_run(void) {
+    int idle = 0;
+    if (!g_rsxPrepare.compare_exchange_strong(idle, 1)) return -1;
+    const ULONGLONG deadline = GetTickCount64() + 2000;
+    while (GetTickCount64() < deadline) {
+        const int state = g_rsxPrepare.load();
+        if (state == 3) return 0;
+        if (state == 4) return -1;
+        Sleep(1);
+    }
+    g_rsxPrepare.store(5); // no worker-side GPU API call after timeout
+    bootlog("[dry-run] UI graphics preparation timed out; continuing audio without RSX submission");
+    return -1;
+}
 
 /* ---------------------------------------------------- IFrameworkViewSource */
 
@@ -864,6 +918,7 @@ void XboxShell::Initialize(CoreApplicationView const& applicationView) {
      * activate the window on first launch. */
     (void)applicationView;
     bootlog("ds_boot: Initialize (no CoreWindow yet)");
+    cache_gamepads();
 
     /* Which console is this? Decides the internal-resolution preset before the
      * first frame, and labels every later log line / support report. */
@@ -1007,8 +1062,7 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
     (void)entryPoint;
     bootlog("ds_boot: Load");
 
-    /* Load only scans. The guest does not start here: the Home screen shows
-     * what was found, and the player picks Launch. */
+    /* No scan/preferences I/O here: Frame 1 must Present first in Run(). */
     try {
         m_localRoot = ws2s(std::wstring(ApplicationData::Current().LocalFolder().Path()));
     } catch (winrt::hresult_error const& e) {
@@ -1017,8 +1071,6 @@ void XboxShell::Load(winrt::hstring const& entryPoint) {
     } catch (...) {
         bootlog("ds_boot: LocalFolder threw (scan continues without LocalState)");
     }
-    load_persisted_preferences();
-    refresh_scan();
 }
 
 void XboxShell::load_persisted_preferences() {
@@ -1280,10 +1332,48 @@ void XboxShell::start_overlay() {
     bootlog("ds_boot: UI overlay up on %s", m_adapter.c_str());
 }
 
+void XboxShell::stop_graphics(std::string const& error) {
+    if (m_graphicsStopped) return;
+    m_graphicsStopped = true;
+    bootlog("ds_boot: graphics stopped; launch blocked: %s", error.c_str());
+    m_ui.SetLaunchError("Graphics unavailable. Restart the app; see ds_boot_export.log.");
+    export_boot_log(); /* automatic: a dead overlay must not hide diagnostics */
+}
+
+bool XboxShell::recover_graphics() {
+    if (m_graphicsStopped || m_graphicsRecoveryUsed) {
+        stop_graphics("graphics recovery retry cap reached");
+        return false;
+    }
+    m_graphicsRecoveryUsed = true;
+    const int reason = rsx_d3d12_backend_device_status();
+    bootlog("ds_boot: graphics recovery 1/1 on UI thread, device=0x%08X", static_cast<unsigned>(reason));
+    if (m_overlay) {
+        if (!m_overlay->Shutdown() && reason >= 0) {
+            stop_graphics("overlay GPU drain failed; refusing unsafe handoff");
+            return false;
+        }
+        m_overlay.reset();
+    }
+    /* RESET is recreated without GPU waits. Unknown removal/HUNG is never
+     * destructed; fail closed and keep the dispatcher/log export available. */
+    if (rsx_d3d12_backend_recover() != 0) {
+        stop_graphics("D3D12 recovery failed or removal is not safely recoverable RESET");
+        return false;
+    }
+    start_overlay();
+    if (!(m_overlay && m_overlay->Ready())) {
+        stop_graphics("overlay reinitialization failed");
+        return false;
+    }
+    return true;
+}
+
 /* The one place the guest starts. Called only from Run, on a player's Launch
  * press, so nothing presents before it. */
 void XboxShell::begin_launch(std::string const& eboot) {
-    if (m_launched) return;
+    if (m_launched || m_graphicsStopped) return;
+    if (rsx_d3d12_backend_device_status() < 0 && !recover_graphics()) return;
     if (!m_overlay || !m_overlay->Ready()) {
         bootlog("ds_boot: ERROR launch blocked: UI overlay unavailable; staying in Launcher Home");
         return;
@@ -1309,6 +1399,18 @@ void XboxShell::begin_launch(std::string const& eboot) {
     }
     if (m_dryRun) bootlog("ds_boot: Full Hardware Dry-Run selected (no PPU dispatch)");
 
+    /* Finish overlay work, then resync the actual current backbuffer BEFORE
+     * creating/resuming the worker. A dead device is never handed to RSX. */
+    if (!m_overlay->Shutdown()) { stop_graphics("overlay drain failed before handoff"); return; }
+    if (rsx_d3d12_resync_swapchain() != 0) {
+        if (!recover_graphics()) return;
+        if (!m_overlay->Shutdown()) { stop_graphics("recovered overlay drain failed"); return; }
+        if (rsx_d3d12_resync_swapchain() != 0) {
+            stop_graphics("swapchain unhealthy after capped recovery");
+            return;
+        }
+    }
+    bootlog("ds_boot: UI overlay released; swapchain resynced and device healthy");
     SetUnhandledExceptionFilter(boot_seh_filter);
     m_bootPath = eboot;
     m_bootDone = false;
@@ -1316,13 +1418,9 @@ void XboxShell::begin_launch(std::string const& eboot) {
                                 STACK_SIZE_PARAM_IS_A_RESERVATION | CREATE_SUSPENDED, nullptr);
     if (!m_bootThread) {
         bootlog("ds_boot: ERROR CreateThread(8 MiB reserve) failed win32=%lu", (unsigned long)GetLastError());
+        start_overlay();
         m_ui.SetLaunchError("Could not create the guest thread. See ds_boot.log.");
         return;
-    }
-    /* The guest owns the swap chain from here. The overlay lets go first. */
-    if (m_overlay) {
-        m_overlay->Shutdown();
-        bootlog("ds_boot: UI overlay released; the guest owns the swap chain");
     }
 
     /* Arm the crash-loop guard BEFORE guest code runs: if the process dies
@@ -1412,13 +1510,24 @@ void XboxShell::Run() {
             m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
 
             if (m_launched) {
+                int requested = 1;
+                if (m_dryRun && g_rsxPrepare.compare_exchange_strong(requested, 2)) {
+                    bool healthy = rsx_d3d12_backend_device_status() >= 0;
+                    if (!healthy) healthy = recover_graphics();
+                    if (healthy && m_overlay && m_overlay->Ready()) healthy = m_overlay->Shutdown();
+                    healthy = healthy && rsx_d3d12_resync_swapchain() == 0;
+                    int processing = 2;
+                    g_rsxPrepare.compare_exchange_strong(processing, healthy ? 3 : 4);
+                }
                 if (m_bootDone) {
                     if (!m_dryRun) break;
                     if (WaitForSingleObject(m_bootThread, 0) != WAIT_OBJECT_0) { Sleep(1); continue; }
                     CloseHandle(m_bootThread); m_bootThread = nullptr;
                     m_launched = false;
                     if (m_bootGuard) m_bootGuard->Clear();
-                    start_overlay();
+                    export_boot_log();
+                    if (rsx_d3d12_backend_device_status() < 0) recover_graphics();
+                    else start_overlay();
                     m_ui.SetDryRunResult(m_bootRc == 0);
                     continue;
                 }
@@ -1443,9 +1552,26 @@ void XboxShell::Run() {
                 continue;
             }
 
-            if (!m_overlay || !m_overlay->Ready()) {
-                /* Keep Home inert, not a blind controller-driven launcher. */
+            if (m_graphicsStopped || !m_overlay || !m_overlay->Ready()) {
+                /* Inert fallback: never launch through an invisible/dead UI.
+                 * Auto-export already ran; View can refresh the export. */
+                const uint32_t presses = m_input.Update(read_input(m_window), GetTickCount64());
+                if (presses & xbox::ui::kBtnView) export_boot_log();
                 Sleep(16);
+                continue;
+            }
+            if (!m_firstFramePresented) {
+                std::string error;
+                if (!m_overlay->DrawFrame(m_ui, GetTickCount64(), error)) {
+                    bootlog("ds_boot: bootstrap frame failed: %s", error.c_str());
+                    recover_graphics();
+                    continue;
+                }
+                m_firstFramePresented = true;
+                bootlog("ds_boot: Frame 1 presented; now loading preferences and scanning EBOOT roots");
+                load_persisted_preferences();
+                refresh_scan();
+                m_input.Reset(read_input(m_window));
                 continue;
             }
             const uint64_t now = GetTickCount64();
@@ -1505,9 +1631,10 @@ void XboxShell::Run() {
 
             if (m_overlay && m_overlay->Ready()) {
                 std::string err;
-                if (!m_overlay->DrawFrame(m_ui, now, err) && err != m_lastOverlayErr) {
+                if (!m_overlay->DrawFrame(m_ui, now, err)) {
                     bootlog("ds_boot: overlay frame failed: %s", err.c_str());
                     m_lastOverlayErr = err;
+                    recover_graphics();
                 }
             } else {
                 Sleep(16);
@@ -1567,6 +1694,7 @@ void XboxShell::zero_rumble() {
 void XboxShell::Uninitialize() {
     bootlog("ds_boot: Uninitialize");
 
+    uncache_gamepads();
     /* Revoke lifecycle callbacks before device teardown: a late Suspending
      * event must not call Trim on a device being released. */
     try {

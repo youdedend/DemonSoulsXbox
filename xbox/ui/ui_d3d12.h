@@ -49,7 +49,7 @@ public:
     void ReleaseTargets();
 
     /* Releases everything. After this, Init may be called again. */
-    void Shutdown();
+    bool Shutdown();
 
     /* The DXGI adapter the device runs on, e.g. "SraKmd_arden". Empty until
      * Init has succeeded. */

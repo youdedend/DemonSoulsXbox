@@ -87,6 +87,7 @@ void     ppu_sysprx_register(void);           /* boot-critical CRT (sys_initiali
 #ifdef PS3RECOMP_UWP
 int      ppu_fs_hardware_dry_run(uint32_t scratch);
 int      rsx_d3d12_backend_test_frames(unsigned count);
+int      ds_boot_prepare_rsx_dry_run(void);
 int      cellAudioHardwareDryRun(void);
 #endif
 void     ppu_fs_register(void);               /* cellFs over the real game directory */
@@ -531,18 +532,22 @@ int main(int argc, char** argv)
         }
         ds_boot_log_c("[dry-run] PASS cellFsOpen/Read/Close /dev_bdvd/PS3_GAME/USRDIR/EBOOT.elf (ELF64 BE PPC64)");
         ds_boot_log_c("[dry-run] RSX D3D12 init and 3 checked test frames begin");
-        if (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, "Hardware Dry-Run") != 0 ||
+        bool devices_ok = true;
+        if (ds_boot_prepare_rsx_dry_run() != 0 ||
+            rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, "Hardware Dry-Run") != 0 ||
             rsx_d3d12_backend_test_frames(3) != 0) {
-            ds_boot_log_c("[dry-run] FAIL RSX initialization / test presentation");
-            return 1;
+            ds_boot_log_c("[dry-run] FAIL RSX initialization / test presentation; continuing independent audio check");
+            devices_ok = false;
+        } else {
+            ds_boot_log_c("[dry-run] PASS RSX D3D12 test frames presented, device healthy");
         }
-        ds_boot_log_c("[dry-run] PASS RSX D3D12 test frames presented, device healthy");
         ds_boot_log_c("[dry-run] XAudio2 engine/master/source voice + silent buffer begin");
         if (cellAudioHardwareDryRun() != 0) {
             ds_boot_log_c("[dry-run] FAIL XAudio2 initialization / buffer completion");
-            return 1;
+            devices_ok = false;
+        } else {
+            ds_boot_log_c("[dry-run] PASS XAudio2 silent buffer completed (not an audible-output test)");
         }
-        ds_boot_log_c("[dry-run] PASS XAudio2 silent buffer completed (not an audible-output test)");
         bool pad = false;
         for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
             XINPUT_STATE state{};
@@ -552,6 +557,10 @@ int main(int argc, char** argv)
         }
         if (!pad) {
             ds_boot_log_c("[dry-run] FAIL no XInput controller connected; connect a pad and restart to retry");
+            return 1;
+        }
+        if (!devices_ok) {
+            ds_boot_log_c("[dry-run] Hardware Dry-Run FAILED; independent graphics/audio results above");
             return 1;
         }
         ds_boot_log_c("[dry-run] Hardware Dry-Run PASSED - Ready for Full Static Recomp Build");

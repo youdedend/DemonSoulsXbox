@@ -68,6 +68,12 @@ void rsx_d3d12_backend_request_quit(void);
  * No-op on desktop; the backend retains ownership of the D3D12 device. */
 void rsx_d3d12_backend_trim(void);
 
+/* Query/resync before frame recording and after external overlay presentation.
+ * Recovery is UI-thread-only, once per process, RESET only (never HUNG). */
+int rsx_d3d12_backend_device_status(void);
+int rsx_d3d12_resync_swapchain(void);
+int rsx_d3d12_backend_recover(void);
+
 /* Shut down the D3D12 backend and release all resources. */
 void rsx_d3d12_backend_shutdown(void);
 

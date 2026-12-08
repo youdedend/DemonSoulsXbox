@@ -373,6 +373,13 @@ struct D3D12Overlay::Impl {
     Com<ID2D1RadialGradientBrush>    fog;
     Com<ID2D1RadialGradientBrush>    vignette;
 
+    Com<ID3D12Fence> frameFence;
+    HANDLE frameEvent = nullptr;
+    UINT64 submitted = 0;
+    std::vector<UINT64> retired;
+    std::vector<Com<ID3D12Resource>> backbuffers;
+    std::vector<Com<ID3D12CommandAllocator>> allocators;
+    std::vector<Com<ID3D12GraphicsCommandList>> transitions;
     std::vector<Com<ID3D11Resource>> wrapped;   /* one per back buffer */
     std::vector<Com<ID2D1Bitmap1>>   bitmaps;   /* D2D targets over the wrapped buffers */
     UINT targetW = 0;
@@ -382,6 +389,7 @@ struct D3D12Overlay::Impl {
 
     std::string adapter;
     bool ready = false;
+    bool failureLogged = false;
 
     /* Focus ring: eased from its previous rectangle to the focused one. */
     Rect ringRect{ 0, 0, 0, 0 };
@@ -398,13 +406,10 @@ struct D3D12Overlay::Impl {
         if (it != formats.end()) return it->second.get();
 
         Com<IDWriteTextFormat> f;
-        const wchar_t* family = mono ? L"Consolas" : display ? L"Cinzel" : L"Source Sans 3";
-        /* Xbox may not have Consolas. Once package fonts are loaded, keep
-         * diagnostic/path text in the packaged body collection too rather
-         * than asking the system font-cache broker to resolve a missing face. */
+        /* Never resolve a system family, even on Frame 1 or font-load failure. */
         IDWriteFontCollection* collection = display && !mono ? displayFonts.get() : bodyFonts.get();
-        if (mono && collection) family = L"Source Sans 3";
-        if (!mono && !collection) { family = display ? L"Georgia" : L"Segoe UI"; }
+        if (!collection || !localOnlyFallback) return nullptr;
+        const wchar_t* family = display && !mono ? L"Cinzel" : L"Source Sans 3";
         HRESULT hr = dwrite->CreateTextFormat(family, collection, weight, DWRITE_FONT_STYLE_NORMAL,
                                               DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", f.put());
         if (FAILED(hr)) return nullptr;
@@ -429,9 +434,44 @@ struct D3D12Overlay::Impl {
 
 namespace {
 
-/* Gate A requires the first presented frame before package assets are read.
- * DrawFrame calls this only after its first successful Present; cached fallback
- * text formats are then dropped so Cinzel/Source Sans 3 take effect next frame. */
+/* A per-buffer fence protects allocator reuse and all D2D work on that buffer.
+ * UINT64_MAX is device loss, never successful retirement. */
+HRESULT WaitOverlayFrame(D3D12Overlay::Impl& I, UINT64 value) {
+    if (!I.frameFence || !I.frameEvent) return E_POINTER;
+    UINT64 completed = I.frameFence->GetCompletedValue();
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    if (completed >= value) return S_OK;
+    HRESULT hr = I.frameFence->SetEventOnCompletion(value, I.frameEvent);
+    if (FAILED(hr)) return hr;
+    if (WaitForSingleObject(I.frameEvent, 2000) != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    completed = I.frameFence->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= value ? S_OK : E_FAIL;
+}
+
+HRESULT BeginOverlayBuffer(D3D12Overlay::Impl& I, UINT idx) {
+    HRESULT hr = WaitOverlayFrame(I, I.retired[idx]);
+    if (FAILED(hr)) return hr;
+    hr = I.allocators[idx]->Reset();
+    if (SUCCEEDED(hr)) hr = I.transitions[idx]->Reset(I.allocators[idx].get(), nullptr);
+    if (FAILED(hr)) return hr;
+    // InState is an ownership contract, not a request for an implicit barrier.
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = I.backbuffers[idx].get();
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    I.transitions[idx]->ResourceBarrier(1, &barrier);
+    hr = I.transitions[idx]->Close();
+    if (FAILED(hr)) return hr;
+    ID3D12CommandList* commands[] = { I.transitions[idx].get() };
+    I.queue->ExecuteCommandLists(1, commands);
+
+    return S_OK;
+}
+
+/* Gate A requires a text-free presented frame before package assets are read.
+ * DrawFrame then loads FromApp memory-stream fonts before any text is drawn. */
 void LoadPackageAssets(D3D12Overlay::Impl& I) {
     if (I.assetsLoaded) return;
     I.assetsLoaded = true;
@@ -468,7 +508,7 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
                 I.log(message);
             }
             if (FAILED(fontHr)) {
-                /* Georgia and Segoe UI are the documented system fallbacks. */
+                /* Fail closed: never fall back to a partition-external font. */
                 I.displayFonts.Reset();
                 I.bodyFonts.Reset();
             }
@@ -1012,9 +1052,9 @@ D3D12Overlay::~D3D12Overlay() { Shutdown(); }
 
 bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
                         std::wstring const& assetDirectory, std::string& error, void (*log)(const char*)) {
-    Impl& I = *p_;
-    Shutdown();
     error.clear();
+    if (!Shutdown()) { error = "previous overlay drain/device failed"; return false; }
+    Impl& I = *p_;
     I.log = log;
     auto trace = [log](const char* step, HRESULT result) {
         if (!log) return;
@@ -1137,6 +1177,12 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
         }
     }
 
+    hr = I.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(I.frameFence.put()));
+    if (FAILED(hr)) { error = "overlay frame fence creation failed"; Shutdown(); return false; }
+    I.frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!I.frameEvent) { error = "overlay frame event creation failed"; Shutdown(); return false; }
+    I.submitted = 0;
+    I.failureLogged = false;
     I.ready = true;
     /* Targets are built on the first frame, once the swap chain size is known. */
     return true;
@@ -1157,32 +1203,39 @@ const std::string& D3D12Overlay::AdapterName() const { return p_->adapter; }
 
 void D3D12Overlay::ReleaseTargets() {
     Impl& I = *p_;
-    if (I.ctx11) I.ctx11->Flush();
+    if (I.d2d) I.d2d->SetTarget(nullptr);
+    if (I.ctx11 && I.device && SUCCEEDED(I.device->GetDeviceRemovedReason())) I.ctx11->Flush();
     I.bitmaps.clear();
     I.wrapped.clear();
+    I.backbuffers.clear();
+    I.transitions.clear();
+    I.allocators.clear();
+    I.retired.clear();
     I.targetW = I.targetH = 0;
 }
 
-void D3D12Overlay::Shutdown() {
+bool D3D12Overlay::Shutdown() {
+    if (!p_) return false;
     Impl& I = *p_;
-    ReleaseTargets();
-
-    /* Drain the overlay's GPU work before the guest takes the queue and the
-     * swap chain. Flush only submits; a fence signalled on the same queue says
-     * the work finished. Bounded, so a wedged GPU cannot hang the shell. */
-    if (I.device && I.queue) {
-        Com<ID3D12Fence> fence;
-        if (SUCCEEDED(I.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())))) {
-            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (ev) {
-                if (SUCCEEDED(I.queue->Signal(fence.get(), 1)) && fence->GetCompletedValue() < 1) {
-                    fence->SetEventOnCompletion(1, ev);
-                    WaitForSingleObject(ev, 2000);
-                }
-                CloseHandle(ev);
-            }
+    const HRESULT removal = I.device ? I.device->GetDeviceRemovedReason() : S_OK;
+    if (FAILED(removal) && removal != DXGI_ERROR_DEVICE_RESET) {
+        /* Unknown removal/HUNG: leave driver-owned objects for process teardown.
+         * Never call Flush, wait, Unmap or normal COM destructors on that path. */
+        (void)p_.release();
+        return false;
+    }
+    if (SUCCEEDED(removal) && I.ctx11) {
+        I.ctx11->Flush();
+        if (I.submitted && FAILED(WaitOverlayFrame(I, I.submitted))) {
+            if (I.log) I.log("[overlay] drain failed/timed out; abandoning GPU objects, handoff forbidden");
+            (void)p_.release();
+            return false;
         }
     }
+    ReleaseTargets();
+    I.frameFence.Reset();
+    if (I.frameEvent) { CloseHandle(I.frameEvent); I.frameEvent = nullptr; }
+    I.submitted = 0;
 
     I.formats.clear();
     I.icons.clear();
@@ -1215,12 +1268,41 @@ void D3D12Overlay::Shutdown() {
     I.assetsLoaded = false;
     I.assetDirectory.clear();
     I.ringSeeded = false;
+    return true;
 }
 
 bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
+    if (!p_) { error = "overlay device abandoned"; return false; }
     Impl& I = *p_;
     error.clear();
     if (!I.ready) { error = "overlay not initialised"; return false; }
+
+    /* Any failed frame latches Ready=false. No wrapped-buffer recreation loop.
+     * The shell owns the single recovery attempt and log export. */
+    struct FrameOutcome {
+        Impl& I;
+        bool presented = false;
+        ~FrameOutcome() {
+            if (presented) return;
+            I.ready = false;
+            if (!I.failureLogged) {
+                I.failureLogged = true;
+                const HRESULT reason = I.device->GetDeviceRemovedReason();
+                if (I.log) {
+                    char message[160];
+                    std::snprintf(message, sizeof message,
+                        "[overlay] halted after failed frame; GetDeviceRemovedReason=0x%08X (logged once)",
+                        static_cast<unsigned>(reason));
+                    I.log(message);
+                }
+            }
+        }
+    } outcome{I};
+
+    if (FAILED(I.device->GetDeviceRemovedReason())) {
+        error = "D3D12 device already removed before overlay frame";
+        return false;
+    }
 
     /* Viewport rows, so the model clamps scrolling to what is on screen. */
     m.SetViewport(Tab::Guide, kGuideRows);
@@ -1233,6 +1315,9 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
 
     /* Build or rebuild the wrapped back buffers when the size changes. */
     if (I.targetW != sd.Width || I.targetH != sd.Height || I.bitmaps.size() != sd.BufferCount) {
+        if (I.submitted && FAILED(WaitOverlayFrame(I, I.submitted))) {
+            error = "overlay resize retirement failed"; return false;
+        }
         ReleaseTargets();
         for (UINT i = 0; i < sd.BufferCount; i++) {
             Com<ID3D12Resource> buf;
@@ -1247,7 +1332,7 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
             D3D11_RESOURCE_FLAGS fl{};
             fl.BindFlags = D3D11_BIND_RENDER_TARGET;
             Com<ID3D11Resource> wrap;
-            hr = I.d3d11on12->CreateWrappedResource(buf.get(), &fl, D3D12_RESOURCE_STATE_PRESENT,
+            hr = I.d3d11on12->CreateWrappedResource(buf.get(), &fl, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                     D3D12_RESOURCE_STATE_PRESENT, __uuidof(ID3D11Resource),
                                                     reinterpret_cast<void**>(wrap.put()));
             if (I.log) {
@@ -1280,6 +1365,17 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
             }
             if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateBitmapFromDxgiSurface(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false; }
 
+            Com<ID3D12CommandAllocator> allocator;
+            Com<ID3D12GraphicsCommandList> transition;
+            hr = I.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.put()));
+            if (SUCCEEDED(hr)) hr = I.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                allocator.get(), nullptr, IID_PPV_ARGS(transition.put()));
+            if (SUCCEEDED(hr)) hr = transition->Close();
+            if (FAILED(hr)) { error = "overlay transition command creation failed"; return false; }
+            I.backbuffers.push_back(buf);
+            I.allocators.push_back(allocator);
+            I.transitions.push_back(transition);
+            I.retired.push_back(0);
             I.wrapped.push_back(wrap);
             I.bitmaps.push_back(bmp);
         }
@@ -1289,6 +1385,14 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
 
     const UINT idx = I.swap->GetCurrentBackBufferIndex();
     if (idx >= I.bitmaps.size()) { error = "back buffer index out of range"; return false; }
+
+    hr = BeginOverlayBuffer(I, idx);
+    if (FAILED(hr)) {
+        char message[128];
+        std::snprintf(message, sizeof message, "overlay buffer acquire/transition failed (0x%08X)", static_cast<unsigned>(hr));
+        error = message;
+        return false;
+    }
 
     ID3D11Resource* res = I.wrapped[idx].get();
     I.d3d11on12->AcquireWrappedResources(&res, 1);
@@ -1305,18 +1409,22 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
 
     const ThemeTokens& th = Tokens();
     DrawBackdrop(I, nowMs, th);
-    DrawHeader(I, m, th);
-    switch (m.tab()) {
-    case Tab::Home:    DrawHome(I, m, th);    break;
-    case Tab::Guide:   DrawGuide(I, m, th);   break;
-    case Tab::Scanner:
-        if (m.browserMode()) DrawBrowser(I, m, th); else DrawScanner(I, m, th);
-        break;
-    case Tab::Settings: DrawSettings(I, m, th); break;
-    case Tab::Logs:    DrawLogs(I, m, th);    break;
+    /* The bootstrap frame draws no text at all. FromApp memory-stream
+     * collections are loaded only after its successful Present. */
+    if (I.assetsLoaded) {
+        DrawHeader(I, m, th);
+        switch (m.tab()) {
+        case Tab::Home:    DrawHome(I, m, th);    break;
+        case Tab::Guide:   DrawGuide(I, m, th);   break;
+        case Tab::Scanner:
+            if (m.browserMode()) DrawBrowser(I, m, th); else DrawScanner(I, m, th);
+            break;
+        case Tab::Settings: DrawSettings(I, m, th); break;
+        case Tab::Logs:    DrawLogs(I, m, th);    break;
+        }
+        DrawFocus(I, m, nowMs, th);
+        DrawHint(I, m, th);
     }
-    DrawFocus(I, m, nowMs, th);
-    DrawHint(I, m, th);
 
     D2D1_TAG tag1 = 0, tag2 = 0;
     hr = I.d2d->EndDraw(&tag1, &tag2);
@@ -1328,16 +1436,24 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
         std::snprintf(b, sizeof b, "D2D EndDraw failed (0x%08lX) tab_tag=%llu revision=%llu",
                       (unsigned long)hr, (unsigned long long)tag1, (unsigned long long)tag2);
         error = b;
-        if (hr == D2DERR_RECREATE_TARGET || hr == static_cast<HRESULT>(0x8007067Du) /* ERROR_CROSS_PARTITION_VIOLATION */) {
-            I.formats.clear();
-            ReleaseTargets(); /* balanced ReleaseWrappedResources/Flush happened above */
-        }
         return false;
     }
 
+    const UINT64 retirement = ++I.submitted;
+    hr = I.queue->Signal(I.frameFence.get(), retirement);
+    if (FAILED(hr)) { error = "overlay frame Signal failed"; return false; }
+    I.retired[idx] = retirement;
     hr = I.swap->Present(1, 0);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "Present failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
-    if (!I.assetsLoaded) LoadPackageAssets(I); /* Frame 1 is visible before disk asset access. */
+    if (!I.assetsLoaded) {
+        if (I.log) I.log("[overlay] Frame 1 Present S_OK; text-free bootstrap complete, loading FromApp fonts next");
+        LoadPackageAssets(I);
+    }
+    if (!I.displayFonts || !I.bodyFonts) {
+        error = "packaged FromApp font streams unavailable; system fallback forbidden";
+        return false;
+    }
+    outcome.presented = true;
     return true;
 }
 
@@ -1365,7 +1481,7 @@ bool D3D12Overlay::DrawFrame(UiModel&, uint64_t, std::string& error) {
     return false;
 }
 void D3D12Overlay::ReleaseTargets() {}
-void D3D12Overlay::Shutdown() {}
+bool D3D12Overlay::Shutdown() { return true; }
 const std::string& D3D12Overlay::AdapterName() const { return p_->adapter; }
 
 } // namespace xbox::ui

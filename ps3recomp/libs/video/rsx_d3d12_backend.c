@@ -4657,8 +4657,26 @@ static void guest_fb_present(u32 fi)
 }
 
 
+int rsx_d3d12_backend_device_status(void)
+{
+    if (!s_d3d.device) return (int)E_POINTER;
+    return (int)s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+}
+
+int rsx_d3d12_resync_swapchain(void)
+{
+    if (!s_d3d.swap_chain || FAILED((HRESULT)rsx_d3d12_backend_device_status())) return -1;
+    const UINT index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+    if (index >= FRAME_COUNT) return -1;
+    s_d3d.frame_index = index;
+    return 0;
+}
+
 static void render_frame(void)
 {
+    /* Overlay Present may have advanced the chain an odd number of times.
+     * Resync BEFORE choosing the allocator, fence or transition resource. */
+    if (rsx_d3d12_resync_swapchain() != 0) return;
     double _rf0 = perf_on() ? perf_now() : 0.0;
     u32 fi = s_d3d.frame_index;
 
@@ -6143,6 +6161,7 @@ static void d3d12_shutdown(void* ud)
 static void d3d12_begin_frame(void* ud)
 {
     (void)ud;
+    rsx_d3d12_resync_swapchain();
 }
 
 static void d3d12_end_frame(void* ud)
@@ -7900,7 +7919,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
      * the frame-clock thread -- make it a no-op so the swap chain is not
      * recreated off the UI thread. width/height here are the frame clock's
      * defaults; the shell passes the real HDMI resolution to its own init. */
-    if (s_d3d.initialized) return 0;
+    if (s_d3d.initialized) return FAILED((HRESULT)rsx_d3d12_backend_device_status()) ? -1 : 0;
 #endif
 #ifdef PS3RECOMP_UWP
     IUnknown* core_window = s_d3d.core_window;
@@ -7980,13 +7999,33 @@ void rsx_d3d12_backend_shutdown(void)
 {
     if (!s_d3d.initialized) return;
 
-    wait_for_gpu();
+    int drain_before_release = 1;
+#ifdef PS3RECOMP_UWP
+    HRESULT removal = (HRESULT)rsx_d3d12_backend_device_status();
+    /* Never run normal teardown after a hang/unknown removal. RESET recovery
+     * below is an explicit UI-thread path: no GPU wait, Flush or Unmap. */
+    if (FAILED(removal) && removal != DXGI_ERROR_DEVICE_RESET) return;
+    drain_before_release = SUCCEEDED(removal);
+#endif
+    if (drain_before_release) wait_for_gpu();
 
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
-        s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
+        if (drain_before_release) s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
         s_d3d.vertex_buffer->lpVtbl->Release(s_d3d.vertex_buffer);
     }
+#ifdef PS3RECOMP_UWP
+    /* These large upload resources are allocated during launcher init too.
+     * Release them before a RESET rebuild rather than retaining another ~250
+     * MiB generation. Releasing a persistently mapped resource needs no Unmap. */
+    ID3D12Resource* startup_uploads[] = { s_d3d.vp_vb, s_d3d.vp_ib, s_d3d.vp_cb, s_d3d.vp_fpcb };
+    for (u32 i = 0; i < sizeof(startup_uploads) / sizeof(startup_uploads[0]); ++i)
+        if (startup_uploads[i]) startup_uploads[i]->lpVtbl->Release(startup_uploads[i]);
+    if (s_d3d.vp_root_sig) s_d3d.vp_root_sig->lpVtbl->Release(s_d3d.vp_root_sig);
+    if (s_d3d.pipeline_state_tex) s_d3d.pipeline_state_tex->lpVtbl->Release(s_d3d.pipeline_state_tex);
+    if (s_d3d.srv_heap) s_d3d.srv_heap->lpVtbl->Release(s_d3d.srv_heap);
+    if (s_d3d.samp_heap) s_d3d.samp_heap->lpVtbl->Release(s_d3d.samp_heap);
+#endif
     if (s_d3d.pipeline_state)        s_d3d.pipeline_state->lpVtbl->Release(s_d3d.pipeline_state);
     if (s_d3d.pipeline_state_lines)  s_d3d.pipeline_state_lines->lpVtbl->Release(s_d3d.pipeline_state_lines);
     if (s_d3d.pipeline_state_points) s_d3d.pipeline_state_points->lpVtbl->Release(s_d3d.pipeline_state_points);
@@ -8024,6 +8063,28 @@ void rsx_d3d12_backend_shutdown(void)
     printf("[D3D12] Backend shut down\n");
 }
 
+int rsx_d3d12_backend_recover(void)
+{
+#ifdef PS3RECOMP_UWP
+    static int reset_attempted = 0;
+    const HRESULT removal = (HRESULT)rsx_d3d12_backend_device_status();
+    if (SUCCEEDED(removal)) return rsx_d3d12_resync_swapchain();
+    if (removal != DXGI_ERROR_DEVICE_RESET || reset_attempted) return -1;
+    reset_attempted = 1; /* cap failures as well as successes */
+    const u32 width = s_d3d.width, height = s_d3d.height;
+    IUnknown* window = s_d3d.core_window;
+    if (!window) return -1;
+    window->lpVtbl->AddRef(window);
+    D3D_LOG("[D3D12] UI-thread DEVICE_RESET recovery attempt 1/1; no GPU wait/unmap\n");
+    rsx_d3d12_backend_shutdown();
+    rsx_d3d12_backend_set_core_window(window);
+    window->lpVtbl->Release(window);
+    return rsx_d3d12_backend_init(width, height, "Demon's Souls");
+#else
+    return -1;
+#endif
+}
+
 int rsx_d3d12_backend_pump_messages(void)
 {
 #ifdef PS3RECOMP_UWP
@@ -8049,7 +8110,13 @@ int rsx_d3d12_backend_pump_messages(void)
 int rsx_d3d12_backend_test_frames(unsigned count)
 {
     if (!s_d3d.device || !s_d3d.swap_chain || !count || count > 60) return -1;
+    const HRESULT before_test = (HRESULT)rsx_d3d12_backend_device_status();
+    if (FAILED(before_test) || rsx_d3d12_resync_swapchain() != 0) {
+        D3D_LOG("[dry-run] RSX preflight failed device=0x%08lX; no commands submitted\n", (unsigned long)before_test);
+        return -1; /* recovery belongs to the CoreWindow UI thread, never here */
+    }
     for (unsigned i = 0; i < count; ++i) {
+        if (rsx_d3d12_resync_swapchain() != 0) return -1;
         unsigned before = s_test_present_count;
         rsx_d3d12_backend_present();
         HRESULT device = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
@@ -8167,6 +8234,9 @@ int rsx_d3d12_backend_init(u32 w, u32 h, const char* t)
     printf("[D3D12] Not available on this platform (use Vulkan backend)\n");
     return -1;
 }
+int rsx_d3d12_backend_device_status(void) { return -1; }
+int rsx_d3d12_resync_swapchain(void) { return -1; }
+int rsx_d3d12_backend_recover(void) { return -1; }
 void rsx_d3d12_backend_shutdown(void) {}
 int rsx_d3d12_backend_pump_messages(void) { return 0; }
 void rsx_d3d12_backend_present(void) {}

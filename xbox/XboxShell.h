@@ -14,8 +14,8 @@
  *                       (rsx_d3d12_backend_set_core_window), because
  *                       CreateSwapChainForCoreWindow needs it. Also where the
  *                       pointer is hidden and the cursor is set.
- *   Load(hstring)                  -- scan the storage roots and game images for
- *                       the Home screen. The guest does NOT start here.
+ *   Load(hstring)                  -- remember LocalState, no scan or guest start.
+ *                       Run presents Frame 1 before preferences/scanning.
  *   Run()                          -- draws the in-app setup UI (D3D12 overlay,
  *                       tabs, controller and keyboard input) until the player
  *                       picks Launch. Launch releases the overlay and starts the
@@ -113,7 +113,7 @@ private:
     int  setup_filesystem_and_env(std::string const& eboot_path);
 
     /* The setup UI. refresh_scan probes the storage roots and game images
-     * (Load, and each X press); refresh_hardware publishes the facts the System
+     * (after Frame 1, and each X press); refresh_hardware publishes the facts the System
      * tab shows; start_overlay brings up the D3D12 overlay on the backend's
      * swap chain; begin_launch is the only place the guest starts. */
     void refresh_scan();
@@ -126,6 +126,8 @@ private:
     void clear_saved_game_path();
     void export_boot_log();
     void start_overlay();
+    bool recover_graphics();
+    void stop_graphics(std::string const& error);
     void begin_launch(std::string const& eboot);
     static DWORD WINAPI guest_thread_entry(void* self);
     DWORD run_boot_thread();
@@ -164,6 +166,9 @@ private:
     uint32_t                m_outHz = 0;
     bool                    m_dryRun = false;
     bool                    m_dryRunAttempted = false;
+    bool                    m_firstFramePresented = false;
+    bool                    m_graphicsRecoveryUsed = false;
+    bool                    m_graphicsStopped = false;
     bool                    m_launched{ false };   /* the guest has been started */
 
     /* Detected once at Initialize(), used for the preset and the OSD. */

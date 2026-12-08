@@ -200,10 +200,24 @@ for rel in [
           f"packaged UI asset present: Assets/{rel}")
 _ui = read(os.path.join(XBOX, "ui", "ui_d3d12.cpp"))
 check("Cinzel-VF.ttf" in _ui and "SourceSans3-VF.ttf" in _ui
-      and "L\"Georgia\"" in _ui and "L\"Segoe UI\"" in _ui,
-      "overlay uses bundled Cinzel / Source Sans 3 with serif and UI fallbacks")
-check("LoadPackageAssets(I)" in _ui and _ui.find("I.swap->Present(1, 0)") < _ui.find("if (!I.assetsLoaded) LoadPackageAssets(I)"),
+      and "L\"Georgia\"" not in _ui and "L\"Segoe UI\"" not in _ui,
+      "overlay uses packaged Cinzel / Source Sans 3 only; system families are forbidden")
+check("LoadPackageAssets(I)" in _ui and _ui.find("I.swap->Present(1, 0)") < _ui.find("text-free bootstrap complete, loading FromApp fonts next"),
       "first overlay frame is presented before packaged assets are loaded")
+_draw_frame = _ui.split("bool D3D12Overlay::DrawFrame", 1)[1].split("} // namespace", 1)[0]
+check("CreateWrappedResource(buf.get(), &fl, D3D12_RESOURCE_STATE_RENDER_TARGET," in _draw_frame
+      and "barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT" in _ui
+      and "barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET" in _ui
+      and _draw_frame.index("BeginOverlayBuffer(I, idx)") < _draw_frame.index("AcquireWrappedResources")
+      and "I.retired[idx] = retirement" in _draw_frame and "completed == UINT64_MAX" in _ui,
+      "overlay explicitly transitions PRESENT->RT before acquire and fences per-buffer allocator reuse")
+check("if (I.assetsLoaded) {" in _draw_frame
+      and _draw_frame.index("if (I.assetsLoaded) {") < _draw_frame.index("DrawHeader(I, m, th)")
+      and "if (!collection || !localOnlyFallback) return nullptr" in _ui,
+      "bootstrap frame is text-free; subsequent text requires FromApp font collections, no broker fallback")
+check("I.ready = false" in _draw_frame and "I.failureLogged = true" in _draw_frame
+      and "GetDeviceRemovedReason" in _draw_frame and "ReleaseTargets(); /* balanced" not in _draw_frame,
+      "failed overlay frames latch stopped state and log removal reason once, not target-retry spam")
 for _screen in [
     "home-1920x1080.png", "install-guide-1920x1080.png",
     "usb-browser-1920x1080.png", "options-settings-1920x1080.png",
@@ -469,6 +483,19 @@ check("m_overlay->Trim()" in _susp_body and "p_->d3d11.As(dxgi)" in _overlay_cpp
       and "static int reported = 0" in _d3d_src
       and "s_d3d.device->lpVtbl->QueryInterface(\n        s_d3d.device, &IID_IDXGIDevice3" not in _d3d_src,
       "suspend Trim uses the live D3D11On12 DXGI device, not an ID3D12Device query")
+_load_body = _shell_cpp.split("void XboxShell::Load(", 1)[1].split("void XboxShell::load_persisted_preferences", 1)[0]
+check("refresh_scan();" not in _load_body and "load_persisted_preferences();" not in _load_body
+      and "Frame 1 presented; now loading preferences and scanning EBOOT roots" in _shell_cpp,
+      "Load performs no EBOOT scan/preferences I/O; startup defers both until Frame 1 Present succeeds")
+check("m_graphicsRecoveryUsed = true" in _shell_cpp and "m_graphicsStopped = true" in _shell_cpp
+      and "ds_boot_prepare_rsx_dry_run" in _shell_cpp and "g_rsxPrepare.compare_exchange_strong" in _shell_cpp
+      and "export_boot_log(); /* automatic:" in _shell_cpp
+      and "rsx_d3d12_resync_swapchain()" in _shell_cpp,
+      "UI-thread recovery is capped, handoff resync is checked, and stopped graphics auto-export diagnostics")
+check("cached_gamepads()" in _shell_cpp and "CachedGamepad::GamepadAdded" in _shell_cpp
+      and "CachedGamepad::GamepadRemoved" in _shell_cpp
+      and "Gamepad::Gamepads()" not in _shell_cpp.split("uint32_t read_input(", 1)[1].split("} // namespace", 1)[0],
+      "frame input uses event-cached Gamepads, never per-frame ASTA enumeration")
 _boot_worker = _shell_cpp.split("DWORD XboxShell::run_boot_thread()", 1)[1].split("DWORD WINAPI", 1)[0]
 check("#include <objbase.h>" in _shell_cpp and
       "CoInitializeEx(nullptr, COINIT_MULTITHREADED)" in _boot_worker
@@ -599,6 +626,11 @@ check("secrets.RECOMP_ARCHIVE_URL" in _workflow and "secrets.RECOMP_EBOOT_URL" i
       "-DRECOMP_DIR=$env:RECOMP_DIR" in _workflow and "recomp_mode:" in _workflow,
       "workflow supports optional private PPU input and explicit stub/full dispatch modes")
 if _cc:
+    _handoff = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_d3d12_handoff.py")],
+                              capture_output=True, text=True, timeout=60)
+    print(_handoff.stdout, end="")
+    if _handoff.returncode: print(_handoff.stderr)
+    check(_handoff.returncode == 0, "actual D3D12 handoff/barrier/fence/reset/latch/UI-preflight regressions pass")
     _xa = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_xaudio2_backend.py")],
                          capture_output=True, text=True, timeout=60)
     print(_xa.stdout, end="")

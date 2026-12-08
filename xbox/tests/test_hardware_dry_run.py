@@ -36,28 +36,30 @@ struct XINPUT_STATE { DWORD dwPacketNumber{}; };
 static uint8_t* vm_base=reinterpret_cast<uint8_t*>(0x100000000ull);
 static const char* ppu_vfs_root="D:/DevelopmentFiles/apps/DemonsSouls";
 static uint32_t entry=0x10000;
-static int fail=0, stage=0, successes=0;
+static int fail=0, stage=0, successes=0, audio_calls=0;
 static void ds_boot_log_c(const char* fmt,...) {
     if(std::strstr(fmt,"Hardware Dry-Run PASSED")) ++successes;
 }
 static unsigned long GetLastError() { return 8; }
 static void* VirtualAllocFromApp(void* p,size_t,int,int) { stage=1; return fail==1 ? nullptr : p; }
 static int ppu_fs_hardware_dry_run(uint32_t) { stage=2; return fail==2 ? -1 : 0; }
+static int ds_boot_prepare_rsx_dry_run() { return fail==7 ? -1 : 0; }
 static int rsx_backend_init(unsigned,unsigned,const char*) { stage=3; return fail==3 ? -1 : 0; }
 static int rsx_d3d12_backend_test_frames(unsigned n) { assert(n==3); stage=4; return fail==4 ? -1 : 0; }
-static int cellAudioHardwareDryRun() { stage=5; return fail==5 ? -1 : 0; }
+static int cellAudioHardwareDryRun() { ++audio_calls; stage=5; return fail==5 ? -1 : 0; }
 static DWORD XInputGetState(DWORD i,XINPUT_STATE*) { stage=6; return fail==6 || i!=0 ? 1167 : 0; }
 static int dry_run()
 ''' + body + r'''
 int main() {
-    for(fail=1;fail<=6;++fail) {
-        stage=successes=0;
+    for(fail=1;fail<=7;++fail) {
+        stage=successes=audio_calls=0;
         assert(dry_run()!=0);
-        assert(stage==fail && successes==0);
+        assert(stage==(fail<=2 ? fail : 6) && successes==0);
+        assert(audio_calls==(fail<=2 ? 0 : 1));
     }
     fail=0; stage=successes=0;
     assert(dry_run()==0 && stage==6 && successes==1);
-    std::puts("PASS actual hardware dry-run branch: commit/cellFs/RSX init/Present/audio/pad failure gates and success");
+    std::puts("PASS actual hardware dry-run branch: commit/cellFs/RSX failure still reaches audio/pad, and overall result fails closed");
 }
 ''')
 
