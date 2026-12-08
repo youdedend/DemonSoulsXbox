@@ -57,5 +57,6 @@ int main() {
 ''')
 # Logging occurs before the fast path; fatal diagnostics are UWP-only.
 assert hle.index('xbox_hle_milestone(nid);') < hle.index('if (const hle_fast_fn f = hle_fast(nid))')
-assert '[ppu] executing entry OPD=' in loader
+entry = loader.split('extern "C" int ppu_run(', 1)[1]
+assert entry.index('ppu_resv_register(&ctx);') < entry.index('[ppu] executing entry OPD=') < entry.index('    fn(&ctx);')
 print('real static-PPU entry and fast-HLE instrumentation ordering PASS')

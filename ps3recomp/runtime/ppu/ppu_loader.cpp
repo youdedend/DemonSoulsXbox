@@ -4196,8 +4196,6 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     ppu_fn fn = ppu_lookup(code);
     if (!fn) { ds_boot_log_c("[boot] ERROR PPU entry code=0x%08X not registered; lifted_functions=%llu", code, (unsigned long long)function_table_count); fprintf(stderr, "[ppu] entry code 0x%08X not registered\n", code); return -1; }
 
-    ds_boot_log_c("[ppu] executing entry OPD=0x%08X code=0x%08X toc=0x%08X lifted_functions=%llu",
-                  entry_opd, code, toc, (unsigned long long)function_table_count);
     ppu_context ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.gpr[1] = stack_top;   /* stack pointer */
@@ -4344,6 +4342,8 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, (uint32_t)ctx.gpr[1]);
     g_active_ctx = &ctx;
     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
+    ds_boot_log_c("[ppu] executing entry OPD=0x%08X code=0x%08X toc=0x%08X lifted_functions=%llu",
+                  entry_opd, code, toc, (unsigned long long)function_table_count);
     fn(&ctx);
     while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
     return 0;
