@@ -149,6 +149,7 @@ private:
     xbox::ui::UiModel       m_ui;
     xbox::ui::InputRouter   m_input;
     std::unique_ptr<xbox::ui::D3D12Overlay> m_overlay;
+    bool                    m_backendReady{ false };
     std::string             m_lastOverlayErr;
     std::string             m_adapter;      /* DXGI adapter the overlay runs on */
     std::string             m_localRoot;    /* LocalState path, for the scan */

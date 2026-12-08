@@ -23,6 +23,8 @@ namespace xbox::ui {
 
 class D3D12Overlay {
 public:
+    using LogCallback = void (*)(const char* message);
+
     D3D12Overlay();
     ~D3D12Overlay();
     D3D12Overlay(const D3D12Overlay&) = delete;
@@ -32,7 +34,8 @@ public:
      * headers. Returns false and fills `error` with the failing step and its
      * HRESULT. The objects are referenced, not owned. */
     bool Init(void* d3d12Device, void* commandQueue, void* swapChain,
-              std::wstring const& assetDirectory, std::string& error);
+              std::wstring const& assetDirectory, std::string& error,
+              LogCallback logCallback = nullptr);
 
     bool Ready() const;
 

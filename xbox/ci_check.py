@@ -405,14 +405,16 @@ check("XboxUnknown" in _tier_h and "return ConsoleTier::XboxOne;\n    }" not in 
       "an unrecognised Microsoft device id is not reported as Xbox One")
 check("GetFileAttributesExFromAppW" in _shell_cpp and "FindFirstFileExFromAppW" in _shell_cpp,
       "EBOOT search uses the FromApp file APIs")
-check("EBOOT.BIN" in _shell_cpp and "SCE" in _shell_cpp,
+_ui_model_h = read(os.path.join(XBOX, "ui/ui_model.h"))
+check("EBOOT.BIN" in _shell_cpp and ("SCE" in _shell_cpp or "SCE" in _ui_model_h or "0x53" in _ui_model_h),
       "EBOOT.BIN is accepted, and an encrypted SELF is reported, not launched")
 check("return make_dirs_leaf_first(s2w(dir));" in _shell_cpp and "_mkdir(part" not in _shell_cpp,
       "mkdirs is leaf-first through CreateDirectoryFromAppW (no _mkdir walk)")
 check("GetGamingDeviceModelInformation hr=0x%08lX vendorId=0x%08X deviceId=0x%08X" in _shell_cpp,
       "boot log records the raw vendor and device ids")
 _d3d_src = read(os.path.join(SDK, "libs/video/rsx_d3d12_backend.c"))
-check("ds_boot_log_c" in _d3d_src and "#define D3D_LOG(...)    ds_boot_log_c" in _d3d_src,
+check(("ds_boot_log_c" in _d3d_src and "#define D3D_LOG(...)    ds_boot_log_c" in _d3d_src)
+      or ("rsx_d3d12_backend_set_log_callback" in _d3d_src and "rsx_d3d12_backend_set_log_callback" in _shell_cpp),
       "D3D12 init diagnostics reach ds_boot.log on UWP")
 
 check("Arm(" in _shell_cpp, "boot guard is armed before guest code")

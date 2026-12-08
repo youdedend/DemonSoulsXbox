@@ -278,6 +278,7 @@ struct D3D12Overlay::Impl {
 
     std::string adapter;
     bool ready = false;
+    D3D12Overlay::LogCallback logCallback = nullptr;
 
     /* Focus ring: eased from its previous rectangle to the focused one. */
     Rect ringRect{ 0, 0, 0, 0 };
@@ -310,6 +311,14 @@ struct D3D12Overlay::Impl {
 
 namespace {
 
+void LogOverlayStep(D3D12Overlay::Impl& I, const char* step, HRESULT hr) {
+    if (!I.logCallback) return;
+    char message[256];
+    std::snprintf(message, sizeof message, "%s %s (0x%08lX)", step,
+                  FAILED(hr) ? "failed" : "succeeded", (unsigned long)hr);
+    I.logCallback(message);
+}
+
 /* Gate A requires the first presented frame before package assets are read.
  * DrawFrame calls this only after its first successful Present; cached fallback
  * text formats are then dropped so Cinzel/Source Sans 3 take effect next frame. */
@@ -318,10 +327,15 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
     I.assetsLoaded = true;
 
     PackageFontLoader* loader = new (std::nothrow) PackageFontLoader();
-    if (loader) {
+    if (!loader) {
+        LogOverlayStep(I, "new PackageFontLoader", E_OUTOFMEMORY);
+    } else {
         I.fontLoader = Com<IDWriteFontCollectionLoader>::Borrow(loader);
         loader->Release();
-        if (I.fontLoader && SUCCEEDED(I.dwrite->RegisterFontCollectionLoader(I.fontLoader.get()))) {
+        HRESULT const registerHr = I.fontLoader
+            ? I.dwrite->RegisterFontCollectionLoader(I.fontLoader.get()) : E_OUTOFMEMORY;
+        if (FAILED(registerHr)) LogOverlayStep(I, "IDWriteFactory::RegisterFontCollectionLoader", registerHr);
+        if (SUCCEEDED(registerHr)) {
             I.fontLoaderRegistered = true;
             auto loadFont = [&](wchar_t const* file, Com<IDWriteFontCollection>& collection) -> HRESULT {
                 const std::wstring path = AssetPath(I.assetDirectory, file);
@@ -329,7 +343,11 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
                         (UINT32)((path.size() + 1) * sizeof(wchar_t)), collection.put());
             };
             HRESULT fontHr = loadFont(L"fonts\\Cinzel-VF.ttf", I.displayFonts);
-            if (SUCCEEDED(fontHr)) fontHr = loadFont(L"fonts\\SourceSans3-VF.ttf", I.bodyFonts);
+            if (FAILED(fontHr)) LogOverlayStep(I, "CreateCustomFontCollection(Cinzel)", fontHr);
+            if (SUCCEEDED(fontHr)) {
+                fontHr = loadFont(L"fonts\\SourceSans3-VF.ttf", I.bodyFonts);
+                if (FAILED(fontHr)) LogOverlayStep(I, "CreateCustomFontCollection(Source Sans 3)", fontHr);
+            }
             if (FAILED(fontHr)) {
                 /* Georgia and Segoe UI are the documented system fallbacks. */
                 I.displayFonts.Reset();
@@ -340,19 +358,43 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
 
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(I.wic.put()));
+    if (FAILED(hr)) LogOverlayStep(I, "CoCreateInstance(CLSID_WICImagingFactory)", hr);
     if (SUCCEEDED(hr)) {
         const char* iconNames[] = { "xbox_a", "xbox_b", "xbox_x", "xbox_y", "xbox_lb", "xbox_rb", "xbox_dpad", "xbox_view", "xbox_menu" };
         for (const char* name : iconNames) {
             const std::wstring wideName = ToWide(name);
             const std::wstring path = AssetPath(I.assetDirectory, (L"icons\\" + wideName + L".png").c_str());
             Com<IWICBitmapDecoder> decoder; Com<IWICBitmapFrameDecode> frame; Com<IWICFormatConverter> converter;
+            char iconStep[128];
             hr = I.wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, decoder.put());
-            if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.put());
-            if (SUCCEEDED(hr)) hr = I.wic->CreateFormatConverter(converter.put());
-            if (SUCCEEDED(hr)) hr = converter->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
+            if (FAILED(hr)) {
+                std::snprintf(iconStep, sizeof iconStep, "IWICImagingFactory::CreateDecoderFromFilename(%s)", name);
+                LogOverlayStep(I, iconStep, hr);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = decoder->GetFrame(0, frame.put());
+                if (FAILED(hr)) {
+                    std::snprintf(iconStep, sizeof iconStep, "IWICBitmapDecoder::GetFrame(%s)", name);
+                    LogOverlayStep(I, iconStep, hr);
+                }
+            }
+            if (SUCCEEDED(hr)) {
+                hr = I.wic->CreateFormatConverter(converter.put());
+                if (FAILED(hr)) LogOverlayStep(I, "IWICImagingFactory::CreateFormatConverter", hr);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = converter->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
                     WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+                if (FAILED(hr)) LogOverlayStep(I, "IWICFormatConverter::Initialize(PBGRA)", hr);
+            }
             Com<ID2D1Bitmap1> bitmap;
-            if (SUCCEEDED(hr)) hr = I.d2d->CreateBitmapFromWicBitmap(converter.get(), nullptr, bitmap.put());
+            if (SUCCEEDED(hr)) {
+                hr = I.d2d->CreateBitmapFromWicBitmap(converter.get(), nullptr, bitmap.put());
+                if (FAILED(hr)) {
+                    std::snprintf(iconStep, sizeof iconStep, "ID2D1DeviceContext::CreateBitmapFromWicBitmap(%s)", name);
+                    LogOverlayStep(I, iconStep, hr);
+                }
+            }
             if (SUCCEEDED(hr)) I.icons[name] = bitmap;
         }
     }
@@ -861,14 +903,21 @@ D3D12Overlay::D3D12Overlay() : p_(new Impl) {}
 D3D12Overlay::~D3D12Overlay() { Shutdown(); }
 
 bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
-                        std::wstring const& assetDirectory, std::string& error) {
+                        std::wstring const& assetDirectory, std::string& error,
+                        LogCallback logCallback) {
     Impl& I = *p_;
     Shutdown();
+    I.logCallback = logCallback;
     error.clear();
     HRESULT hr = S_OK;
 
     if (!d3d12Device || !commandQueue || !swapChain) {
-        error = "backend device, queue or swap chain is missing";
+        hr = E_POINTER;
+        LogOverlayStep(I, "D3D12Overlay::Init(backend device/queue/swap chain)", hr);
+        char b[160];
+        std::snprintf(b, sizeof b, "backend device, queue or swap chain is missing (0x%08lX)",
+                      (unsigned long)hr);
+        error = b;
         return false;
     }
     I.assetDirectory = assetDirectory;
@@ -880,29 +929,37 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
     IUnknown* queues[1] = { I.queue.get() };
     hr = D3D11On12CreateDevice(I.device.get(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
                                queues, 1, 0, I.d3d11.put(), I.ctx11.put(), nullptr);
+    LogOverlayStep(I, "D3D11On12CreateDevice", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "D3D11On12CreateDevice failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     hr = I.d3d11.As(I.d3d11on12);
+    LogOverlayStep(I, "ID3D11Device::As(ID3D11On12Device)", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "ID3D11On12Device query failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
 
     /* 2. Direct2D device and context over the DXGI device. */
     D2D1_FACTORY_OPTIONS opts{};
     hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts,
                            reinterpret_cast<void**>(I.d2dFactory.put()));
+    LogOverlayStep(I, "D2D1CreateFactory(ID2D1Factory1)", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "D2D1CreateFactory failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     Com<IDXGIDevice> dxgi;
     hr = I.d3d11.As(dxgi);
+    LogOverlayStep(I, "ID3D11Device::As(IDXGIDevice)", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "IDXGIDevice query failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     hr = I.d2dFactory->CreateDevice(dxgi.get(), I.d2dDevice.put());
+    LogOverlayStep(I, "ID2D1Factory1::CreateDevice", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "ID2D1Factory1::CreateDevice failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     hr = I.d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, I.d2d.put());
+    LogOverlayStep(I, "ID2D1Device::CreateDeviceContext", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateDeviceContext failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
 
     /* 3. DirectWrite with packaged display/body font collections. */
     hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                              reinterpret_cast<IUnknown**>(I.dwrite.put()));
+    LogOverlayStep(I, "DWriteCreateFactory(IDWriteFactory)", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "DWriteCreateFactory failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     /* 4. Brushes and gradients, created once. */
     hr = I.d2d->CreateSolidColorBrush(Col(Rgba8{ 255, 255, 255, 255 }), I.brush.put());
+    LogOverlayStep(I, "ID2D1DeviceContext::CreateSolidColorBrush", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateSolidColorBrush failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
 
     const ThemeTokens& th = Tokens();
@@ -913,10 +970,13 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
         };
         Com<ID2D1GradientStopCollection> coll;
         hr = I.d2d->CreateGradientStopCollection(stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, coll.put());
-        if (SUCCEEDED(hr))
+        LogOverlayStep(I, "ID2D1DeviceContext::CreateGradientStopCollection(fog)", hr);
+        if (SUCCEEDED(hr)) {
             hr = I.d2d->CreateRadialGradientBrush(
                 D2D1::RadialGradientBrushProperties(D2D1::Point2F(1300.0f, 360.0f), D2D1::Point2F(0, 0), 1100.0f, 760.0f),
                 coll.get(), I.fog.put());
+            LogOverlayStep(I, "ID2D1DeviceContext::CreateRadialGradientBrush(fog)", hr);
+        }
         if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "fog gradient failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     }
     {
@@ -927,10 +987,13 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
         };
         Com<ID2D1GradientStopCollection> coll;
         hr = I.d2d->CreateGradientStopCollection(stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, coll.put());
-        if (SUCCEEDED(hr))
+        LogOverlayStep(I, "ID2D1DeviceContext::CreateGradientStopCollection(vignette)", hr);
+        if (SUCCEEDED(hr)) {
             hr = I.d2d->CreateRadialGradientBrush(
                 D2D1::RadialGradientBrushProperties(D2D1::Point2F(960.0f, 540.0f), D2D1::Point2F(0, 0), 1150.0f, 700.0f),
                 coll.get(), I.vignette.put());
+            LogOverlayStep(I, "ID2D1DeviceContext::CreateRadialGradientBrush(vignette)", hr);
+        }
         if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "vignette gradient failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     }
 
@@ -1016,7 +1079,13 @@ void D3D12Overlay::Shutdown() {
 bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     Impl& I = *p_;
     error.clear();
-    if (!I.ready) { error = "overlay not initialised"; return false; }
+    if (!I.ready) {
+        HRESULT const notReady = E_UNEXPECTED;
+        LogOverlayStep(I, "D3D12Overlay::DrawFrame(not initialized)", notReady);
+        char b[96]; std::snprintf(b, sizeof b, "overlay not initialised (0x%08lX)", (unsigned long)notReady);
+        error = b;
+        return false;
+    }
 
     /* Viewport rows, so the model clamps scrolling to what is on screen. */
     m.SetViewport(Tab::Guide, kGuideRows);
@@ -1025,7 +1094,10 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
 
     DXGI_SWAP_CHAIN_DESC1 sd{};
     HRESULT hr = I.swap->GetDesc1(&sd);
-    if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "GetDesc1 failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
+    if (FAILED(hr)) {
+        LogOverlayStep(I, "IDXGISwapChain3::GetDesc1", hr);
+        char b[128]; std::snprintf(b, sizeof b, "GetDesc1 failed (0x%08lX)", (unsigned long)hr); error = b; return false;
+    }
 
     /* Build or rebuild the wrapped back buffers when the size changes. */
     if (I.targetW != sd.Width || I.targetH != sd.Height || I.bitmaps.size() != sd.BufferCount) {
@@ -1033,7 +1105,11 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
         for (UINT i = 0; i < sd.BufferCount; i++) {
             Com<ID3D12Resource> buf;
             hr = I.swap->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(buf.put()));
-            if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "GetBuffer(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false; }
+            if (FAILED(hr)) {
+                char step[96]; std::snprintf(step, sizeof step, "IDXGISwapChain3::GetBuffer(%u)", i);
+                LogOverlayStep(I, step, hr);
+                char b[128]; std::snprintf(b, sizeof b, "GetBuffer(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false;
+            }
 
             D3D11_RESOURCE_FLAGS fl{};
             fl.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -1041,11 +1117,19 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
             hr = I.d3d11on12->CreateWrappedResource(buf.get(), &fl, D3D12_RESOURCE_STATE_PRESENT,
                                                     D3D12_RESOURCE_STATE_PRESENT, __uuidof(ID3D11Resource),
                                                     reinterpret_cast<void**>(wrap.put()));
-            if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateWrappedResource(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false; }
+            if (FAILED(hr)) {
+                char step[112]; std::snprintf(step, sizeof step, "ID3D11On12Device::CreateWrappedResource(%u)", i);
+                LogOverlayStep(I, step, hr);
+                char b[128]; std::snprintf(b, sizeof b, "CreateWrappedResource(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false;
+            }
 
             Com<IDXGISurface> surf;
             hr = wrap.As(surf);
-            if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "IDXGISurface query(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false; }
+            if (FAILED(hr)) {
+                char step[96]; std::snprintf(step, sizeof step, "ID3D11Resource::As(IDXGISurface, %u)", i);
+                LogOverlayStep(I, step, hr);
+                char b[128]; std::snprintf(b, sizeof b, "IDXGISurface query(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false;
+            }
 
             D2D1_BITMAP_PROPERTIES1 bp{};
             bp.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
@@ -1054,6 +1138,9 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
             bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
             Com<ID2D1Bitmap1> bmp;
             hr = I.d2d->CreateBitmapFromDxgiSurface(surf.get(), &bp, bmp.put());
+            char bitmapStep[96];
+            std::snprintf(bitmapStep, sizeof bitmapStep, "ID2D1DeviceContext::CreateBitmapFromDxgiSurface(%u)", i);
+            LogOverlayStep(I, bitmapStep, hr);
             if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateBitmapFromDxgiSurface(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false; }
 
             I.wrapped.push_back(wrap);
@@ -1064,7 +1151,14 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     }
 
     const UINT idx = I.swap->GetCurrentBackBufferIndex();
-    if (idx >= I.bitmaps.size()) { error = "back buffer index out of range"; return false; }
+    if (idx >= I.bitmaps.size()) {
+        HRESULT const bounds = E_BOUNDS;
+        LogOverlayStep(I, "IDXGISwapChain3::GetCurrentBackBufferIndex", bounds);
+        char b[128]; std::snprintf(b, sizeof b, "back buffer index %u out of range (0x%08lX)",
+                                   idx, (unsigned long)bounds);
+        error = b;
+        return false;
+    }
 
     ID3D11Resource* res = I.wrapped[idx].get();
     I.d3d11on12->AcquireWrappedResources(&res, 1);
@@ -1097,10 +1191,16 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     I.d2d->SetTarget(nullptr);
     I.d3d11on12->ReleaseWrappedResources(&res, 1);
     I.ctx11->Flush();
-    if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "D2D EndDraw failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
+    if (FAILED(hr)) {
+        LogOverlayStep(I, "ID2D1DeviceContext::EndDraw", hr);
+        char b[128]; std::snprintf(b, sizeof b, "D2D EndDraw failed (0x%08lX)", (unsigned long)hr); error = b; return false;
+    }
 
     hr = I.swap->Present(1, 0);
-    if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "Present failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
+    if (FAILED(hr)) {
+        LogOverlayStep(I, "IDXGISwapChain3::Present", hr);
+        char b[128]; std::snprintf(b, sizeof b, "Present failed (0x%08lX)", (unsigned long)hr); error = b; return false;
+    }
     if (!I.assetsLoaded) LoadPackageAssets(I); /* Frame 1 is visible before disk asset access. */
     return true;
 }
@@ -1118,7 +1218,9 @@ struct D3D12Overlay::Impl {
 D3D12Overlay::D3D12Overlay() : p_(new Impl) {}
 D3D12Overlay::~D3D12Overlay() = default;
 
-bool D3D12Overlay::Init(void*, void*, void*, std::wstring const&, std::string& error) {
+bool D3D12Overlay::Init(void*, void*, void*, std::wstring const&, std::string& error,
+                        LogCallback logCallback) {
+    (void)logCallback;
     error = "the D3D12 setup overlay is Windows-only";
     return false;
 }

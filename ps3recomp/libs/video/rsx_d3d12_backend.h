@@ -47,6 +47,10 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title);
  * (Declared with void* so this header does not pull in <windows.h>.) */
 void rsx_d3d12_backend_set_core_window(void* core_window);
 
+/* Optional diagnostic sink. When set, all D3D12 backend log lines are sent
+ * directly to the caller (the Xbox shell routes them to ds_boot.log). */
+void rsx_d3d12_backend_set_log_callback(void (*callback)(const char*));
+
 /* UWP only: the backend's D3D12 device, command queue and swap chain, for the
  * setup overlay (xbox/ui/ui_d3d12.cpp). The overlay presents only before the
  * guest starts; the shell calls its Shutdown() before ds_boot_main, so the

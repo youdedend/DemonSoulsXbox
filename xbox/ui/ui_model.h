@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -160,15 +161,58 @@ inline RootVerdict RootVerdictFromError(uint32_t win32Error) {
     }
 }
 
-enum class EbootVerdict { ValidElf, EncryptedSelf, Unknown };
+constexpr size_t kEbootHeaderBytes = 64; /* sizeof(Elf64_Ehdr) */
+using EbootHeader = std::array<uint8_t, kEbootHeaderBytes>;
 
-/* The first four bytes decide the format. 7F 45 4C 46 is an ELF the PPU
- * loader can run. 53 43 45 00 ("SCE" + NUL) is an encrypted SELF that has to
- * be decrypted first. Anything else is not a game image. */
-inline EbootVerdict ClassifyMagic(const uint8_t m[4]) {
-    if (m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F') return EbootVerdict::ValidElf;
-    if (m[0] == 'S' && m[1] == 'C' && m[2] == 'E' && m[3] == 0x00) return EbootVerdict::EncryptedSelf;
-    return EbootVerdict::Unknown;
+enum class EbootVerdict { ValidElf, EncryptedSelf, NonPs3Elf, Unknown };
+
+inline bool HasElfMagic(EbootHeader const& header, size_t bytesRead) {
+    return bytesRead >= 4 && header[0] == 0x7F && header[1] == 'E' &&
+           header[2] == 'L' && header[3] == 'F';
+}
+
+inline uint16_t EbootMachine(EbootHeader const& header, size_t bytesRead) {
+    if (bytesRead < 20) return 0;
+    if (header[5] == 1 /* ELFDATA2LSB */)
+        return static_cast<uint16_t>(header[18] | (static_cast<uint16_t>(header[19]) << 8));
+    if (header[5] == 2 /* ELFDATA2MSB */)
+        return static_cast<uint16_t>((static_cast<uint16_t>(header[18]) << 8) | header[19]);
+    return 0;
+}
+
+inline bool IsNonPs3X8664Elf(EbootHeader const& header, size_t bytesRead) {
+    return HasElfMagic(header, bytesRead) && bytesRead >= 20 &&
+           header[4] == 2 /* ELFCLASS64 */ && header[5] == 1 /* ELFDATA2LSB */ &&
+           EbootMachine(header, bytesRead) == 62 /* EM_X86_64 */;
+}
+
+inline uint16_t EbootBigEndian16(EbootHeader const& header, size_t offset) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(header[offset]) << 8) | header[offset + 1]);
+}
+
+inline uint32_t EbootBigEndian32(EbootHeader const& header, size_t offset) {
+    return (static_cast<uint32_t>(header[offset]) << 24) |
+           (static_cast<uint32_t>(header[offset + 1]) << 16) |
+           (static_cast<uint32_t>(header[offset + 2]) << 8) |
+            static_cast<uint32_t>(header[offset + 3]);
+}
+
+/* A launchable image must contain a complete ELF64 header with current ELF
+ * version, big-endian encoding, and EM_PPC64. ELF magic alone is insufficient:
+ * PS4 EBOOT.elf files are commonly little-endian x86_64. */
+inline EbootVerdict ClassifyEbootHeader(EbootHeader const& header, size_t bytesRead) {
+    if (bytesRead < 4) return EbootVerdict::Unknown;
+    if (header[0] == 'S' && header[1] == 'C' && header[2] == 'E' && header[3] == 0x00)
+        return EbootVerdict::EncryptedSelf;
+    if (!HasElfMagic(header, bytesRead)) return EbootVerdict::Unknown;
+    if (bytesRead < kEbootHeaderBytes) return EbootVerdict::NonPs3Elf;
+
+    const bool isPpc64Elf = header[4] == 2 /* ELFCLASS64 */ &&
+        header[5] == 2 /* ELFDATA2MSB */ && header[6] == 1 /* EI_VERSION */ &&
+        EbootMachine(header, bytesRead) == 21 /* EM_PPC64 */ &&
+        EbootBigEndian32(header, 20) == 1 /* e_version == EV_CURRENT */ &&
+        EbootBigEndian16(header, 52) == kEbootHeaderBytes /* e_ehsize */;
+    return isPpc64Elf ? EbootVerdict::ValidElf : EbootVerdict::NonPs3Elf;
 }
 
 struct RootProbe {
@@ -181,7 +225,8 @@ struct RootProbe {
 struct EbootCandidate {
     std::string  path;
     uint64_t     size = 0;
-    uint8_t      magic[4] = { 0, 0, 0, 0 };
+    EbootHeader  header{};
+    size_t       headerBytes = 0;
     EbootVerdict verdict = EbootVerdict::Unknown;
 };
 
@@ -324,9 +369,9 @@ inline std::vector<SettingRow> BuildSettingsRows(PortSettings const& s, uint32_t
     };
 }
 
-/* Picks the status from the candidates. An ELF always beats a SELF, so a
- * decrypted EBOOT.elf next to an encrypted EBOOT.BIN launches. Only when no
- * ELF exists is the encrypted image reported (ENCRYPTED, not NOT FOUND). */
+/* Picks the status from candidates. Only a validated ELF64 big-endian PPC64
+ * image can launch; a PS4/x86_64 or otherwise mismatched ELF is ignored. A valid
+ * decrypted EBOOT.elf beats an encrypted SELF; otherwise the SELF is reported. */
 inline void ClassifyScan(ScanResult& s) {
     s.status = GameStatus::NotFound;
     s.readyPath.clear();
@@ -456,10 +501,15 @@ inline std::vector<Row> BuildScannerRows(ScanResult const& s) {
         case EbootVerdict::EncryptedSelf:
             rows.push_back({ Tone::Warn, "    ENCRYPTED SELF magic 53 43 45 00 (decrypt to EBOOT.elf)" });
             break;
+        case EbootVerdict::NonPs3Elf:
+            rows.push_back({ Tone::Bad, IsNonPs3X8664Elf(c.header, c.headerBytes)
+                ? "    IGNORED: non-PS3 x86_64 ELF (requires ELF64 big-endian PPC64)"
+                : "    IGNORED: non-PS3 ELF (requires ELF64 big-endian PPC64)" });
+            break;
         case EbootVerdict::Unknown: {
             char hex[64];
             std::snprintf(hex, sizeof hex, "    UNKNOWN FORMAT magic %02X %02X %02X %02X",
-                          c.magic[0], c.magic[1], c.magic[2], c.magic[3]);
+                          c.header[0], c.header[1], c.header[2], c.header[3]);
             rows.push_back({ Tone::Muted, hex });
             break;
         }

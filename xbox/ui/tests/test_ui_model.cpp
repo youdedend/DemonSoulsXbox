@@ -25,17 +25,47 @@ static int checks = 0;
         }                                                                   \
     } while (0)
 
-static EbootCandidate Cand(std::string path, uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint64_t size = 1234) {
+static EbootHeader Ppc64ElfHeader() {
+    EbootHeader h{};
+    h[0] = 0x7F; h[1] = 'E'; h[2] = 'L'; h[3] = 'F';
+    h[4] = 2;  // ELFCLASS64
+    h[5] = 2;  // ELFDATA2MSB
+    h[6] = 1;  // EV_CURRENT
+    h[18] = 0; h[19] = 21;  // EM_PPC64, big-endian
+    h[23] = 1;  // e_version = EV_CURRENT
+    h[53] = 64; // e_ehsize = sizeof(Elf64_Ehdr)
+    return h;
+}
+
+static EbootCandidate Candidate(std::string path, EbootHeader header,
+                                size_t headerBytes = kEbootHeaderBytes, uint64_t size = 1234) {
     EbootCandidate e;
     e.path = std::move(path);
     e.size = size;
-    e.magic[0] = a; e.magic[1] = b; e.magic[2] = c; e.magic[3] = d;
-    e.verdict = ClassifyMagic(e.magic);
+    e.header = header;
+    e.headerBytes = headerBytes;
+    e.verdict = ClassifyEbootHeader(e.header, e.headerBytes);
     return e;
 }
 
-static EbootCandidate Elf(std::string p)  { return Cand(std::move(p), 0x7F, 'E', 'L', 'F'); }
-static EbootCandidate Self(std::string p) { return Cand(std::move(p), 'S', 'C', 'E', 0x00); }
+static EbootCandidate Elf(std::string p) {
+    return Candidate(std::move(p), Ppc64ElfHeader());
+}
+static EbootCandidate Ps4X8664Elf(std::string p) {
+    EbootHeader h{};
+    h[0] = 0x7F; h[1] = 'E'; h[2] = 'L'; h[3] = 'F';
+    h[4] = 2; h[5] = 1; h[6] = 1;  // ELF64, little-endian
+    h[18] = 0x3E; h[19] = 0;         // EM_X86_64 (62), little-endian
+    return Candidate(std::move(p), h);
+}
+static EbootCandidate Self(std::string p) {
+    EbootHeader h{};
+    h[0] = 'S'; h[1] = 'C'; h[2] = 'E'; h[3] = 0;
+    return Candidate(std::move(p), h, 4);
+}
+static EbootCandidate Unknown(std::string p) {
+    return Candidate(std::move(p), EbootHeader{}, 4);
+}
 
 /* ---------------------------------------------------------- tab state */
 static void TestTabs() {
@@ -225,12 +255,63 @@ static void TestInputRouter() {
 /* ------------------------------------------------- EBOOT classification */
 static void TestEbootClassification() {
     std::printf("EBOOT classification:\n");
-    const uint8_t elf[4] = { 0x7F, 0x45, 0x4C, 0x46 };
-    const uint8_t self[4] = { 0x53, 0x43, 0x45, 0x00 };
-    const uint8_t junk[4] = { 0x00, 0x00, 0x00, 0x00 };
-    CHECK(ClassifyMagic(elf) == EbootVerdict::ValidElf, "7F 45 4C 46 is a valid ELF");
-    CHECK(ClassifyMagic(self) == EbootVerdict::EncryptedSelf, "53 43 45 00 is an encrypted SELF");
-    CHECK(ClassifyMagic(junk) == EbootVerdict::Unknown, "other bytes are unknown");
+    EbootHeader ppc64 = Ppc64ElfHeader();
+    CHECK(ClassifyEbootHeader(ppc64, kEbootHeaderBytes) == EbootVerdict::ValidElf,
+          "only a complete ELF64 big-endian EM_PPC64 header is launchable");
+    EbootHeader self{}; self[0] = 'S'; self[1] = 'C'; self[2] = 'E'; self[3] = 0;
+    CHECK(ClassifyEbootHeader(self, 4) == EbootVerdict::EncryptedSelf,
+          "53 43 45 00 remains an encrypted SELF");
+    CHECK(ClassifyEbootHeader(EbootHeader{}, 4) == EbootVerdict::Unknown,
+          "other four-byte prefixes are unknown");
+    CHECK(ClassifyEbootHeader(ppc64, 19) == EbootVerdict::NonPs3Elf,
+          "a truncated ELF header cannot be launched");
+    CHECK(ClassifyEbootHeader(ppc64, kEbootHeaderBytes - 1) == EbootVerdict::NonPs3Elf,
+          "a 63-byte partial ELF64 header cannot be launched");
+    EbootHeader badVersion = ppc64;
+    badVersion[23] = 2;
+    CHECK(ClassifyEbootHeader(badVersion, kEbootHeaderBytes) == EbootVerdict::NonPs3Elf,
+          "an ELF header with a non-current e_version is rejected");
+    EbootHeader badHeaderSize = ppc64;
+    badHeaderSize[53] = 20;
+    CHECK(ClassifyEbootHeader(badHeaderSize, kEbootHeaderBytes) == EbootVerdict::NonPs3Elf,
+          "an ELF64 header with the wrong e_ehsize is rejected");
+
+    EbootHeader ps4{};
+    ps4[0] = 0x7F; ps4[1] = 'E'; ps4[2] = 'L'; ps4[3] = 'F';
+    ps4[4] = 2; ps4[5] = 1; ps4[6] = 1;
+    ps4[18] = 0x3E; ps4[19] = 0;
+    ps4[20] = 1; // e_version = EV_CURRENT, little-endian
+    ps4[52] = 64; // e_ehsize = sizeof(Elf64_Ehdr), little-endian
+    CHECK(EbootMachine(ps4, kEbootHeaderBytes) == 62,
+          "ELF e_machine is decoded using the EI_DATA-selected little-endian byte order");
+    CHECK(ClassifyEbootHeader(ps4, kEbootHeaderBytes) == EbootVerdict::NonPs3Elf,
+          "PS4 ELF64 little-endian x86_64 is rejected");
+    CHECK(IsNonPs3X8664Elf(ps4, kEbootHeaderBytes),
+          "the scanner can identify x86_64 ELF for its explicit ignored log");
+
+    EbootHeader wrongEndian = ppc64;
+    wrongEndian[5] = 1;
+    CHECK(ClassifyEbootHeader(wrongEndian, kEbootHeaderBytes) == EbootVerdict::NonPs3Elf,
+          "little-endian PPC64 is rejected");
+    EbootHeader wrongMachine = ppc64;
+    wrongMachine[18] = 0; wrongMachine[19] = 62;
+    CHECK(ClassifyEbootHeader(wrongMachine, kEbootHeaderBytes) == EbootVerdict::NonPs3Elf,
+          "big-endian x86_64 machine id is rejected too");
+    EbootHeader wrongClass = ppc64;
+    wrongClass[4] = 1;
+    CHECK(ClassifyEbootHeader(wrongClass, kEbootHeaderBytes) == EbootVerdict::NonPs3Elf,
+          "ELFCLASS32 is rejected");
+
+    ScanResult ps4Only;
+    ps4Only.candidates = { Ps4X8664Elf("D:\\DevelopmentFiles\\CUSA01127\\EBOOT.elf") };
+    ClassifyScan(ps4Only);
+    CHECK(ps4Only.status == GameStatus::NotFound && ps4Only.readyPath.empty(),
+          "a PS4 x86_64 EBOOT never becomes a launchable READY image");
+    auto ps4Rows = BuildScannerRows(ps4Only);
+    bool x64Ignored = false;
+    for (auto const& row : ps4Rows)
+        if (row.text.find("IGNORED: non-PS3 x86_64 ELF") != std::string::npos) x64Ignored = true;
+    CHECK(x64Ignored, "scanner UI clearly marks a PS4 x86_64 ELF as ignored");
 
     ScanResult elfOnly;
     elfOnly.candidates = { Elf("D:\\DevelopmentFiles\\a\\PS3_GAME\\USRDIR\\EBOOT.elf") };
@@ -238,7 +319,8 @@ static void TestEbootClassification() {
     CHECK(elfOnly.status == GameStatus::Ready && !elfOnly.readyPath.empty(), "ELF alone is READY");
 
     ScanResult mixed;
-    mixed.candidates = { Self("E:\\a\\EBOOT.BIN"), Elf("E:\\b\\EBOOT.elf") };
+    mixed.candidates = { Ps4X8664Elf("D:\\CUSA01127\\EBOOT.elf"),
+                         Self("E:\\a\\EBOOT.BIN"), Elf("E:\\b\\EBOOT.elf") };
     ClassifyScan(mixed);
     CHECK(mixed.status == GameStatus::Ready && mixed.readyPath == "E:\\b\\EBOOT.elf",
           "a decrypted ELF beats an encrypted SELF in the same scan");
@@ -250,7 +332,7 @@ static void TestEbootClassification() {
           "SELF alone is ENCRYPTED with its path");
 
     ScanResult unknownOnly;
-    unknownOnly.candidates = { Cand("E:\\a\\EBOOT.BIN", 0, 0, 0, 0) };
+    unknownOnly.candidates = { Unknown("E:\\a\\EBOOT.BIN") };
     ClassifyScan(unknownOnly);
     CHECK(unknownOnly.status == GameStatus::NotFound, "an unrecognised image is NOT FOUND, not READY");
 
