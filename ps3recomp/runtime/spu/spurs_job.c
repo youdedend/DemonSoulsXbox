@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /* spurs_job.c — stage and enter a SPURS jobchain job the way Sony's jm2 does.
  *
  * A job binary is not an SPU ELF and not a policy module: it is a raw image
@@ -224,7 +225,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
-    if (!ls) return -1;
+    if (!ls) { ds_boot_log_c("[boot] ERROR SPU local-store allocation failed (256 KiB)"); return -1; }
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);

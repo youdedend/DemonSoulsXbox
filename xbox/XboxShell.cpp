@@ -34,6 +34,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
+#include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -338,34 +340,116 @@ bool exists(std::string const& p) {
     return _stat(p.c_str(), &st) == 0;
 }
 
+static void boot_abort_signal(int) {
+    static const char message[] = "[crash] CRT abort/SIGABRT requested; see ds_runtime.log for the assertion or missing symbol\r\n";
+    if (g_log != INVALID_HANDLE_VALUE) {
+        DWORD written;
+        WriteFile(g_log, message, sizeof message - 1, &written, nullptr);
+        FlushFileBuffers(g_log);
+    }
+}
+
+/* Emergency path: no g_log_mutex, std::string, guest memory, stack scan, or
+ * CRT stream flush (the fault may hold any of those locks). A 64 KiB stack
+ * guarantee on the guest thread leaves room even after stack overflow. */
+static volatile LONG g_crashLogging;
+static LONG boot_seh_filter(EXCEPTION_POINTERS* ep) {
+    if (InterlockedCompareExchange(&g_crashLogging, 1, 0) != 0)
+        return EXCEPTION_EXECUTE_HANDLER;
+    __try {
+        const CONTEXT* ctx = ep->ContextRecord;
+        const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
+        const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+        const uintptr_t rsp = static_cast<uintptr_t>(ctx->Rsp);
+        const bool inStack = rsp >= reinterpret_cast<uintptr_t>(tib->StackLimit) &&
+                             rsp < reinterpret_cast<uintptr_t>(tib->StackBase);
+        MEMORY_BASIC_INFORMATION mbi{};
+        const bool queried = VirtualQuery(reinterpret_cast<void*>(ctx->Rip), &mbi, sizeof mbi) != 0;
+        const uintptr_t base = queried ? reinterpret_cast<uintptr_t>(mbi.AllocationBase) : 0;
+        wchar_t module[MAX_PATH]{};
+        if (base && mbi.Type == MEM_IMAGE)
+            GetModuleFileNameW(reinterpret_cast<HMODULE>(base), module, MAX_PATH);
+        char line[1536];
+        const int n = snprintf(line, sizeof line,
+            "[crash] SEH code=0x%08lX fault=%p access=%p RIP=0x%llX RSP=0x%llX "
+            "stack=[%p,%p) rsp_in_bounds=%d module=%ls base=0x%llX offset=0x%llX\r\n",
+            rec->ExceptionCode, rec->ExceptionAddress,
+            rec->NumberParameters >= 2 ? reinterpret_cast<void*>(rec->ExceptionInformation[1]) : nullptr,
+            (unsigned long long)ctx->Rip, (unsigned long long)ctx->Rsp,
+            tib->StackLimit, tib->StackBase, inStack, module,
+            (unsigned long long)base, (unsigned long long)(base ? ctx->Rip - base : 0));
+        if (n > 0 && g_log != INVALID_HANDLE_VALUE) {
+            DWORD written;
+            WriteFile(g_log, line, (DWORD)std::min<int>(n, sizeof line - 1), &written, nullptr);
+            FlushFileBuffers(g_log);
+        }
+        /* No stack dereference, even if rsp_in_bounds is true. */
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        /* A fault in the logger must not recurse or erase the existing log. */
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 /* Redirect a CRT stream to a FromApp handle that remains readable while the
  * title is running. CRT freopen() opens with implementation-defined sharing;
  * Device Portal needs read/write/delete sharing to tail or download the log. */
+/* GUI/UWP stdout starts with _fileno == -2 (no console), not a usable
+ * _dup2 destination. Bootstrap the FILE first, then replace its descriptor
+ * with a FromApp append handle. Never close fd when it IS the destination. */
 bool redirect_runtime_log(std::string const& path, FILE* stream) {
     if (!stream || path.empty()) return false;
     const std::wstring wide = s2w(path);
     if (wide.empty()) return false;
-
+    int target = _fileno(stream);
+    bootlog("ds_boot: runtime redirect initial fileno=%d -> %s", target, path.c_str());
+    if (target < 0) {
+        FILE* reopened = nullptr;
+        const errno_t rc = _wfreopen_s(&reopened, wide.c_str(), L"a", stream);
+        if (rc != 0 || !reopened) {
+            unsigned long dos = 0; _get_doserrno(&dos);
+            bootlog("ds_boot: runtime _wfreopen_s failed errno=%d doserrno=%lu", (int)rc, dos);
+            return false;
+        }
+        target = _fileno(stream);
+    }
+    if (target < 0) {
+        bootlog("ds_boot: runtime _fileno still invalid (%d)", target);
+        return false;
+    }
     CREATEFILE2_EXTENDED_PARAMETERS params{};
     params.dwSize = sizeof(params);
     params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
-    HANDLE h = CreateFile2FromAppW(wide.c_str(), GENERIC_WRITE,
+    params.dwFileFlags = FILE_FLAG_WRITE_THROUGH;
+    HANDLE h = CreateFile2FromAppW(wide.c_str(), FILE_APPEND_DATA,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   CREATE_ALWAYS, &params);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
-    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_TEXT);
+                                   OPEN_ALWAYS, &params);
+    if (h == INVALID_HANDLE_VALUE) {
+        bootlog("ds_boot: runtime CreateFile2FromAppW failed win32=%lu", (unsigned long)GetLastError());
+        return false;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_APPEND | _O_TEXT);
     if (fd < 0) {
-        CloseHandle(h);  /* ownership transfers only when _open_osfhandle succeeds */
+        const int e = errno; unsigned long dos = 0; _get_doserrno(&dos);
+        CloseHandle(h);
+        bootlog("ds_boot: runtime _open_osfhandle failed errno=%d doserrno=%lu", e, dos);
         return false;
     }
     (void)fflush(stream);
-    const int target = _fileno(stream);
-    const bool ok = target >= 0 && _dup2(fd, target) == 0;
-    _close(fd);          /* target has its own duplicate after a successful _dup2 */
-    if (!ok) return false;
+    const int rc = fd == target ? 0 : _dup2(fd, target);
+    const int e = errno;
+    if (fd != target) _close(fd);
+    if (rc != 0) {
+        bootlog("ds_boot: runtime _dup2(%d,%d) failed errno=%d", fd, target, e);
+        return false;
+    }
     clearerr(stream);
-    return setvbuf(stream, nullptr, _IONBF, 0) == 0;
+    if (setvbuf(stream, nullptr, _IONBF, 0) != 0 ||
+        fprintf(stream, "[runtime] stream fd=%d attached\n", target) < 0 || fflush(stream) != 0) {
+        bootlog("ds_boot: runtime stream write/flush failed errno=%d", errno);
+        return false;
+    }
+    bootlog("ds_boot: runtime stream fd=%d attached and flushed", target);
+    return true;
 }
 
 /* A default: set only when the variable is not already set. */
@@ -1214,9 +1298,26 @@ void XboxShell::begin_launch(std::string const& eboot) {
 
     if (setup_filesystem_and_env(eboot) != 0) {
         bootlog("ds_boot: launch cancelled -- setup failed (see the lines above)");
+        m_ui.SetLaunchError("Guest setup failed. See ds_boot.log in LocalState for the exact step.");
         return;
     }
 
+    if (ds_boot_lifted_function_count() == 0) {
+        bootlog("ds_boot: ERROR this package has zero lifted PPU functions (ci_stub_recomp); cannot execute Demon's Souls");
+        m_ui.SetLaunchError("No lifted PPU game code. Rebuild with the generated RECOMP_DIR.");
+        return;
+    }
+
+    SetUnhandledExceptionFilter(boot_seh_filter);
+    m_bootPath = eboot;
+    m_bootDone = false;
+    m_bootThread = CreateThread(nullptr, 8 * 1024 * 1024, guest_thread_entry, this,
+                                STACK_SIZE_PARAM_IS_A_RESERVATION | CREATE_SUSPENDED, nullptr);
+    if (!m_bootThread) {
+        bootlog("ds_boot: ERROR CreateThread(8 MiB reserve) failed win32=%lu", (unsigned long)GetLastError());
+        m_ui.SetLaunchError("Could not create the guest thread. See ds_boot.log.");
+        return;
+    }
     /* The guest owns the swap chain from here. The overlay lets go first. */
     if (m_overlay) {
         m_overlay->Shutdown();
@@ -1232,36 +1333,49 @@ void XboxShell::begin_launch(std::string const& eboot) {
     }
 
     m_launched = true;
-    bootlog("ds_boot: starting ds_boot_main on a background thread");
+    bootlog("ds_boot: starting ds_boot_main on an 8 MiB reserved-stack thread");
+    if (ResumeThread(m_bootThread) == (DWORD)-1) {
+        bootlog("ds_boot: FATAL ResumeThread failed win32=%lu", (unsigned long)GetLastError());
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+}
 
-    /* Run the PC port's main on a background thread. It blocks in ppu_run
-     * until the guest exits; the UI thread (Run) pumps the CoreWindow
-     * dispatcher and the frame-clock thread (started inside ds_boot_main)
-     * presents. Exceptions are caught here: an unhandled one unwinds through
-     * the thread's entry point and terminates the process with no diagnosis,
-     * which on a Series S is a black screen and nothing else. */
-    m_bootThread = std::thread([this, eboot]() {
-        try {
-            char arg0[] = "DemonsSoulsRecomp";
-            std::string a1 = eboot;
-            char* argv[] = { arg0, a1.data(), nullptr };
-            m_bootRc = ds_boot_main(2, argv);
-            bootlog("ds_boot: ds_boot_main returned %d", m_bootRc.load());
-        } catch (winrt::hresult_error const& e) {
-            char msg[512];
-            WideCharToMultiByte(CP_ACP, 0, e.message().c_str(), -1, msg, sizeof msg, nullptr, nullptr);
-            bootlog("ds_boot: ds_boot_main threw hresult 0x%08X: %s",
-                    static_cast<unsigned>(e.code().value), msg);
-            m_bootRc = -1;
-        } catch (std::exception const& e) {
-            bootlog("ds_boot: ds_boot_main threw: %s", e.what());
-            m_bootRc = -1;
-        } catch (...) {
-            bootlog("ds_boot: ds_boot_main threw an unknown exception");
-            m_bootRc = -1;
-        }
-        m_bootDone = true;
-    });
+DWORD XboxShell::run_boot_thread() {
+    signal(SIGABRT, boot_abort_signal);
+    ULONG guarantee = 64 * 1024;
+    if (!SetThreadStackGuarantee(&guarantee))
+        bootlog("ds_boot: SetThreadStackGuarantee failed win32=%lu", (unsigned long)GetLastError());
+    try {
+        char arg0[] = "DemonsSoulsRecomp";
+        std::string a1 = m_bootPath;
+        char* argv[] = { arg0, a1.data(), nullptr };
+        m_bootRc = ds_boot_main(2, argv);
+        bootlog("ds_boot: ds_boot_main returned %d", m_bootRc.load());
+    } catch (winrt::hresult_error const& e) {
+        char msg[512];
+        WideCharToMultiByte(CP_ACP, 0, e.message().c_str(), -1, msg, sizeof msg, nullptr, nullptr);
+        bootlog("ds_boot: ds_boot_main threw hresult 0x%08X: %s",
+                static_cast<unsigned>(e.code().value), msg);
+        m_bootRc = -1;
+    } catch (std::exception const& e) {
+        bootlog("ds_boot: ds_boot_main threw: %s", e.what());
+        m_bootRc = -1;
+    } catch (...) {
+        bootlog("ds_boot: ds_boot_main threw an unknown exception");
+        m_bootRc = -1;
+    }
+    m_bootDone = true;
+    return static_cast<DWORD>(m_bootRc.load());
+}
+
+DWORD WINAPI XboxShell::guest_thread_entry(void* self) {
+    __try {
+        return static_cast<XboxShell*>(self)->run_boot_thread();
+    } __except (boot_seh_filter(GetExceptionInformation())) {
+        /* Do not unwind corrupted emulator/GPU state after a fatal fault. */
+        TerminateProcess(GetCurrentProcess(), GetExceptionCode());
+        return GetExceptionCode();
+    }
 }
 
 void XboxShell::Run() {
@@ -1457,10 +1571,11 @@ void XboxShell::Uninitialize() {
 
     /* If the guest never exits, do not block the shell teardown forever: the
      * app is going away either way. */
-    if (m_bootThread.joinable()) {
-        for (int i = 0; i < 200 && !m_bootDone; i++) Sleep(10);
-        if (m_bootDone) m_bootThread.join();
-        else { bootlog("ds_boot: boot thread still running; detaching"); m_bootThread.detach(); }
+    if (m_bootThread) {
+        const DWORD result = WaitForSingleObject(m_bootThread, 2000);
+        if (result != WAIT_OBJECT_0) bootlog("ds_boot: boot thread did not finish before teardown (wait=%lu)", result);
+        CloseHandle(m_bootThread);
+        m_bootThread = nullptr;
     }
 
     bootlog("ds_boot: uninitialized (boot rc %d)", m_bootRc.load());
@@ -1489,21 +1604,15 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     if (_chdir(F.c_str()) != 0)
         bootlog("ds_boot: chdir %s failed (continuing)", F.c_str());
 
-    /* Logs first, unbuffered, so a crash loses nothing. The boot log itself is
-     * already in LocalState; these are the port's own stdout/stderr copies. */
-    std::string const logs = F + "\\logs";
-    if (!mkdirs(logs)) bootlog("ds_boot: could not create %s", logs.c_str());
-    for (char const* n : { "out", "err" }) {
-        std::string const cur = logs + "\\last_run_" + n + ".txt";
-        if (exists(cur)) remove((logs + "\\last_run_" + n + "_prev.txt").c_str());
-        rename(cur.c_str(), (logs + "\\last_run_" + n + "_prev.txt").c_str());
+    /* One append-only shared runtime log, visible from Device Portal while
+     * running. Boot milestones never depend on the CRT stream succeeding. */
+    const std::string runtimeLog = F + "\\ds_runtime.log";
+    const bool stdoutReady = redirect_runtime_log(runtimeLog, stdout);
+    const bool stderrReady = redirect_runtime_log(runtimeLog, stderr);
+    if (!stdoutReady || !stderrReady) {
+        bootlog("ds_boot: ERROR runtime diagnostics unavailable; cancelling launch before releasing UI");
+        return 1;
     }
-    if (!redirect_runtime_log(logs + "\\last_run_out.txt", stdout))
-        bootlog("ds_boot: stdout log open/redirect failed (GetLastError=%lu)",
-                (unsigned long)GetLastError());
-    if (!redirect_runtime_log(logs + "\\last_run_err.txt", stderr))
-        bootlog("ds_boot: stderr log open/redirect failed (GetLastError=%lu)",
-                (unsigned long)GetLastError());
 
     apply_ini(F + "\\des.ini");
     /* The runtime's default 64-KiB stdio buffers would hide the latest guest

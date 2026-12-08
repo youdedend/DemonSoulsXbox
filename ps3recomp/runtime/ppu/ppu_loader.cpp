@@ -38,6 +38,10 @@
 #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
+#include "ps3emu/boot_log.h"
+#ifdef PS3RECOMP_UWP
+#include "uwp_fs.h"
+#endif
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
 #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
@@ -3062,6 +3066,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                     (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[31]);
             ppu_log_host_chain("stuck-caller");
             ppu_dump_guest_stack(ctx, "stuck-caller");
+            ds_boot_log_c("[boot] FATAL unresolved PPU target=0x%08X repeated=%u; exit(3)", cur, streak);
             fflush(stderr); exit(3);
         }
         return;   /* don't spam the log on a tight retry loop */
@@ -3612,16 +3617,39 @@ static uint64_t ppu_image_overlap_end(uint64_t addr, uint64_t end)
 
 extern "C" uint32_t ppu_load_elf(const char* path)
 {
+    ds_boot_log_c("[boot] ELF open begin path=%s", path);
+#ifdef PS3RECOMP_UWP
+    FILE* f = uwp_fopen(path, "rb");
+#else
     FILE* f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[ppu] cannot open %s\n", path); return 0; }
-    fseek(f, 0, SEEK_END);
+#endif
+    if (!f) {
+        ds_boot_log_c("[boot] ERROR ELF open path=%s errno=%d", path, errno);
+        fprintf(stderr, "[ppu] cannot open %s\n", path); return 0;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        ds_boot_log_c("[boot] ERROR ELF seek end errno=%d", errno); fclose(f); return 0;
+    }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t* file = (uint8_t*)malloc(sz);
-    if (!file || fread(file, 1, sz, f) != (size_t)sz) { fclose(f); free(file); return 0; }
+    /* Host memory is shared with D3D12/audio on Xbox. Reject a corrupt size
+     * before converting -1 to size_t or allocating gigabytes from a dump. */
+    if (sz < 64 || sz > 512L * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
+        ds_boot_log_c("[boot] ERROR ELF size/seek invalid size=%ld (cap 512 MiB)", sz);
+        fclose(f); return 0;
+    }
+    uint8_t* file = (uint8_t*)malloc((size_t)sz);
+    if (!file) {
+        ds_boot_log_c("[boot] ERROR ELF malloc size=%ld errno=%d", sz, errno);
+        fclose(f); return 0;
+    }
+    if (fread(file, 1, (size_t)sz, f) != (size_t)sz) {
+        ds_boot_log_c("[boot] ERROR ELF short read size=%ld errno=%d", sz, errno);
+        fclose(f); free(file); return 0;
+    }
     fclose(f);
 
-    if (sz < 64 || memcmp(file, "\x7F""ELF", 4) != 0 || file[4] != 2 /*ELFCLASS64*/ || file[5] != 2 /*MSB*/) {
+    if (sz < 64 || memcmp(file, "\x7F""ELF", 4) != 0 || file[4] != 2 /*ELFCLASS64*/ || file[5] != 2 /*MSB*/ || be16(file + 18) != 21 /*EM_PPC64*/) {
+        ds_boot_log_c("[boot] ERROR not a PS3 PPC64 big-endian ELF");
         fprintf(stderr, "[ppu] not a 64-bit big-endian ELF\n"); free(file); return 0;
     }
     uint64_t fsz = (uint64_t)sz;
@@ -3630,6 +3658,12 @@ extern "C" uint32_t ppu_load_elf(const char* path)
     uint16_t phentsize = be16(file + 54);
     uint16_t phnum = be16(file + 56);
 
+    if (!vm_base || !entry || phentsize < 56 || phoff > fsz ||
+        (uint64_t)phnum * phentsize > fsz - phoff) {
+        ds_boot_log_c("[boot] ERROR ELF entry/program-header table invalid");
+        free(file); return 0;
+    }
+    g_tls_vaddr = g_tls_filesz = g_tls_memsz = 0;
     g_ppu_image_ranges.clear();
     sys_memory_set_image_query(ppu_image_overlap_end);
     int loaded = 0;
@@ -3642,6 +3676,12 @@ extern "C" uint32_t ppu_load_elf(const char* path)
             /* The thread-local template: its initialised bytes live in vm_base
              * at p_vaddr (covered by a PT_LOAD too). ppu_run copies it into the
              * main thread's TLS image and points r13 at it. */
+            if (be64(ph + 32) > be64(ph + 40) || be64(ph + 40) > VM_PPU_TLS_SIZE ||
+                be64(ph + 16) >= 0x100000000ull ||
+                be64(ph + 40) > 0x100000000ull - be64(ph + 16)) {
+                ds_boot_log_c("[boot] ERROR ELF TLS template exceeds its bounded guest TLS region");
+                free(file); return 0;
+            }
             g_tls_vaddr  = (uint32_t)be64(ph + 16);
             g_tls_filesz = (uint32_t)be64(ph + 32);
             g_tls_memsz  = (uint32_t)be64(ph + 40);
@@ -3662,7 +3702,12 @@ extern "C" uint32_t ppu_load_elf(const char* path)
         if (p_offset > fsz || p_filesz > fsz || p_offset + p_filesz > fsz) {
             fprintf(stderr, "[ppu] segment %u file range 0x%llX+0x%llX exceeds ELF (0x%llX), skipped\n",
                     i, (unsigned long long)p_offset, (unsigned long long)p_filesz, (unsigned long long)fsz);
+#ifdef PS3RECOMP_UWP
+            ds_boot_log_c("[boot] ERROR ELF segment %u file range invalid", i);
+            free(file); return 0;
+#else
             continue;
+#endif
         }
         if (ppu_vm_size && (p_vaddr > ppu_vm_size || p_memsz > ppu_vm_size ||
                             p_vaddr + p_memsz > ppu_vm_size)) {
@@ -3670,6 +3715,21 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                     i, (unsigned long long)p_vaddr, (unsigned long long)p_memsz, ppu_vm_size);
             continue;
         }
+        if (p_filesz > p_memsz || p_vaddr >= 0x100000000ull ||
+            p_memsz > 0x100000000ull - p_vaddr) {
+            ds_boot_log_c("[boot] ERROR ELF segment %u exceeds 32-bit guest memory or filesz > memsz", i);
+            free(file); return 0;
+        }
+#ifdef PS3RECOMP_UWP
+        /* Commit before memcpy/memset, not by hoping a reserved page is RAM. */
+        if (p_memsz > UINT32_MAX || vm_commit((uint32_t)p_vaddr, (uint32_t)p_memsz) != CELL_OK) {
+            ds_boot_log_c("[boot] ERROR ELF segment %u commit vaddr=0x%llX bytes=%llu", i,
+                          (unsigned long long)p_vaddr, (unsigned long long)p_memsz);
+            free(file); return 0;
+        }
+        ds_boot_log_c("[boot] ELF PT_LOAD %u vaddr=0x%llX bytes=%llu committed", i,
+                      (unsigned long long)p_vaddr, (unsigned long long)p_memsz);
+#endif
         memcpy(vm_base + (uint32_t)p_vaddr, file + p_offset, (size_t)p_filesz);
         if (p_memsz > p_filesz)
             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
@@ -3677,6 +3737,10 @@ extern "C" uint32_t ppu_load_elf(const char* path)
         loaded++;
     }
     free(file);
+#ifdef PS3RECOMP_UWP
+    if (!loaded) { ds_boot_log_c("[boot] ERROR ELF has no loadable segments"); return 0; }
+#endif
+    ds_boot_log_c("[boot] ELF load complete segments=%d entry=0x%08X", loaded, entry);
     fprintf(stderr, "[ppu] loaded %d PT_LOAD segments, entry OPD 0x%08X\n", loaded, entry);
 
     /* Arm PPU_GUARD_EA here as well as in lv2_syscall. The syscall path only
@@ -4082,7 +4146,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     uint32_t code = 0, toc = 0;
     ppu_opd_resolve(entry_opd, &code, &toc);
     ppu_fn fn = ppu_lookup(code);
-    if (!fn) { fprintf(stderr, "[ppu] entry code 0x%08X not registered\n", code); return -1; }
+    if (!fn) { ds_boot_log_c("[boot] ERROR PPU entry code=0x%08X not registered; lifted_functions=%llu", code, (unsigned long long)function_table_count); fprintf(stderr, "[ppu] entry code 0x%08X not registered\n", code); return -1; }
 
     ppu_context ctx;
     memset(&ctx, 0, sizeof(ctx));

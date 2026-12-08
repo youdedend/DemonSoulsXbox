@@ -1,5 +1,56 @@
 # Demon's Souls Recomp — UWP / Xbox Series X|S Dev Mode port
 
+> **Rolling release scope:** The current GitHub Actions package uses
+> `xbox/ci_stub_recomp` (zero lifted PPU functions). It is a **launcher/runtime
+> diagnostic build**, not a playable Demon's Souls build. Selecting Launch now
+> explains this on Home and in `LocalState/ds_boot.log` instead of surrendering
+> the UI and exiting. A valid EBOOT alone does not supply native lifted code.
+> For gameplay, generate/provide the matching PPU sources and build with
+> `xbox/SETUP_XBOX.bat <lifted_ppu_dir> <lifted_spu_dir>` / `-DRECOMP_DIR=...`.
+
+## Live Series S guest-start diagnostics
+
+The launcher was confirmed working on Series S at `4ac2cc7`. Guest-start fixes
+in this revision still need fresh hardware verification:
+
+- `ds_boot.log`: direct flushed milestones from runner entry, EBOOT/VFS path,
+  VM reservation, ELF segment load, PRX/HLE/syscalls, RSX and audio init, PPU
+  dispatch, first guest flip and explicit guest/host exit reasons.
+- `ds_runtime.log` in LocalState: both stdout and stderr append here, with
+  read/write/delete sharing and write-through handles. UWP GUI streams may
+  start at `_fileno == -2`; reopen their FILE before `_dup2`, preserve a
+  self-duplicated descriptor, and report CRT `errno`/`doserrno` separately from
+  Win32 errors. A failed redirect cancels launch while Home is still visible.
+- The guest uses an 8 MiB **reserved** native stack plus a 64 KiB overflow
+  guarantee. Fatal SEH writes code, exception/access address, RIP, RSP, stack
+  bounds and module+offset without scanning stack memory or taking the normal
+  boot-log/CRT locks. Background unhandled faults and SIGABRT are logged too.
+- The 4 GiB guest arena is an aligned **virtual reservation**, not a 4 GiB
+  physical commit. Install the missing demand-commit VEH, only commit reserved
+  data pages in 64 KiB units, and explicitly commit ELF segments before writes.
+  `vm_commit` rejects overflowing ranges and splits requests into <=64 MiB
+  chunks; failures return before memcpy/memset. `sys_memory` retains its 213 MiB
+  guest user-pool cap; RSX and host allocations still share the OS's 5,120 MiB
+  Game Mode ceiling. No swap-backed/section alias or executable guest RAM was
+  added. This is not a claim that total gameplay usage has been measured.
+- All EBOOT/cellFs opens now use FromApp, including `D:\DevelopmentFiles`;
+  binary mode is explicit. The loader validates file/segment/TLS bounds, caps
+  its temporary ELF copy at 512 MiB, and logs open/read/allocation failures.
+- `0x8007067D` is `ERROR_INVALID_SID`, not `D2DERR_WRONG_STATE`. The font-cache
+  broker/fallback is a suspected source, not a proven hardware diagnosis.
+  DirectWrite now uses an isolated factory and an empty local-only fallback;
+  packaged Cinzel/Source Sans 3 remain unchanged. Text metrics are validated
+  before submitting D2D commands; EndDraw includes tab/revision tags and clears
+  targets/formats for recovery on that HRESULT or `D2DERR_RECREATE_TARGET`.
+
+Host tests: `python3 xbox/ci_check.py` includes fault-injected executions of the
+actual stream-redirect and VM-commit bodies. Also run
+`python3 ps3recomp/tools/test_loaded_image_memory.py`,
+`python3 ps3recomp/tools/test_user_memory_domain.py`, and
+`python3 ps3recomp/tools/test_loader_memory_domain.py` for loader/allocator
+regressions. None substitutes for an Xbox boot log from a gameplay-capable build.
+
+
 This directory is the UWP (Xbox Series X|S **Dev Mode**) port of
 `timboat/demons-souls-recomp`, a static recompile of Demon's Souls built on
 `sp00nznet/ps3recomp`. It wraps the PC port's boot path in a C++/WinRT

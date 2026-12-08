@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /*
  * ps3recomp - Memory management syscalls (implementation)
  */
@@ -113,14 +114,18 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     uint32_t size = (uint32_t)rounded;
     bump_lock();
     if (size > SYS_MEM_USER_TOTAL - s_total_allocated) {
-        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
+        bump_unlock();
+        ds_boot_log_c("[boot] ERROR sys_memory_allocate size=0x%X: guest pool/commit exhausted", size);
+        return (int64_t)(int32_t)CELL_ENOMEM;
     }
     int slot = -1;
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i)
         if (!g_sys_mem_allocs[i].active) { slot = i; break; }
     uint32_t addr = slot < 0 ? 0 : user_address(size, alignment);
     if (!addr || vm_commit(addr, size) != CELL_OK) {
-        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
+        bump_unlock();
+        ds_boot_log_c("[boot] ERROR sys_memory_allocate size=0x%X: guest pool/commit exhausted", size);
+        return (int64_t)(int32_t)CELL_ENOMEM;
     }
     memset(vm_to_host(addr), 0, size);
     sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];

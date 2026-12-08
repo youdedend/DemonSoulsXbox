@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /*
  * ps3recomp - cellAudio HLE implementation
  *
@@ -1196,6 +1197,7 @@ static void audio_stop_mix_thread(void)
 
 s32 cellAudioInit(void)
 {
+    ds_boot_log_c("[boot] cellAudioInit begin (native XAudio2 on Xbox)");
     /* PS3_NO_AUDIO=1: report that the audio library is unavailable. Middleware
      * that drives its mixer through SPU jobs will otherwise block the whole boot
      * waiting on work we cannot yet complete; failing here lets a title take its
@@ -1215,6 +1217,7 @@ s32 cellAudioInit(void)
 
     ps3_sdl_lock();
     const int audio_rc = audio_backend_init();
+    ds_boot_log_c("[boot] audio backend init result=%d", audio_rc);
     ps3_sdl_unlock();
     if (audio_rc < 0) {
         printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");

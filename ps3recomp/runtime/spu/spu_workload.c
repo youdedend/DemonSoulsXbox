@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /* spu_workload.c — SPU workload / task dispatch registry (see spu_workload.h).
  *
  * Maps a registered SPU image (by FNV-1a-64 content fingerprint) to its
@@ -326,7 +327,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
      * the task arg in r3. 256 KB is heap-allocated (too large for the stack,
      * and spu_run_lifted_job already builds a full spu_context on its stack). */
     uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
-    if (!ls) return 0;
+    if (!ls) { ds_boot_log_c("[boot] ERROR SPU local-store allocation failed (256 KiB)"); return 0; }
 
     uint32_t entry = 0;
     if (!spu_elf_load_to_ls(image, image_size, ls, &entry)) {
@@ -945,6 +946,7 @@ static void spu_async_run_inner(spu_async_job* j)
     } else {
         ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
     }
+    if (!ls) ds_boot_log_c("[boot] ERROR SPU async local-store allocation failed (256 KiB)");
     if (ls) {
         uint32_t entry = 0;
         /* Load the image only on a taskset's FIRST task (or every dispatch when
@@ -2115,7 +2117,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     }
 
     spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
-    if (!j) return 0;
+    if (!j) { ds_boot_log_c("[boot] ERROR SPU async-job allocation failed"); return 0; }
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
     j->fn = fn; j->image_id = image_id;
     /* Capture the taskset+taskid NOW (PPU thread, right after cellSpursCreateTask

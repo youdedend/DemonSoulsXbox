@@ -16,6 +16,7 @@
 
 #include "../../include/ps3emu/ps3types.h"
 #include "../../include/ps3emu/error_codes.h"
+#include "../../include/ps3emu/boot_log.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -48,7 +49,14 @@ extern "C" {
  * header to the correct symbol without touching the SDK's own declarations. */
 #ifdef PS3RECOMP_UWP
 #  include <memoryapi.h>   /* VirtualAllocFromApp, VirtualProtectFromApp */
-#  define PS3_ALLOC   VirtualAllocFromApp
+static inline void* vm_alloc_from_app(void* address, SIZE_T bytes, DWORD type, DWORD protect)
+{
+    void* result = VirtualAllocFromApp(address, bytes, type, protect);
+    if (!result) ds_boot_log_c("[vm] ERROR VirtualAllocFromApp address=%p bytes=%llu type=0x%lX protect=0x%lX win32=%lu",
+                              address, (unsigned long long)bytes, type, protect, (unsigned long)GetLastError());
+    return result;
+}
+#  define PS3_ALLOC   vm_alloc_from_app
 #  define PS3_PROTECT VirtualProtectFromApp
 #else
 #  define PS3_ALLOC   VirtualAlloc
@@ -320,9 +328,28 @@ static inline void vm_shutdown(void)
 
 static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 {
-    if (!VM_READY) return CELL_EFAULT;
+    if (!VM_READY) {
+        ds_boot_log_c("[vm] ERROR vm_commit without initialized memory addr=0x%08X size=0x%X", addr, size);
+        return CELL_EFAULT;
+    }
+    /* 64-bit bounds before alignment: UINT32 wrap must never turn a huge
+     * request into a small mapping followed by an unchecked memset. */
+    uint64_t end = ((uint64_t)addr + size + VM_PAGE_SIZE - 1u) & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+    if (!size || end > VM_TOTAL_SIZE) {
+        ds_boot_log_c("[vm] ERROR vm_commit out of range addr=0x%08X size=0x%X", addr, size);
+        return CELL_EINVAL;
+    }
+#ifdef PS3RECOMP_UWP
+    /* Each request is <=64 MiB, not a 4 GiB up-front physical commitment.
+     * Guest RAM is always RW data, never executable. OS/AppContainer limits
+     * may reject a chunk; report and return before any caller dereferences it. */
+    for (uint64_t cursor = addr & ~(uint64_t)(VM_PAGE_SIZE - 1u); cursor < end;) {
+        SIZE_T bytes = (SIZE_T)((end - cursor) > 64ull * 1024 * 1024 ? 64ull * 1024 * 1024 : end - cursor);
+        if (!PS3_ALLOC(vm_base + cursor, bytes, MEM_COMMIT, PAGE_READWRITE)) return CELL_ENOMEM;
+        cursor += bytes;
+    }
+#else
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
-
 #ifdef _WIN32
     if (!PS3_ALLOC(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
         return CELL_ENOMEM;
@@ -330,7 +357,7 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
     if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
         return CELL_ENOMEM;
 #endif
-
+#endif
     return CELL_OK;
 }
 
@@ -372,8 +399,11 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
 #endif
 
     DWORD old;
-    if (!PS3_PROTECT(vm_base + addr, size, prot, &old))
+    if (!PS3_PROTECT(vm_base + addr, size, prot, &old)) {
+        ds_boot_log_c("[vm] ERROR VirtualProtectFromApp addr=0x%08X size=0x%X protect=0x%lX win32=%lu",
+                      addr, size, prot, (unsigned long)GetLastError());
         return CELL_EFAULT;
+    }
 #else
     int prot = PROT_NONE;
     if (read)  prot |= PROT_READ;

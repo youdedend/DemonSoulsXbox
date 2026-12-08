@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /*
  * ps3recomp - raw SPU: the 0xE0000000 MMIO window and the sys_raw_spu_* syscalls.
  *
@@ -410,7 +411,8 @@ static void raw_spu_start(raw_spu* s)
 
     if (!s->ctx) {
         s->ctx = (spu_context*)malloc(sizeof(spu_context));
-        if (!s->ctx) return;
+        if (!s->ctx) ds_boot_log_c("[boot] ERROR raw SPU context allocation bytes=%llu", (unsigned long long)sizeof(spu_context));
+        if (!s->ctx) { RAW_CAS(&s->started, 0, 1); return; }
     }
     spu_context_init(s->ctx, n);
 

@@ -545,6 +545,8 @@ public:
     HardwareInfo const& hardware() const { return hw_; }
     std::vector<std::string> const& logTail() const { return log_; }
     GameStatus status() const { return scan_.status; }
+    void SetLaunchError(std::string message) { launchError_ = std::move(message); }
+    std::string const& launchError() const { return launchError_; }
 
     void SetScan(ScanResult s) {
         scan_ = std::move(s);
@@ -604,6 +606,7 @@ public:
         return scan_.status == GameStatus::Ready ? "[A] Launch Demon's Souls" : "[A] Open Step-by-Step Setup Guide";
     }
     std::vector<Row> HomeDetail() const {
+        if (!launchError_.empty()) return { { Tone::Bad, "Launch blocked" }, { Tone::Warn, launchError_ } };
         std::vector<Row> rows;
         if (scan_.status == GameStatus::Ready) {
             rows.push_back({ Tone::Good, "Valid ELF image (magic 7F 45 4C 46)" });
@@ -808,6 +811,7 @@ private:
         }
     }
 
+    std::string launchError_;
     Tab tab_ = Tab::Home;
     Tab browserReturnTab_ = Tab::Settings;
     int homeFocus_ = 0;

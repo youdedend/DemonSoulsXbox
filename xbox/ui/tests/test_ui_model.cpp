@@ -559,6 +559,13 @@ int main() {
     TestRootVerdicts();
     TestScannerRows();
     TestHomeDetail();
+    {
+        UiModel m;
+        m.SetLaunchError("No lifted PPU code in diagnostic package");
+        CHECK(m.tab() == Tab::Home, "a rejected launch stays on Home");
+        CHECK(m.HomeDetail().size() == 2 && m.HomeDetail()[1].text == m.launchError(),
+              "rejected launches expose their exact reason in Home details");
+    }
     TestParamSfo();
     TestSystemRows();
     TestGate2SettingsAndBrowser();

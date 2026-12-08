@@ -23,7 +23,7 @@
 #include <d3d12.h>
 #include <d2d1_1.h>
 #include <d2d1helper.h>
-#include <dwrite.h>
+#include <dwrite_2.h>
 #include <dxgi1_4.h>
 #include <wincodec.h>
 
@@ -257,6 +257,7 @@ struct D3D12Overlay::Impl {
     Com<ID2D1Device>         d2dDevice;
     Com<ID2D1DeviceContext>  d2d;
     Com<IDWriteFactory>      dwrite;
+    Com<IDWriteFontFallback> localOnlyFallback;
     Com<IDWriteFontCollectionLoader> fontLoader;
     Com<IDWriteFontCollection> displayFonts;
     Com<IDWriteFontCollection> bodyFonts;
@@ -296,11 +297,26 @@ struct D3D12Overlay::Impl {
 
         Com<IDWriteTextFormat> f;
         const wchar_t* family = mono ? L"Consolas" : display ? L"Cinzel" : L"Source Sans 3";
-        IDWriteFontCollection* collection = mono ? nullptr : display ? displayFonts.get() : bodyFonts.get();
+        /* Xbox may not have Consolas. Once package fonts are loaded, keep
+         * diagnostic/path text in the packaged body collection too rather
+         * than asking the system font-cache broker to resolve a missing face. */
+        IDWriteFontCollection* collection = display && !mono ? displayFonts.get() : bodyFonts.get();
+        if (mono && collection) family = L"Source Sans 3";
         if (!mono && !collection) { family = display ? L"Georgia" : L"Segoe UI"; }
         HRESULT hr = dwrite->CreateTextFormat(family, collection, weight, DWRITE_FONT_STYLE_NORMAL,
                                               DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", f.put());
         if (FAILED(hr)) return nullptr;
+        Com<IDWriteTextFormat1> format1;
+        hr = f.As(format1);
+        if (SUCCEEDED(hr)) hr = format1->SetFontFallback(localOnlyFallback.get());
+        if (FAILED(hr)) {
+            if (log) {
+                char message[192];
+                std::snprintf(message, sizeof message, "[overlay] SetFontFallback failed (0x%08lX)", (unsigned long)hr);
+                log(message);
+            }
+            return nullptr;
+        }
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         f->SetTextAlignment(centre ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -397,8 +413,21 @@ void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, floa
     IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre, display);
     if (!f || ws.empty()) return;
     I.brush->SetColor(Col(color));
-    I.d2d->DrawText(ws.c_str(), (UINT32)ws.size(), f, D2D1::RectF(l, t, l + w, t + h),
-                     I.brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    if (!(w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h))) return;
+    Com<IDWriteTextLayout> layout;
+    HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
+    DWRITE_TEXT_METRICS metrics{};
+    if (SUCCEEDED(hr)) hr = layout->GetMetrics(&metrics); /* force shaping now, outside the D2D batch */
+    if (FAILED(hr)) {
+        if (I.log) {
+            char message[256];
+            std::snprintf(message, sizeof message, "[overlay] text layout/metrics failed (0x%08lX), text=%.96s",
+                          (unsigned long)hr, utf8.c_str());
+            I.log(message);
+        }
+        return; /* do not enqueue an invalid DirectWrite layout into D2D */
+    }
+    I.d2d->DrawTextLayout(D2D1::Point2F(l, t), layout.get(), I.brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 Rgba8 ToneColor(Tone t, ThemeTokens const& th) {
@@ -913,10 +942,24 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateDeviceContext failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
 
     /* 3. DirectWrite with packaged display/body font collections. */
-    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
                              reinterpret_cast<IUnknown**>(I.dwrite.put()));
     trace("DWriteCreateFactory", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "DWriteCreateFactory failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
+    /* 0x8007067D = HRESULT_FROM_WIN32(ERROR_INVALID_SID), not a D2D
+     * wrong-state code. Avoid shared font-cache/broker fallback under Xbox's
+     * AppContainer. An empty fallback is deliberately local-only; missing
+     * glyphs render as missing glyphs, never as a deferred EndDraw failure. */
+    Com<IDWriteFactory2> factory2;
+    hr = I.dwrite.As(factory2);
+    trace("IDWriteFactory2 query", hr);
+    if (FAILED(hr)) { error = "IDWriteFactory2 unavailable"; Shutdown(); return false; }
+    Com<IDWriteFontFallbackBuilder> fallbackBuilder;
+    hr = factory2->CreateFontFallbackBuilder(fallbackBuilder.put());
+    trace("CreateFontFallbackBuilder(local only)", hr);
+    if (SUCCEEDED(hr)) hr = fallbackBuilder->CreateFontFallback(I.localOnlyFallback.put());
+    trace("CreateFontFallback(local only)", hr);
+    if (FAILED(hr)) { error = "local-only font fallback creation failed"; Shutdown(); return false; }
     /* 4. Brushes and gradients, created once. */
     hr = I.d2d->CreateSolidColorBrush(Col(Rgba8{ 255, 255, 255, 255 }), I.brush.put());
     trace("CreateSolidColorBrush", hr);
@@ -1027,6 +1070,7 @@ void D3D12Overlay::Shutdown() {
     I.d2d.Reset();
     I.d2dDevice.Reset();
     I.d2dFactory.Reset();
+    I.localOnlyFallback.Reset();
     I.dwrite.Reset();
     I.d3d11on12.Reset();
     I.ctx11.Reset();
@@ -1116,6 +1160,7 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     ID3D11Resource* res = I.wrapped[idx].get();
     I.d3d11on12->AcquireWrappedResources(&res, 1);
     I.d2d->SetTarget(I.bitmaps[idx].get());
+    I.d2d->SetTags((D2D1_TAG)m.tab() + 1, m.screenRevision());
     I.d2d->BeginDraw();
 
     /* Canvas to output: uniform scale, centred horizontally when the output
@@ -1140,11 +1185,22 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     DrawFocus(I, m, nowMs, th);
     DrawHint(I, m, th);
 
-    hr = I.d2d->EndDraw(nullptr, nullptr);
+    D2D1_TAG tag1 = 0, tag2 = 0;
+    hr = I.d2d->EndDraw(&tag1, &tag2);
     I.d2d->SetTarget(nullptr);
     I.d3d11on12->ReleaseWrappedResources(&res, 1);
     I.ctx11->Flush();
-    if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "D2D EndDraw failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
+    if (FAILED(hr)) {
+        char b[192];
+        std::snprintf(b, sizeof b, "D2D EndDraw failed (0x%08lX) tab_tag=%llu revision=%llu",
+                      (unsigned long)hr, (unsigned long long)tag1, (unsigned long long)tag2);
+        error = b;
+        if (hr == D2DERR_RECREATE_TARGET || hr == HRESULT_FROM_WIN32(ERROR_INVALID_SID)) {
+            I.formats.clear();
+            ReleaseTargets(); /* balanced ReleaseWrappedResources/Flush happened above */
+        }
+        return false;
+    }
 
     hr = I.swap->Present(1, 0);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "Present failed (0x%08lX)", (unsigned long)hr); error = b; return false; }

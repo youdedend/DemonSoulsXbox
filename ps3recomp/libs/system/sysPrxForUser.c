@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /*
  * ps3recomp - sysPrxForUser HLE implementation
  *
@@ -171,6 +172,7 @@ s32 g_sys_process_exit_code   = 0;
 
 void sys_process_exit(s32 exitcode)
 {
+    ds_boot_log_c("[boot] guest sys_process_exit requested code=%d", exitcode);
     g_sys_process_exit_code   = exitcode;
     g_sys_process_exit_called = 1;
     printf("[sysPrxForUser] sys_process_exit(code=%d)\n", exitcode);

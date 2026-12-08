@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /* spurs_policy.c — run a SPURS workload's policy module on a lifted SPU.
  *
  * The real SPURS kernel dispatches a workload by loading its policy module
@@ -198,7 +199,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * lanes {0,...} while the first drained fine). */
     if (!ctx) {
         ctx = (spu_context*)malloc(sizeof(spu_context));
-        if (!ctx) { policy_slot_release(resident); return -1; }
+        if (!ctx) { ds_boot_log_c("[boot] ERROR SPURS policy context allocation failed"); policy_slot_release(resident); return -1; }
         resident->ctx = ctx;
         first = 1;
         /* SPU_CTX_LOG=1: policy-module contexts are PERSISTENT and there is one
@@ -622,7 +623,7 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
                                    uint32_t wid, uint8_t* out_2700, uint32_t out_len)
 {
     spu_context* ctx = (spu_context*)calloc(1, sizeof(spu_context));
-    if (!ctx) return -1;
+    if (!ctx) { ds_boot_log_c("[boot] ERROR SPURS probe context allocation failed"); return -1; }
     spu_context_init(ctx, 0);
     ctx->image_id    = 100;      /* policy's own indirect-branch table */
     ctx->policy_mode = 1;

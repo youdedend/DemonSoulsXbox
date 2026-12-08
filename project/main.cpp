@@ -31,6 +31,7 @@
 /* The lifter's generated header, which declares ppu_context and the function
  * table. It comes first: everything below is written against that struct. */
 #include "ppu_recomp.h"
+#include "ps3emu/boot_log.h"
 
 /* The Win32 names -- Sleep, GetTickCount64, CreateThread, InterlockedIncrement,
  * VirtualAlloc, the scalar typedefs -- from one place. On Windows this is a
@@ -191,6 +192,7 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 
 static void present_guest_frame(void)
 {
+    if (!g_frames_presented) ds_boot_log_c("[boot] first RSX flip -> present");
     rsx_backend_present();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
@@ -202,10 +204,12 @@ static DWORD WINAPI frame_clock(LPVOID)
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "ps3recomp";
 
+    ds_boot_log_c("[boot] RSX backend init begin");
     int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
 
+    ds_boot_log_c("[boot] RSX backend init result=%d", rsx_ok);
     unsigned  last_flip = 0;
     ULONGLONG next_tick = GetTickCount64();
 
@@ -301,7 +305,21 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         ULONG_PTR fault = ep->ExceptionRecord->ExceptionInformation[1];
         uintptr_t base  = (uintptr_t)vm_base;
-        if (vm_base && fault >= base && fault < base + VM_SIZE) {
+#ifdef PS3RECOMP_UWP
+        const uintptr_t demand_size = 0x100000000ull;
+#else
+        const uintptr_t demand_size = VM_SIZE;
+#endif
+        if (vm_base && fault >= base && fault < base + demand_size) {
+#ifdef PS3RECOMP_UWP
+            /* Handle demand commitment ONLY. Never turn a protection/execute
+             * violation on a committed page into a writable mapping. */
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (ep->ExceptionRecord->NumberParameters < 2 ||
+                ep->ExceptionRecord->ExceptionInformation[0] == 8 ||
+                !VirtualQuery((void*)fault, &mbi, sizeof mbi) || mbi.State != MEM_RESERVE)
+                return EXCEPTION_CONTINUE_SEARCH;
+#endif
             void* page = (void*)(fault & ~(uintptr_t)0xFFFF);
 #ifdef PS3RECOMP_UWP
             if (VirtualAllocFromApp(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
@@ -309,6 +327,10 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
             if (VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
 #endif
                 return EXCEPTION_CONTINUE_EXECUTION;
+#ifdef PS3RECOMP_UWP
+            ds_boot_log_c("[boot] ERROR demand commit guest=0x%llX size=65536 win32=%lu",
+                          (unsigned long long)(fault - base), (unsigned long)GetLastError());
+#endif
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -322,14 +344,33 @@ static bool alloc_guest_vm(void)
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */
 #elif defined(PS3RECOMP_UWP)
-    /* UWP: the guest VM is a large flat reservation. VirtualAlloc is not
-     * available to an AppContainer process; VirtualAllocFromApp allocates
-     * inside the app's memory region and backs the whole space up front
-     * (no OOB guard, same as desktop). The vm_commit_veh SEH handler is
-     * skipped -- the UWP shell installs its own first-chance handler, which
-     * routes through vm_commit/vm_protect (the FromApp memory APIs). */
-    vm_base = (uint8_t*)VirtualAllocFromApp(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
-    ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */
+    /* Reserve virtual address space, NOT 4 GiB of physical commit. Align to
+     * 4 GiB for host-pointer -> guest truncation used by the HLE. The extra
+     * 64 KiB stays an inaccessible guard. Individual faults commit 64 KiB. */
+    for (int attempt = 0; attempt < 8 && !vm_base; ++attempt) {
+        void* probe = VirtualAllocFromApp(nullptr, VM_SIZE + 0x100000000ull,
+                                         MEM_RESERVE, PAGE_NOACCESS);
+        if (!probe) {
+            ds_boot_log_c("[boot] ERROR VM address reservation probe win32=%lu", (unsigned long)GetLastError());
+            return false;
+        }
+        uintptr_t aligned = ((uintptr_t)probe + 0xFFFFFFFFull) & ~uintptr_t(0xFFFFFFFFull);
+        VirtualFree(probe, 0, MEM_RELEASE);
+        vm_base = (uint8_t*)VirtualAllocFromApp((void*)aligned, VM_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+    }
+    if (!vm_base) {
+        ds_boot_log_c("[boot] ERROR aligned VM reservation win32=%lu", (unsigned long)GetLastError());
+        return false;
+    }
+    if (!AddVectoredExceptionHandler(1, vm_commit_veh)) {
+        ds_boot_log_c("[boot] ERROR AddVectoredExceptionHandler(vm_commit_veh) win32=%lu", (unsigned long)GetLastError());
+        VirtualFree(vm_base, 0, MEM_RELEASE); vm_base = nullptr;
+        return false;
+    }
+    ds_boot_log_c("[boot] VM reserved base=%p virtual=%llu MiB; commit on demand in 64 KiB RW pages",
+                  vm_base, (unsigned long long)(VM_SIZE >> 20));
+    ppu_vm_size = 0;
+
 #else
     /* No vectored exception handlers off Windows, so the arena is mapped up
      * front and lazily backed by the OS: only pages the title touches cost
@@ -436,8 +477,11 @@ extern "C"
 #endif
 int main(int argc, char** argv)
 {
-    if (argc < 2) {
-        printf("usage: %s <PPU ELF>\n", argv[0]);
+    ds_boot_log_c("[boot] ds_boot_main entry argc=%d lifted_functions=%llu", argc,
+                  (unsigned long long)function_table_count);
+    if (argc < 2 || !argv || !argv[1]) {
+        ds_boot_log_c("[boot] ERROR missing PPU ELF argument; returning 2");
+        printf("usage: runner <PPU ELF>\n");
         return 2;
     }
 
@@ -458,14 +502,26 @@ int main(int argc, char** argv)
 #endif
 
     printf("=== ps3recomp game runner ===\n");
+    derive_vfs_root(argv[1]);
+    ds_boot_log_c("[boot] args EBOOT=%s VFS root=%s", argv[1], ppu_vfs_root);
+#ifdef PS3RECOMP_UWP
+    if (!function_table_count) {
+        ds_boot_log_c("[boot] ERROR empty lifted PPU function table: diagnostic CI package, not a gameplay build; returning 1");
+        return 1;
+    }
+#endif
+    ds_boot_log_c("[boot] VM/memory init begin");
 
     if (!alloc_guest_vm()) {
+        ds_boot_log_c("[boot] ERROR guest address space allocation failed; returning 1");
         fprintf(stderr, "ERROR: could not allocate the guest address space\n");
         return 1;
     }
 
+    ds_boot_log_c("[boot] VM init complete; ELF/EBOOT load begin");
     uint32_t entry = ppu_load_elf(argv[1]);
     if (!entry) {
+        ds_boot_log_c("[boot] ERROR ELF load failed path=%s; returning 1", argv[1]);
         fprintf(stderr, "ERROR: could not load %s\n", argv[1]);
         return 1;
     }
@@ -473,17 +529,35 @@ int main(int argc, char** argv)
     derive_vfs_root(argv[1]);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
 
+    ds_boot_log_c("[boot] ELF loaded entry=0x%08X; HLE registration begin", entry);
     ppu_recomp_register();   /* lifted function table -> address map */
+    ds_boot_log_c("[boot] PRX modules init begin");
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
+    ds_boot_log_c("[boot] HLE NID table init begin");
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
+    ds_boot_log_c("[boot] sysPrx init begin");
     ppu_sysprx_register();   /* boot-critical CRT */
+    ds_boot_log_c("[boot] cellFs VFS init begin");
     ppu_fs_register();       /* cellFs over the game directory */
+    ds_boot_log_c("[boot] LV2 syscall table init begin");
     lv2_init_syscalls();     /* the lv2 syscall table */
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */
     g_ps3_guest_caller = harness_guest_caller;
-    CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+    ds_boot_log_c("[boot] HLE init complete; starting RSX/frame clock (audio is guest-initialized)");
+    HANDLE frame_thread = CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL,
+#ifdef PS3RECOMP_UWP
+                                      STACK_SIZE_PARAM_IS_A_RESERVATION,
+#else
+                                      0,
+#endif
+                                      NULL);
+    if (!frame_thread) {
+        ds_boot_log_c("[boot] ERROR frame clock CreateThread failed; returning 1");
+        return 1;
+    }
+    CloseHandle(frame_thread);
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
@@ -493,7 +567,9 @@ int main(int argc, char** argv)
     g_ppu_main_stack_addr = STACK_TOP - STACK_SIZE;
     g_ppu_main_stack_size = STACK_SIZE;
 
+    ds_boot_log_c("[boot] PPU entry dispatch OPD=0x%08X stack_top=0x%08X", entry, STACK_TOP);
     int rc = run_guest(entry, STACK_TOP);
+    ds_boot_log_c("[boot] PPU returned rc=%d process_exit_called=%d code=%d", rc, g_sys_process_exit_called, g_sys_process_exit_code);
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
 
     /* A title that called sys_process_exit never reaches this line: that path
@@ -501,5 +577,9 @@ int main(int argc, char** argv)
      * instead, so hand back the status the guest published if it published
      * one. Returning a hardcoded 0 would report success for a run that never
      * got anywhere. */
-    return g_sys_process_exit_called ? (int)g_sys_process_exit_code : 0;
+    return g_sys_process_exit_called ? (int)g_sys_process_exit_code : rc;
 }
+
+#ifdef PS3RECOMP_UWP
+extern "C" uint64_t ds_boot_lifted_function_count(void) { return function_table_count; }
+#endif

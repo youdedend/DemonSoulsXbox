@@ -59,6 +59,7 @@
 
 #include "uwp_include/dirent.h"
 #include "uwp_include/unistd.h"
+#include "ps3emu/boot_log.h"
 #include <stdint.h>   /* int64_t: not something <stdio.h> is obliged to bring in */
 
 /* ------------------------------------------------------------------ fseeko */
@@ -393,132 +394,80 @@ void uwp_fs_probe_usb(const char* subdir, char* out_buf, size_t cap)
  * first (AppContainer-compatible, reaches USB), wraps the HANDLE into a FILE*
  * via _open_osfhandle + _fdopen. Falls back to the standard CRT fopen (which
  * works for app-local paths and is the normal path for most files). */
+/* The FromApp path is required for D:\DevelopmentFiles as well as USB.
+ * Never classify reachability by drive letter or silently retry desktop CRT. */
+static HANDLE uwp_file_handle(const char* path, DWORD access, DWORD creation)
+{
+    WCHAR wide[4096];
+    if (!path || !MultiByteToWideChar(CP_ACP, 0, path, -1, wide, 4096)) {
+        errno = EINVAL;
+        ds_boot_log_c("[fs] ERROR invalid/oversized file path");
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE h = CreateFile2FromAppW(wide, access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, creation, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        errno = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT :
+                err == ERROR_ACCESS_DENIED ? EACCES : EIO;
+        static LONG failures;
+        if (InterlockedIncrement(&failures) <= 32)
+            ds_boot_log_c("[fs] CreateFile2FromAppW path=%s access=0x%lX creation=%lu win32=%lu errno=%d",
+                          path, access, creation, err, errno);
+    }
+    return h;
+}
+
 FILE* uwp_fopen(const char* path, const char* mode)
 {
-    if (!path || !mode)
-        return NULL;
-
-    /* Only the ...FromApp path is needed when the standard fopen would fail
-     * (USB). For app-local paths, standard fopen is faster and well-tested.
-     * Try standard fopen first; if it fails AND the path looks like a USB
-     * drive path, try CreateFile2FromAppW. */
-    FILE* fp = fopen(path, mode);
-    if (fp)
-        return fp;
-
-    /* Determine if this is a USB/external path (drive letter E-Z). */
-    int is_external = (path[0] >= 'E' && path[0] <= 'Z' && path[1] == ':') ||
-                      (path[0] >= 'e' && path[0] <= 'z' && path[1] == ':');
-    if (!is_external)
-        return NULL;
-
-    /* Convert mode string to access + share flags for CreateFile2FromAppW. */
-    DWORD access = GENERIC_READ;
-    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    DWORD creation = OPEN_EXISTING;
-    int oflags = _O_RDONLY;
-
-    if (strchr(mode, 'w') || strchr(mode, 'a')) {
-        access = GENERIC_WRITE;
-        oflags = _O_WRONLY;
-        if (strchr(mode, 'a'))
-            creation = OPEN_ALWAYS;
-        else
-            creation = CREATE_ALWAYS;
+    if (!path || !mode || !*mode) { errno = EINVAL; return NULL; }
+    DWORD access;
+    DWORD creation;
+    int oflags;
+    switch (*mode) {
+    case 'r': access = GENERIC_READ; creation = OPEN_EXISTING; oflags = _O_RDONLY; break;
+    case 'w': access = GENERIC_WRITE; creation = CREATE_ALWAYS; oflags = _O_WRONLY; break;
+    case 'a': access = FILE_APPEND_DATA; creation = OPEN_ALWAYS; oflags = _O_WRONLY | _O_APPEND; break;
+    default: errno = EINVAL; return NULL;
     }
     if (strchr(mode, '+')) {
-        access = GENERIC_READ | GENERIC_WRITE;
-        oflags = _O_RDWR;
+        access |= GENERIC_READ | GENERIC_WRITE;
+        oflags = (oflags & ~_O_WRONLY) | _O_RDWR;
     }
-    if (!strchr(mode, 'b'))
-        oflags |= _O_TEXT;
-
-    int wlen = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
-    if (wlen <= 0)
-        return NULL;
-    WCHAR* wpath = (WCHAR*)malloc((size_t)wlen * sizeof(WCHAR));
-    if (!wpath)
-        return NULL;
-    MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, wlen);
-
-    HANDLE h = CreateFile2FromAppW(wpath, access, share, creation, NULL);
-    free(wpath);
-    if (h == INVALID_HANDLE_VALUE)
-        return NULL;
-
+    oflags |= strchr(mode, 'b') ? _O_BINARY : _O_TEXT;
+    HANDLE h = uwp_file_handle(path, access, creation);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
     int fd = _open_osfhandle((intptr_t)h, oflags);
     if (fd < 0) {
-        CloseHandle(h);
+        int err = errno; CloseHandle(h); errno = err;
+        ds_boot_log_c("[fs] ERROR _open_osfhandle path=%s errno=%d", path, err);
         return NULL;
     }
-
-    /* Convert the fd to a FILE* with the requested mode. _fdopen does not
-     * create or truncate -- that was already decided by CreateFile2FromAppW. */
     FILE* result = _fdopen(fd, mode);
     if (!result) {
-        _close(fd);
-        return NULL;
+        int err = errno; _close(fd); errno = err;
+        ds_boot_log_c("[fs] ERROR _fdopen path=%s mode=%s errno=%d", path, mode, err);
     }
     return result;
 }
 
-/* open() that works for USB paths via CreateFile2FromAppW. Falls back to the
- * standard CRT open() (works for app-local paths). Returns a fd or -1. */
 int uwp_open(const char* path, int flags, int mode)
 {
     (void)mode;
-
-    if (!path)
-        return -1;
-
-    /* Standard open works for app-local paths. */
-    int fd = _open(path, flags, mode);
-    if (fd >= 0)
-        return fd;
-
-    /* USB/external path (drive letter E-Z): use CreateFile2FromAppW. */
-    int is_external = (path[0] >= 'E' && path[0] <= 'Z' && path[1] == ':') ||
-                      (path[0] >= 'e' && path[0] <= 'z' && path[1] == ':');
-    if (!is_external)
-        return -1;
-
-    DWORD access = GENERIC_READ;
-    DWORD creation = OPEN_EXISTING;
-    int oflags = _O_RDONLY;
-
-    if (flags & _O_WRONLY) {
-        access = GENERIC_WRITE;
-        oflags = _O_WRONLY;
+    if (!path) { errno = EINVAL; return -1; }
+    DWORD access = (flags & _O_RDWR) ? GENERIC_READ | GENERIC_WRITE :
+                   (flags & _O_WRONLY) ? GENERIC_WRITE : GENERIC_READ;
+    DWORD creation = (flags & _O_CREAT) ? ((flags & _O_EXCL) ? CREATE_NEW :
+                     (flags & _O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS) :
+                     (flags & _O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    HANDLE h = uwp_file_handle(path, access, creation);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (!(flags & (_O_TEXT | _O_BINARY))) flags |= _O_BINARY; /* POSIX default */
+    int result = _open_osfhandle((intptr_t)h, flags);
+    if (result < 0) {
+        int err = errno; CloseHandle(h); errno = err;
+        ds_boot_log_c("[fs] ERROR _open_osfhandle path=%s errno=%d", path, err);
     }
-    if (flags & _O_RDWR) {
-        access = GENERIC_READ | GENERIC_WRITE;
-        oflags = _O_RDWR;
-    }
-    if (flags & _O_CREAT)
-        creation = (flags & _O_EXCL) ? CREATE_NEW : OPEN_ALWAYS;
-    if (flags & _O_TRUNC)
-        creation = CREATE_ALWAYS;
-    if (flags & _O_TEXT)
-        oflags |= _O_TEXT;
-    if (flags & _O_BINARY)
-        oflags |= _O_BINARY;
-
-    int wlen = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
-    if (wlen <= 0)
-        return -1;
-    WCHAR* wpath = (WCHAR*)malloc((size_t)wlen * sizeof(WCHAR));
-    if (!wpath)
-        return -1;
-    MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, wlen);
-
-    HANDLE h = CreateFile2FromAppW(wpath, access,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   creation, NULL);
-    free(wpath);
-    if (h == INVALID_HANDLE_VALUE)
-        return -1;
-
-    int result = _open_osfhandle((intptr_t)h, oflags);
     return result;
 }
 

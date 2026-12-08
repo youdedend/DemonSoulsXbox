@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /*
  * ps3recomp - SPU channel + indirect-branch runtime glue
  *
@@ -517,6 +518,7 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
     }
     spu_mfc_slot* slot = (spu_mfc_slot*)malloc(sizeof(*slot));
     if (!slot) {
+        ds_boot_log_c("[boot] FATAL cannot allocate private SPU MFC engine; abort()");
         fprintf(stderr, "[SPU] cannot allocate private MFC engine for context %p\n", (void*)ctx);
         fflush(stderr);
         abort(); /* Shared fallback state would silently corrupt DMA completion. */
@@ -2791,7 +2793,7 @@ int spu_overlay_register_verified_region(uint32_t content_ea, uint32_t load_lsa,
         total += c->size;
     }
     spu_overlay_code_segment* copy = (spu_overlay_code_segment*)malloc(count * sizeof *copy + total);
-    if (!copy) return 0;
+    if (!copy) { ds_boot_log_c("[boot] ERROR SPU overlay code allocation failed"); return 0; }
     uint8_t* bytes = (uint8_t*)(copy + count);
     for (unsigned i = 0; i < count; ++i) {
         copy[i] = code[i];

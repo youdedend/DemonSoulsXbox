@@ -61,7 +61,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 
 #include "xbox_hardware_tier.h"   /* ConsoleTier, DetectConsoleTier, presets */
 #include "xbox_safe_mode.h"       /* recovery::BootGuard: crash-loop safe mode */
@@ -80,6 +79,7 @@ using CoreDispatcher = winrt::Windows::UI::Core::CoreDispatcher;
 /* The PC port's entry point: main.cpp's main(), renamed via
  * COMPILE_DEFINITIONS "main=ds_boot_main". Runs the guest to completion. */
 extern "C" int ds_boot_main(int argc, char** argv);
+extern "C" uint64_t ds_boot_lifted_function_count(void);
 
 /* D3D12 backend UWP hand-off (ps3recomp/libs/video/rsx_d3d12_backend.h). */
 extern "C" int rsx_d3d12_backend_init(uint32_t width, uint32_t height, const char* title);
@@ -127,6 +127,8 @@ private:
     void export_boot_log();
     void start_overlay();
     void begin_launch(std::string const& eboot);
+    static DWORD WINAPI guest_thread_entry(void* self);
+    DWORD run_boot_thread();
 
     /* PLM: a UWP app gets a hard 5-second deadline to get its state on disk
      * before suspension, after which the process is killed. The deferral keeps
@@ -141,7 +143,8 @@ private:
     winrt::event_token      m_suspendingToken{};
     winrt::event_token      m_resumingToken{};
     winrt::event_token      m_backRequestedToken{};
-    std::thread             m_bootThread;
+    HANDLE                  m_bootThread = nullptr;
+    std::string             m_bootPath;
     std::atomic<bool>       m_bootDone{ false };
     std::atomic<bool>       m_quit{ false };
     std::atomic<int>        m_bootRc{ 0 };

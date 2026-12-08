@@ -1,3 +1,4 @@
+#include "../../include/ps3emu/boot_log.h"
 /*
  * ps3recomp - cellSysutil HLE implementation
  *
@@ -794,6 +795,7 @@ static void* host_quit_thread(void* unused)
     printf("[quit] the game did not exit on its own; ending it (save in flight: %s, waited %d ms) -> exit 0\n",
            ps3_savedata_busy() ? "yes, gave up" : "no", waited);
     fflush(NULL);
+    ds_boot_log_c("[boot] host quit path ending process -> exit(0)");
     exit(0);
 #ifdef _WIN32
     return 0;
@@ -809,6 +811,7 @@ int ps3_host_quitting(void) { return __atomic_load_n(&s_host_quit, __ATOMIC_ACQU
 void ps3_host_quit(const char* why)
 {
     if (__atomic_exchange_n(&s_host_quit, 1, __ATOMIC_ACQ_REL)) return;
+    ds_boot_log_c("[boot] host quit requested reason=%s", why ? why : "host");
     printf("[quit] requested (%s)\n", why ? why : "host");
     fflush(stdout);
 #ifdef _WIN32
@@ -819,5 +822,6 @@ void ps3_host_quit(const char* why)
     if (pthread_create(&th, NULL, host_quit_thread, NULL) == 0) { pthread_detach(th); return; }
 #endif
     fflush(NULL);
+    ds_boot_log_c("[boot] host quit path ending process -> exit(0)");
     exit(0);
 }

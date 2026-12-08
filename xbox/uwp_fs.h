@@ -25,12 +25,10 @@ extern "C" {
  * Otherwise out_buf is set to "". Never throws. */
 void uwp_fs_probe_usb(const char* subdir, char* out_buf, size_t cap);
 
-/* fopen that reaches USB paths via CreateFile2FromAppW. Falls back to the
- * standard CRT fopen for app-local paths. */
+/* FromApp fopen for all paths, including DevelopmentFiles, USB and LocalState. */
 FILE* uwp_fopen(const char* path, const char* mode);
 
-/* open() that reaches USB paths via CreateFile2FromAppW. Falls back to the
- * standard CRT open() for app-local paths. */
+/* FromApp open for all paths; preserves POSIX creation and binary flags. */
 int uwp_open(const char* path, int flags, int mode);
 
 /* POSIX pauses and environment over the UCRT (xbox/uwp_fs.c). The runtime's

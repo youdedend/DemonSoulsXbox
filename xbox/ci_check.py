@@ -279,7 +279,7 @@ check("MessageDialog" not in _ui_shell and "show_fatal_dialog" not in _ui_shell,
 check("rsx_d3d12_backend_ui_handles" in _ui_shell and "D3D12Overlay" in _ui_shell,
       "the shell brings the D3D12 overlay up on the backend's swap chain")
 check("m_overlay->Shutdown()" in _ui_shell and
-      _ui_shell.index("m_overlay->Shutdown()") < _ui_shell.index("m_bootThread = std::thread"),
+      _ui_shell.index("m_overlay->Shutdown()") < _ui_shell.index("ResumeThread(m_bootThread)"),
       "the overlay releases the swap chain before the guest thread starts")
 check("ui/ui_d3d12.cpp" in read(os.path.join(ROOT, "project", "CMakeLists.txt")),
       "the overlay renderer is in the UWP build")
@@ -504,6 +504,50 @@ check("IDXGIFactory5" in _desktop_vsync
       and "DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING" in _desktop_vsync
       and "s_d3d.tearing = tear ? 1 : 0;" in _desktop_vsync,
       "desktop VSync-off retains its optional tearing capability path")
+
+print("== Guest boot survival and diagnostics ==")
+_runner = read(os.path.join(PROJ, "main.cpp"))
+_loader = read(os.path.join(SDK, "runtime/ppu/ppu_loader.cpp"))
+_vm = read(os.path.join(SDK, "runtime/memory/vm.h"))
+_fs = read(os.path.join(XBOX, "uwp_fs.c"))
+check("CreateThread(nullptr, 8 * 1024 * 1024, guest_thread_entry" in _shell_cpp and
+      "STACK_SIZE_PARAM_IS_A_RESERVATION | CREATE_SUSPENDED" in _shell_cpp and
+      "std::thread([this" not in _shell_cpp,
+      "guest starts on an explicit 8 MiB reserved native stack")
+check("__except (boot_seh_filter(GetExceptionInformation()))" in _shell_cpp and
+      "InterlockedCompareExchange(&g_crashLogging" in _shell_cpp and
+      all(t in _shell_cpp for t in ("ctx->Rip", "ctx->Rsp", "tib->StackLimit", "tib->StackBase", "rsp_in_bounds", "SetThreadStackGuarantee")),
+      "guest SEH records code/address/RIP/RSP/module offset with reentrancy and stack bounds guards")
+_crash = _shell_cpp.split("static LONG boot_seh_filter", 1)[1].split("/* Redirect a CRT stream", 1)[0]
+check("WriteFile(g_log" in _crash and "FlushFileBuffers(g_log)" in _crash and
+      "std::lock_guard" not in _crash and "fflush(" not in _crash,
+      "emergency crash writes bypass heap/boot-log mutex/CRT stream locks")
+check("_wfreopen_s" in _shell_cpp and "fd != target" in _shell_cpp and
+      "doserrno=%lu" in _shell_cpp and "ds_runtime.log" in _shell_cpp,
+      "runtime redirect handles missing console descriptors, self-dup and CRT errno diagnostics")
+check("AddVectoredExceptionHandler(1, vm_commit_veh)" in _runner and
+      "mbi.State != MEM_RESERVE" in _runner and "MEM_RESERVE, PAGE_NOACCESS" in _runner,
+      "UWP reserves without commit and only demand-commits previously reserved RW data pages")
+check("vm_alloc_from_app" in _vm and "end > VM_TOTAL_SIZE" in _vm and "64ull * 1024 * 1024" in _vm,
+      "VM commit checks 64-bit range arithmetic, bounded chunks and allocation failures")
+check('FILE* f = uwp_fopen(path, "rb")' in _loader and "int is_external" not in _fs and
+      "oflags |= strchr(mode, 'b') ? _O_BINARY : _O_TEXT;" in _fs,
+      "ELF/cellFs FromApp opens include DevelopmentFiles and preserve binary bytes")
+check(all(stage in _runner for stage in ("ds_boot_main entry", "args EBOOT=", "VM/memory init begin",
+      "ELF/EBOOT load begin", "HLE registration begin", "RSX backend init begin", "PPU entry dispatch", "first RSX flip")),
+      "boot milestones bypass CRT streams from entry through first RSX flip")
+check(_shell_cpp.index("if (ds_boot_lifted_function_count() == 0)") < _shell_cpp.index("m_overlay->Shutdown()") and
+      "launchError_" in _model_h and "return g_sys_process_exit_called ? (int)g_sys_process_exit_code : rc;" in _runner,
+      "empty diagnostic builds stay on Home with a visible error; guest return failures keep their status")
+check("DWRITE_FACTORY_TYPE_ISOLATED" in _overlay_cpp and "SetFontFallback(localOnlyFallback.get())" in _overlay_cpp and
+      "layout->GetMetrics" in _overlay_cpp and "EndDraw(&tag1, &tag2)" in _overlay_cpp,
+      "overlay avoids broker font fallback, validates text layouts and tags deferred draw errors")
+if _cc:
+    _guards = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_guest_boot_guards.py")],
+                             capture_output=True, text=True, timeout=90)
+    print(_guards.stdout.strip())
+    if _guards.returncode: print(_guards.stderr.strip()[:1500])
+    check(_guards.returncode == 0, "fault-injected real redirect and VM commit bodies pass")
 
 print()
 print("== Saves are durable, not just renamed ==")
