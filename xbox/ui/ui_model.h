@@ -503,7 +503,7 @@ class UiModel {
 public:
     enum class Effect {
         None, Launch, Rescan, BrowserOpen, BrowserEnter, BrowserUp, ChooseFolder,
-        ClearSavedPath, ExportLogs, SettingsChanged
+        ClearSavedPath, ExportLogs, HardwareDryRun, SettingsChanged
     };
 
     Tab tab() const { return tab_; }
@@ -749,7 +749,7 @@ private:
             const int v = std::max(0, std::min(16, settingsFocus_ + d));
             if (v != settingsFocus_) { settingsFocus_ = v; focusRev_++; }
         } else if (tab_ == Tab::Logs && debugColumn_ == 0) {
-            const int v = std::max(0, std::min(2, debugFocus_ + d));
+            const int v = std::max(0, std::min(3, debugFocus_ + d));
             if (v != debugFocus_) { debugFocus_ = v; focusRev_++; }
         } else if (tab_ == Tab::Logs) {
             Scroll(Tab::Logs, d);
@@ -806,6 +806,7 @@ private:
             return AdjustSetting(+1);
         } else if (tab_ == Tab::Logs && debugColumn_ == 0) {
             if (debugFocus_ == 2) return Effect::ExportLogs;
+            if (debugFocus_ == 3) return scan_.status == GameStatus::Ready ? Effect::HardwareDryRun : Effect::None;
             if (debugFocus_ == 0) settings_.verboseLogging = !settings_.verboseLogging;
             else settings_.forceSafeMode = !settings_.forceSafeMode;
             return Effect::SettingsChanged;

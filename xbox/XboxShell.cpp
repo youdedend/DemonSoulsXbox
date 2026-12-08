@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <objbase.h>          /* CoInitializeEx, COINIT_MULTITHREADED, CoUninitialize */
 #include <fileapifromapp.h>   /* CreateFile2FromAppW, CreateDirectoryFromAppW */
+#include "log_rotation.h"
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -137,7 +138,7 @@ void write_locked(std::string const& s) {
 
 /* Caller holds g_log_mutex. Opens dir\ds_boot.log and writes buffered lines.
  * `disposition` is CREATE_ALWAYS for the per-launch temp file and OPEN_ALWAYS
- * (append) for LocalState, which keeps history across launches. */
+ * (append) for LocalState, after one startup rotation. Resume never rotates. */
 bool open_locked(std::wstring const& dir, DWORD disposition) {
     if (dir.empty()) return false;
     make_dirs_leaf_first(dir);
@@ -213,6 +214,13 @@ void bootlog_relocate_into_localfolder(void) {
         return;
     }
     if (local.empty()) return;
+    static std::once_flag rotateOnce;
+    std::call_once(rotateOnce, [&] {
+        unsigned long errors[2]{};
+        xbox::logs::RotateStartupLogs(local, errors);
+        for (int i = 0; i < 2; ++i)
+            if (errors[i]) bootlog("ds_boot: log rotation failed index=%d win32=%lu; preserving append log", i, errors[i]);
+    });
 
     HANDLE old_h = INVALID_HANDLE_VALUE;
     std::wstring old_path;
@@ -1371,7 +1379,7 @@ bool XboxShell::recover_graphics() {
 
 /* The one place the guest starts. Called only from Run, on a player's Launch
  * press, so nothing presents before it. */
-void XboxShell::begin_launch(std::string const& eboot) {
+void XboxShell::begin_launch(std::string const& eboot, bool diagnostic) {
     if (m_launched || m_graphicsStopped) return;
     if (rsx_d3d12_backend_device_status() < 0 && !recover_graphics()) return;
     if (!m_overlay || !m_overlay->Ready()) {
@@ -1386,18 +1394,19 @@ void XboxShell::begin_launch(std::string const& eboot) {
     }
     bootlog("ds_boot: launch requested -> %s", eboot.c_str());
 
+    m_dryRun = diagnostic || ds_boot_lifted_function_count() == 0;
+    if (m_dryRunAttempted) {
+        m_ui.SetLaunchError("Dry-run already attempted. Restart the app before another launch.");
+        return;
+    }
+    _putenv_s("PS3_HARDWARE_DRY_RUN", m_dryRun ? "1" : "0");
     if (setup_filesystem_and_env(eboot) != 0) {
         bootlog("ds_boot: launch cancelled -- setup failed (see the lines above)");
         m_ui.SetLaunchError("Guest setup failed. See ds_boot.log in LocalState for the exact step.");
         return;
     }
-
-    m_dryRun = ds_boot_lifted_function_count() == 0;
-    if (m_dryRun && m_dryRunAttempted) {
-        m_ui.SetLaunchError("Dry-run already attempted. Restart the app before another test.");
-        return;
-    }
     if (m_dryRun) bootlog("ds_boot: Full Hardware Dry-Run selected (no PPU dispatch)");
+    else bootlog("ds_boot: static PPU execution selected lifted_functions=%llu", ds_boot_lifted_function_count());
 
     /* Finish overlay work, then resync the actual current backbuffer BEFORE
      * creating/resuming the worker. A dead device is never handed to RSX. */
@@ -1583,8 +1592,8 @@ void XboxShell::Run() {
                 const uint32_t screenBefore = m_ui.screenRevision();
                 const auto effect = m_ui.Apply(xbox::ui::ActionForBit(bit));
                 using Effect = xbox::ui::UiModel::Effect;
-                if (effect == Effect::Launch) {
-                    begin_launch(m_ui.scan().readyPath);
+                if (effect == Effect::Launch || effect == Effect::HardwareDryRun) {
+                    begin_launch(m_ui.scan().readyPath, effect == Effect::HardwareDryRun);
                     break;
                 }
                 if (effect == Effect::Rescan) refresh_scan();

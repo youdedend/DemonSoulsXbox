@@ -493,7 +493,8 @@ int main(int argc, char** argv)
     derive_vfs_root(argv[1]);
     ds_boot_log_c("[boot] args EBOOT=%s VFS root=%s", argv[1], ppu_vfs_root);
 #ifdef PS3RECOMP_UWP
-    const bool dry_run = function_table_count == 0;
+    const char* diagnostic = getenv("PS3_HARDWARE_DRY_RUN");
+    const bool dry_run = function_table_count == 0 || (diagnostic && !strcmp(diagnostic, "1"));
     if (dry_run) ds_boot_log_c("[dry-run] BEGIN real ELF / VFS / RSX / XAudio2 / XInput; NO PPU dispatch");
 #endif
     ds_boot_log_c("[boot] VM/memory init begin");

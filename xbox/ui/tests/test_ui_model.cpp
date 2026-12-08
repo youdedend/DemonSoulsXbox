@@ -579,6 +579,19 @@ int main() {
         CHECK(m.HomeDetail()[0].tone == Tone::Bad, "dry-run failure is visibly red");
 
     }
+    {
+        UiModel m;
+        m.Apply(Action::TabPrev); // Home -> Logs
+        m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
+        CHECK(m.debugFocus() == 3, "diagnostic dry-run row is navigable");
+        CHECK(m.Apply(Action::Select) == UiModel::Effect::None, "dry-run requires a valid scanned ELF");
+        ScanResult ready;
+        ready.candidates = { Elf("D:/game/PS3_GAME/USRDIR/EBOOT.elf") };
+        ClassifyScan(ready); m.SetScan(ready);
+        CHECK(m.Apply(Action::Select) == UiModel::Effect::HardwareDryRun, "full builds retain explicit diagnostic action");
+        m.Apply(Action::Back);
+        CHECK(m.PrimaryLabel() == "[A] Launch Demon's Souls", "diagnostic action does not persistently replace real Launch");
+    }
     TestParamSfo();
     TestSystemRows();
     TestGate2SettingsAndBrowser();

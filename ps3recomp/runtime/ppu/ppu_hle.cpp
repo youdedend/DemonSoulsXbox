@@ -18,6 +18,8 @@
  */
 #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
 #include <chrono>
+#include <atomic>
+#include "ps3emu/boot_log.h"
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
@@ -283,8 +285,32 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
     for (int j = 0; j < ht_used; j++) ht_n[j] = 0;
 }
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
+#ifdef PS3RECOMP_UWP
+/* At most one flushed line per requested module, including fast handlers. */
+static void xbox_hle_milestone(uint32_t nid) {
+    static std::atomic<unsigned> seen{0};
+    if (seen.load(std::memory_order_relaxed) == 31) return;
+    const char* name = nullptr;
+    for (uint32_t i = 0; i < g_ctx_count; ++i)
+        if (g_ctx[i].nid == nid) { name = g_ctx[i].name; break; }
+    if (!name && g_hle_inited) {
+        auto* e = ps3_nid_table_find(&g_hle_nids, nid);
+        if (e) name = e->name;
+    }
+    if (!name) return;
+    const char* modules[] = { "cellSysmodule", "cellFs", "cellGcm", "cellAudio", "cellPad" };
+    for (unsigned i = 0; i < 5; ++i) {
+        if (!strncmp(name, modules[i], strlen(modules[i])) &&
+            !(seen.fetch_or(1u << i, std::memory_order_relaxed) & (1u << i)))
+            ds_boot_log_c("[ppu] first HLE module=%s name=%s NID=0x%08X", modules[i], name, nid);
+    }
+}
+#endif
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+#ifdef PS3RECOMP_UWP
+    xbox_hle_milestone(nid);
+#endif
     if (const hle_fast_fn f = hle_fast(nid))
         if (f(ctx)) return;
 
@@ -755,6 +781,12 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 
     ps3_nid_entry* e = g_hle_inited ? ps3_nid_table_find(&g_hle_nids, nid) : nullptr;
     if (!e || !e->handler) {
+#ifdef PS3RECOMP_UWP
+        ds_boot_log_c("[ppu] FATAL unimplemented NID=0x%08X lr=0x%08X tid=%llu; stopping (exit 4)",
+                      nid, (uint32_t)ctx->lr, (unsigned long long)ctx->thread_id);
+        fflush(stderr);
+        exit(4); /* Never fabricate CELL_OK and corrupt guest state. */
+#endif
         /* Recorded before the diagnostic paths below, several of which return
          * early. An import moving between resolved and unresolved is exactly the
          * kind of change the gate exists to catch. */

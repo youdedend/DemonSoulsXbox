@@ -5,6 +5,7 @@ Inputs are environment variables, not command-line arguments (URLs can contain
 credentials). Private inputs live under RUNNER_TEMP, never the package tree.
 """
 import os
+import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -124,10 +125,20 @@ def main():
                     h = header.read(20)
                 if len(h) != 20 or h[:6] != b'\x7fELF\x02\x02' or h[18:20] != b'\x00\x15':
                     raise ValueError('EBOOT must be decrypted ELF64 BE PPC64')
-                # Lifter output may contain guest strings; keep it out of logs.
+                # Both analysis and lifting may contain guest strings: private log only.
+                analysis = work / 'analysis'
+                tools = repo / 'ps3recomp/tools'
                 with (work / 'lifter-private.log').open('wb') as log:
-                    subprocess.run([sys.executable, str(repo / 'ps3recomp/tools/ppu_lifter.py'),
-                                    str(payload), '--output', str(output), '--jobs', '2'],
+                    subprocess.run([sys.executable, str(tools / 'ppu_loader.py'),
+                                    str(payload), '--output', str(analysis)],
+                                   check=True, stdout=log, stderr=subprocess.STDOUT)
+                    functions = analysis / 'input.functions.json'
+                    if not json.loads(functions.read_text()):
+                        raise ValueError('No OPD function analysis; supply a validated lifted archive instead')
+                    subprocess.run([sys.executable, str(tools / 'ppu_lifter.py'),
+                                    str(payload), '--functions', str(functions),
+                                    '--hle-stubs', str(analysis / 'input.imports.json'),
+                                    '--output', str(output), '--jobs', '2'],
                                    check=True, stdout=log, stderr=subprocess.STDOUT)
             selected = validate_sources(output)
         finally:
@@ -135,6 +146,9 @@ def main():
     with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
         env.write(f'RECOMP_DIR={selected.as_posix()}\n')
         env.write(f'RECOMP_BUILD_KIND={"full" if private else "hardware-dry-run"}\n')
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+            out.write(f'kind={"full-static-ppu" if private else "hardware-dry-run"}\n')
     print('Selected: real lifted PPU sources' if private else 'Selected: public hardware dry-run stub')
 
 

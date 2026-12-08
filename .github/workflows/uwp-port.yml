@@ -37,6 +37,8 @@ jobs:
           git diff --check
 
   uwp-build:
+    outputs:
+      recomp_kind: ${{ steps.recomp.outputs.kind }}
     # Skip CI on the debug commits that publish the build log back to the repo
     # (prevents an infinite loop). Anchored to the subject line so ordinary
     # prose mentioning the log file -- e.g. a commit that fixes the reporter --
@@ -392,6 +394,7 @@ jobs:
           Get-ChildItem -LiteralPath $rtDir | ForEach-Object { Write-Host ("  runtime dll: {0}  {1} bytes" -f $_.Name, $_.Length) }
 
       - name: Select public stub or private full recomp sources
+        id: recomp
         shell: pwsh
         env:
           RECOMP_MODE: ${{ inputs.recomp_mode || 'auto' }}
@@ -869,7 +872,7 @@ jobs:
   publish-rolling-prerelease:
     name: Publish rolling Xbox Pre-release
     needs: [uwp-build, host-regressions]
-    if: github.event_name == 'push' && needs.uwp-build.result == 'success' && needs.host-regressions.result == 'success'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.uwp-build.result == 'success' && needs.host-regressions.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -887,6 +890,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           ROLLING_TAG: xbox-rolling
+          RECOMP_KIND: ${{ needs.uwp-build.outputs.recomp_kind }}
         with:
           script: |
             const fs = require('fs');
@@ -918,6 +922,10 @@ jobs:
               'Rolling Xbox Dev Mode package (rebuilt on each successful push).',
               '',
               `Commit: ${context.sha}`,
+              `Execution mode: ${process.env.RECOMP_KIND}`,
+              process.env.RECOMP_KIND === 'full-static-ppu'
+                ? 'Static PPU build. Requires the matching user-supplied ELF; gameplay is not verified.'
+                : 'Diagnostic package: lifted_functions=0. Hardware Dry-Run only; no guest PPU execution.',
               `Workflow run: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
               '',
               'Install assets: `DemonSoulsXbox.msix` and `DemonSoulsXbox.cer`.',

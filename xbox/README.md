@@ -23,8 +23,9 @@ A pass means **loader / I-O / device readiness**, not playable recompilation,
 visual correctness, audible output, full HLE coverage, or measured gameplay
 memory usage. Any missing controller/device/read or failed Present fails the
 run. Restart the app before another attempt (VM/image state is single-shot).
-These new checks need hardware verification; prior Series S feedback confirmed
-only font memory streams and boot-log export at `7d8542f`.
+**Hardware verified:** the user supplied Series S boot/runtime logs for
+`19fc65d`: the complete dry-run passed, worker returned 0, and the post-test
+overlay presented successfully. This is not gameplay or audible-output proof.
 
 ## Optional private full PPU sources in CI
 
@@ -35,8 +36,13 @@ Configure repository Actions secrets (never commit game files or URLs):
   and a nonzero literal `function_table_count` from this repository's lifter.
   Include all companion headers in that directory. Archive takes precedence.
 - `RECOMP_EBOOT_URL`: HTTPS URL to your legally obtained **decrypted ELF64 BE
-  PPC64** EBOOT. CI runs `ps3recomp/tools/ppu_lifter.py --jobs 2` to create PPU
-  sources. Encrypted SELF is rejected; CI does not decrypt or fetch firmware.
+  PPC64** EBOOT. CI first runs `ps3recomp/tools/ppu_loader.py`, then the
+  lifter with `--functions input.functions.json --hle-stubs input.imports.json
+  --jobs 2`. This preserves OPD/TOC analysis and routes firmware trampolines
+  through HLE instead of lifting their literal unpatched instructions.
+  Empty OPD analysis fails closed: use a validated lifted archive for an image
+  requiring additional analysis. Encrypted SELF is rejected; CI does not decrypt
+  or fetch firmware.
 
 Push builds use the inputs automatically when configured. **Run workflow →
 recomp_mode** supports `auto` (default), `stub` (force public dry-run), or `full`
@@ -52,8 +58,54 @@ supply inputs you are authorized to compile and distribute in that form.
 This selects real lifted **PPU** sources, not an interpreter or dummy table.
 The workflow still has SPU lifting disabled; game-specific PRX/SPU integration,
 HLE coverage, lifter correctness and performance remain separate requirements.
-A successful full PPU build is not a promise of full gameplay. No private
-input was available to validate that optional path end-to-end in this change.
+A successful full PPU build is not a promise of full gameplay. The current
+pipeline is tested with a synthetic ELF carrying a real entry OPD, an import
+table and PPC instructions: analyze → lift → compile → execute entry and HLE
+stub. **No retail EBOOT/lift was available for this change**, so real Demon's
+Souls PPU execution remains blocked on a matching private input and a console
+run. Do not infer real-game compatibility from that synthetic test.
+
+### Phone-only supported route (no PC recompilation)
+
+1. Obtain a private HTTPS download location for your own decrypted EBOOT or
+   validated lift; configure one of the Actions secrets above in GitHub's web
+   repository Settings → Secrets and variables → Actions (phone browser works;
+   desktop-site mode may be needed). Do not put game data/URLs into issues,
+   commits or workflow inputs.
+2. Actions → **UWP Build** → Run workflow → select your current branch →
+   `recomp_mode: full`. This **fails** without private input, never falls back
+   to a misleading dry-run success. Both push and manual successful builds
+   publish the rolling pre-release. The release body reports the execution mode.
+3. Install the matching `.msix` and `.cer` from that run through Device Portal.
+   Keep the **exact same ELF** that produced the lift on Xbox. Merely choosing a
+   different ELF in the scanner does not recompile it; differing regions or
+   patches need a separate matching lift. There is no on-console PPU interpreter,
+   on-console Python/compiler, or runtime loading of native lifted sources.
+4. In a nonempty build, Home **Launch Demon's Souls** enters the existing
+   `ppu_recomp_register` → HLE/syscall registration → `ppu_run` path. Look for
+   `[boot] PPU entry dispatch OPD=0x01916138` for the tested user image, followed
+   by `[ppu] executing entry OPD=... code=... toc=...`. Addresses come from the
+   ELF, not a hardcoded dispatch to that one retail revision.
+5. **Debug & Logs → Hardware Dry-Run** remains available even in full builds.
+   Restart after diagnostics before starting any other run; guest VM state is
+   single-shot. A stub build still offers only dry-run from Home.
+
+UWP milestones immediately flush the first 20 syscalls, first call into each of
+`cellSysmodule`, `cellFs`, `cellGcm*`, `cellAudio`, `cellPad`, and the first
+nonempty consumed RSX FIFO. Unsupported NIDs/syscalls and unresolved indirect
+PPU code targets emit a fatal diagnostic and stop with nonzero exit status
+instead of silently fabricating success. These are reachability milestones,
+not a claim that those modules are fully implemented.
+
+### Per-process logs
+
+On first LocalState access at process startup, rotate `ds_boot.log` to
+`ds_boot_prev.log` and `ds_runtime.log` to `ds_runtime_prev.log`, replacing only
+the previous generation via FromApp file APIs. Resume, export and guest launch
+do not rotate. New log writes append within the same process. If rename fails,
+keep existing data, report the OS error and continue append rather than losing
+diagnostics. `ds_boot_export.log` remains an explicit/automatic snapshot; a new
+export replaces it.
 
 ## Live Series S guest-start diagnostics
 

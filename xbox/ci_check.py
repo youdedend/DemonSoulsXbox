@@ -600,7 +600,7 @@ check('FILE* f = uwp_fopen(path, "rb")' in _loader and "int is_external" not in 
 check(all(stage in _runner for stage in ("ds_boot_main entry", "args EBOOT=", "VM/memory init begin",
       "ELF/EBOOT load begin", "HLE registration begin", "RSX backend init begin", "PPU entry dispatch", "first RSX flip")),
       "boot milestones bypass CRT streams from entry through first RSX flip")
-check("m_dryRun = ds_boot_lifted_function_count() == 0" in _shell_cpp and
+check("m_dryRun = diagnostic || ds_boot_lifted_function_count() == 0" in _shell_cpp and
       "m_ui.SetDryRunResult(m_bootRc == 0)" in _shell_cpp and "if (dry_run)" in _runner and
       "ppu_fs_hardware_dry_run(scratch)" in _runner and "rsx_d3d12_backend_test_frames(3)" in _runner and
       "cellAudioHardwareDryRun()" in _runner and "XInputGetState" in _runner and
@@ -611,6 +611,25 @@ check("CreateCustomFontFileReference" in _overlay_cpp and "PackageFontStream" in
       "DWRITE_FACTORY_TYPE_ISOLATED" in _overlay_cpp and "SetFontFallback(localOnlyFallback.get())" in _overlay_cpp and
       "layout->GetMetrics" in _overlay_cpp and "EndDraw(&tag1, &tag2)" in _overlay_cpp,
       "overlay avoids broker font fallback, validates text layouts and tags deferred draw errors")
+_milestones = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_ppu_milestones.py")],
+                             capture_output=True, text=True, timeout=40)
+print(_milestones.stdout, end="")
+if _milestones.returncode: print(_milestones.stderr)
+check(_milestones.returncode == 0, "actual UWP first-module logging and fail-closed missing NID/syscall bodies pass")
+_rotation = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_startup_logs.py")],
+                           capture_output=True, text=True, timeout=40)
+print(_rotation.stdout, end="")
+if _rotation.returncode: print(_rotation.stderr)
+check(_rotation.returncode == 0, "startup log rotation preserves previous generation and never rotates on repeat launch")
+check('getenv("PS3_HARDWARE_DRY_RUN")' in _runner and
+      'Effect::HardwareDryRun' in _shell_cpp and
+      '_putenv_s("PS3_HARDWARE_DRY_RUN", m_dryRun ? "1" : "0")' in _shell_cpp,
+      "full static builds expose a consumed, explicit diagnostic dry-run selection")
+_hle = read(os.path.join(SDK, "runtime/ppu/ppu_hle.cpp"))
+check(all(x in _hle for x in ('first HLE module=', 'FATAL unimplemented NID=', 'exit(4)', 'xbox_hle_milestone(nid)')) and
+      all(x in _loader for x in ('[ppu] syscall=', 'FATAL unimplemented syscall=', 'exit(5)', 'stopping (exit 6)')) and
+      'first RSX command buffer consumed' in read(os.path.join(SDK, "libs/video/cellGcmSys.c")),
+      "UWP execution has flushed HLE/syscall/FIFO milestones and explicit fatal missing dispatch diagnostics")
 _prepare = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_prepare_recomp.py")],
                           capture_output=True, text=True)
 print(_prepare.stdout, end="")
@@ -624,6 +643,9 @@ _xa_imports = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_xau
                              capture_output=True, text=True, timeout=30)
 check(_xa_imports.returncode == 0, "XAudio2 import audit accepts SDK named/ordinal imports and rejects absent/loader evidence")
 if _xa_imports.returncode: print(_xa_imports.stderr)
+check('--hle-stubs' in read(os.path.join(XBOX, "prepare_recomp.py")) and
+      "ppu_loader.py" in read(os.path.join(XBOX, "prepare_recomp.py")),
+      "private ELF pipeline analyzes OPDs/imports before lifting HLE stub dispatch")
 check("secrets.RECOMP_ARCHIVE_URL" in _workflow and "secrets.RECOMP_EBOOT_URL" in _workflow and
       "-DRECOMP_DIR=$env:RECOMP_DIR" in _workflow and "recomp_mode:" in _workflow,
       "workflow supports optional private PPU input and explicit stub/full dispatch modes")
@@ -718,7 +740,7 @@ check("--dumpbin $imports" in _wf,
 check("name: uwp-release" in _wf and "name: uwp-diagnostics" in _wf,
       "release artifact split from diagnostics")
 check("publish-rolling-prerelease:" in _wf and "needs: [uwp-build, host-regressions]" in _wf
-      and "if: github.event_name == 'push'" in _wf,
+      and "if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch')" in _wf,
       "successful push builds publish through a dependent rolling-release job")
 check("ROLLING_TAG: xbox-rolling" in _wf and "prerelease: true" in _wf
       and "make_latest: 'false'" in _wf,

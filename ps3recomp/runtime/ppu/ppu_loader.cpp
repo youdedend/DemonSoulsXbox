@@ -3049,6 +3049,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
             return;
         }
     }
+#ifdef PS3RECOMP_UWP
+    ds_boot_log_c("[ppu] FATAL unresolved PPU target=0x%08X lr=0x%08X tid=%llu; stopping (exit 6)",
+                  (uint32_t)ctx->ctr, (uint32_t)ctx->lr, (unsigned long long)ctx->thread_id);
+    fflush(stderr);
+    exit(6);
+#endif
     /* Stuck-loop guard: a divergence (e.g. an object with a null function
      * pointer) can make the game spin on the same unresolved target forever.
      * Detect a long run of identical unresolved targets and bail so the run
@@ -3306,6 +3312,13 @@ extern "C" void lv2_syscall(ppu_context* ctx)
           const char* e = getenv("PPU_GUARD_EA");
           if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
     uint64_t num = ctx->gpr[11];
+#ifdef PS3RECOMP_UWP
+    static std::atomic<unsigned> first_syscalls{0};
+    if (first_syscalls.load(std::memory_order_relaxed) < 20 &&
+        first_syscalls.fetch_add(1, std::memory_order_relaxed) < 20)
+        ds_boot_log_c("[ppu] syscall=%llu lr=0x%08X tid=%llu", (unsigned long long)num,
+                      (uint32_t)ctx->lr, (unsigned long long)ctx->thread_id);
+#endif
     /* Deliver pending GCM vblank/flip/user callbacks at the timer sleeps too,
      * not only at HLE imports (ppu_hle.cpp): on hardware they fire
      * asynchronously, and a guest thread that polls with usleep alone would
@@ -3585,6 +3598,12 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                 return;
             }
         }
+#ifdef PS3RECOMP_UWP
+        ds_boot_log_c("[ppu] FATAL unimplemented syscall=%llu lr=0x%08X; stopping (exit 5)",
+                      (unsigned long long)num, (uint32_t)ctx->lr);
+        fflush(stderr);
+        exit(5);
+#endif
         static int logged = 0;
         if (logged < 30) {
             fprintf(stderr, "[ppu] lv2_syscall %llu (stub)\n", (unsigned long long)num);
@@ -4177,6 +4196,8 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     ppu_fn fn = ppu_lookup(code);
     if (!fn) { ds_boot_log_c("[boot] ERROR PPU entry code=0x%08X not registered; lifted_functions=%llu", code, (unsigned long long)function_table_count); fprintf(stderr, "[ppu] entry code 0x%08X not registered\n", code); return -1; }
 
+    ds_boot_log_c("[ppu] executing entry OPD=0x%08X code=0x%08X toc=0x%08X lifted_functions=%llu",
+                  entry_opd, code, toc, (unsigned long long)function_table_count);
     ppu_context ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.gpr[1] = stack_top;   /* stack pointer */

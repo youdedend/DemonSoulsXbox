@@ -128,7 +128,7 @@ private:
     void start_overlay();
     bool recover_graphics();
     void stop_graphics(std::string const& error);
-    void begin_launch(std::string const& eboot);
+    void begin_launch(std::string const& eboot, bool diagnostic = false);
     static DWORD WINAPI guest_thread_entry(void* self);
     DWORD run_boot_thread();
 

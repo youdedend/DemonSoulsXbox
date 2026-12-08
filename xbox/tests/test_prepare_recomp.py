@@ -5,6 +5,8 @@ import io
 import os
 from pathlib import Path
 import struct
+import subprocess
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -91,18 +93,69 @@ class PrepareTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             envfile = Path(tmp) / 'env'
             def download(url, dest):
-                code = bytes.fromhex('7c0802a6 f8010010 f821ff81 38210080 e8010010 7c0803a6 4e800020')
-                elf = bytearray(0x1000)
+                code = bytes.fromhex('3860002a 4e800020') + bytes(56)  # li r3,42; blr
+                # Real ELFv1 entry OPD, text+data segments and OPD section.
+                elf = bytearray(0x2200)
                 elf[:16] = b'\x7fELF\x02\x02\x01' + bytes(9)
-                struct.pack_into('>HHIQQQIHHHHHH', elf, 16, 2, 21, 1, 0x10000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+                struct.pack_into('>HHIQQQIHHHHHH', elf, 16, 2, 21, 1, 0x20000, 64, 0x200, 0, 64, 56, 3, 64, 2, 0)
                 struct.pack_into('>IIQQQQQQ', elf, 64, 1, 5, 0x1000, 0x10000, 0x10000, len(code), len(code), 0x1000)
-                dest.write_bytes(elf + code)
+                struct.pack_into('>IIQQQQQQ', elf, 120, 1, 6, 0x2000, 0x20000, 0x20000, 0x200, 0x200, 0x1000)
+                struct.pack_into('>IIQQQQIIQQ', elf, 0x240, 0, 1, 3, 0x20000, 0x2000, 8, 0, 0, 8, 0)
+                elf[0x1000:0x1000+len(code)] = code
+                struct.pack_into('>II', elf, 0x2000, 0x10000, 0x20008)
+                struct.pack_into('>IIQQQQQQ', elf, 176, 0x60000002, 4, 0x2100, 0x20100, 0x20100, 32, 32, 4)
+                struct.pack_into('>IIIIIIII', elf, 0x2100, 32, 0x1B434CEC, 0, 0, 0, 0, 0x20120, 0x20140)
+                elf[0x2120] = 32
+                struct.pack_into('>H', elf, 0x2126, 1)
+                struct.pack_into('>III', elf, 0x2130, 0x20150, 0x20170, 0x20180)
+                elf[0x2150:0x2157] = b'cellFs\0'
+                struct.pack_into('>I', elf, 0x2170, 0x12345678)
+                struct.pack_into('>I', elf, 0x2180, 0x10020)
+                dest.write_bytes(elf)
             with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'RECOMP_MODE': 'full',
                     'RECOMP_ARCHIVE_URL': '', 'RECOMP_EBOOT_URL': 'https://private',
                     'RUNNER_TEMP': tmp, 'GITHUB_ENV': str(envfile)}, clear=False), patch.object(p, 'download', download):
                 p.main()
             self.assertIn('RECOMP_BUILD_KIND=full', envfile.read_text())
             self.assertFalse((Path(tmp) / 'ds-private-recomp/input').exists())
+            # Execute the real lifter output through its generated function table.
+            # Synthetic fixture only: this is NOT evidence of a retail game boot.
+            compiler = shutil.which('c++')
+            if compiler:
+                sources = Path(tmp) / 'ds-private-recomp/sources'
+                harness = sources / 'harness.cpp'
+                harness.write_text('''#include "ppu_recomp.h"
+#include <cassert>
+extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx) {
+    assert(nid == 0x12345678);
+    ctx->gpr[3] = 123;
+}
+int main() {
+    assert(function_table_count >= 2);
+    bool entry=false, hle=false;
+    ppu_context ctx{};
+    ctx.gpr[2] = 0x20008;
+    for (uint64_t i=0; i<function_table_count; ++i) {
+        if (function_table[i].addr == 0x10000) {
+            function_table[i].func(&ctx);
+            assert(ctx.gpr[3] == 42);
+            entry=true;
+        }
+        if (function_table[i].addr == 0x10020) {
+            function_table[i].func(&ctx);
+            assert(ctx.gpr[3] == 123);
+            hle=true;
+        }
+    }
+    return entry && hle ? 0 : 1;
+}
+''')
+                exe = Path(tmp) / 'lifted-entry'
+                subprocess.run([compiler, '-std=c++20', '-O2', '-I'+str(sources), '-I'+str(Path(__file__).resolve().parents[2] / 'ps3recomp/runtime/ppu'),
+                                *map(str, sources.glob('*.c')), *map(str, sources.glob('*.cpp')),
+                                '-o', str(exe)], check=True)
+                subprocess.run([str(exe)], check=True, timeout=10)
+
 
 
 if __name__ == '__main__':

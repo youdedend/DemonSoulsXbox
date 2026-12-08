@@ -2102,7 +2102,13 @@ void cellGcm_rsx_process_fifo(void)
     const u32 st_get0 = s_fifo_getoff;
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
     gcm_rsx_process_fifo_unlocked();
+    const u32 completed_get = s_fifo_getoff;
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+#ifdef PS3RECOMP_UWP
+    static atomic_flag first_submission = ATOMIC_FLAG_INIT;
+    if (completed_get != st_get0 && !atomic_flag_test_and_set(&first_submission))
+        ds_boot_log_c("[ppu] first RSX command buffer consumed get=0x%08X -> 0x%08X", st_get0, completed_get);
+#endif
     if (st) {
         static uint64_t w0, busy_ns; static unsigned long long passes, idle, more0, kicks0;
         const uint64_t t1 = ps3_ft_now();

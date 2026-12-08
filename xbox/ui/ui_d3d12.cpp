@@ -981,13 +981,14 @@ void DrawLogs(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     }
     Text(I, "Debug Controls", kLogsLeft.l + 28.0f, 570.0f, 440.0f, 36.0f, 28.0f,
          DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    const char* labels[3] = { "Verbose Logging", "Force Safe Mode on next boot", "Flush / Export Logs" };
-    const char* values[3] = {
+    const char* labels[4] = { "Verbose Logging", "Force Safe Mode on next boot", "Flush / Export Logs", "Hardware Dry-Run" };
+    const char* values[4] = {
         m.verboseLogging() ? "ON" : "OFF",
         m.forceSafeModeNextBoot() ? "ON" : "OFF",
-        "Y  EXPORT TO LocalState\\ds_boot_export.log"
+        "Y  EXPORT TO LocalState\\ds_boot_export.log",
+        "A  DIAGNOSTIC / NO PPU DISPATCH"
     };
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const Rect rc = { kLogsLeft.l + 24.0f, 612.0f + i * 78.0f, kLogsLeft.r - 24.0f, 672.0f + i * 78.0f };
         if (m.debugColumn() == 0 && i == m.debugFocus()) {
             FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
