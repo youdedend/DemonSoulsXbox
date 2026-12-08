@@ -50,9 +50,9 @@
  * OutputDebugStringA, QueryPerformanceCounter, GetLastError, GetModuleFileNameA,
  * VirtualAlloc/VirtualProtect, CreateThread, Sleep -- is WINAPI_PARTITION_APP
  * in the SDK and needs no shim. AddVectoredExceptionHandler is the one
- * exception (DESKTOP-only); project/main.cpp already compiles its only use out
- * under UWP, and this header supplies a stub so a future call site fails
- * closed instead of breaking the build.
+ * exception (DESKTOP-only); the UWP runner uses bounded explicit MEM_COMMIT,
+ * not a fault handler. This stub means unavailable, never successful paging:
+ * no UWP initialization or allocator may depend on its return value.
  */
 #ifndef PS3RECOMP_UWP_WIN32_SHIM_H
 #define PS3RECOMP_UWP_WIN32_SHIM_H

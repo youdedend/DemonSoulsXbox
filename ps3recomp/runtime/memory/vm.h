@@ -70,7 +70,9 @@ static inline void* vm_alloc_from_app(void* address, SIZE_T bytes, DWORD type, D
 #define VM_MAIN_MEM_BASE    0x00010000u
 #define VM_MAIN_MEM_SIZE    0x10000000u      /* 256 MB main memory */
 #define VM_RSX_BASE         0x10000000u
-#define VM_RSX_SIZE         0x10000000u      /* 256 MB RSX */
+#define VM_RSX_SIZE         0x10000000u      /* 256 MB RSX mapped-main aperture */
+#define VM_RSX_LOCAL_BASE   0xC0000000u      /* cellGcm localAddress */
+#define VM_RSX_LOCAL_SIZE   0x10000000u      /* 256 MiB local VRAM */
 #define VM_SPU_BASE         0x30000000u
 #define VM_SPU_WINDOW_SIZE  0x00040000u      /* 256 KB per SPU LS */
 #define VM_STACK_BASE       0xD0000000u
@@ -190,6 +192,10 @@ extern uint32_t ppu_vm_size;
  * -----------------------------------------------------------------------*/
 
 static inline void vm_shutdown(void);
+static inline int32_t vm_commit(uint32_t addr, uint32_t size);
+#ifdef PS3RECOMP_UWP
+static inline int32_t vm_uwp_commit_boot_regions(void);
+#endif
 
 /*
  * Reserve the host address range and commit the main memory region.
@@ -238,6 +244,12 @@ static inline int32_t vm_init(void)
     }
     if (!vm_base) return CELL_ENOMEM;
 
+#ifdef PS3RECOMP_UWP
+    if (vm_uwp_commit_boot_regions() != CELL_OK) {
+        vm_shutdown();
+        return CELL_ENOMEM;
+    }
+#else
     /* Commit main memory region (256 MB, read/write) */
     if (!PS3_ALLOC(vm_base + VM_MAIN_MEM_BASE, VM_MAIN_MEM_SIZE,
                    MEM_COMMIT, PAGE_READWRITE)) {
@@ -253,6 +265,7 @@ static inline int32_t vm_init(void)
         vm_base = NULL;
         return CELL_ENOMEM;
     }
+#endif
 
 #else /* POSIX */
     /* Over-map and trim: ask for twice the space, keep the 4 GB aligned window
@@ -361,6 +374,44 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
     return CELL_OK;
 }
 
+#ifdef PS3RECOMP_UWP
+/* No fault-driven commitment on Xbox. Keep unowned holes inaccessible; commit
+ * the fixed boot windows shared by the runner and vm_init. The main window
+ * includes the low compatibility page used by existing HLE diagnostics. Main
+ * + local VRAM + stack/TLS/SPU/HLE scratch = 563 MiB + 64 KiB, NOT 4 GiB.
+ * User/mmapper, heap, audio, extra stacks and RSX IO backing commit explicitly
+ * when allocated. vm_commit limits individual OS requests to 64 MiB. */
+static inline int32_t vm_uwp_commit_boot_regions(void)
+{
+    static const struct { uint32_t base, size; const char* name; } fixed[] = {
+        {0, VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE, "main + low compatibility page"},
+        {VM_RSX_LOCAL_BASE, VM_RSX_LOCAL_SIZE, "RSX local VRAM"},
+        {VM_STACK_BASE, 0x01000000u, "initial worker stacks"},
+        {VM_CB_STACK_BASE, VM_CB_STACK_REGION, "HLE callback stacks"},
+        {VM_PPU_TLS_BASE, VM_PPU_TLS_SIZE, "PPU TLS"},
+        {VM_SPU_BASE, 8u * VM_SPU_WINDOW_SIZE, "SPU local-store windows"}
+    };
+    ds_boot_log_c("[vm] VEH unavailable on UWP; using explicit MEM_COMMIT (no registration attempted)");
+    uint64_t total = 0;
+    for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; ++i) {
+        if (vm_commit(fixed[i].base, fixed[i].size) != CELL_OK) {
+            ds_boot_log_c("[vm] ERROR boot commit %s addr=0x%08X bytes=%u", fixed[i].name, fixed[i].base, fixed[i].size);
+            return CELL_ENOMEM;
+        }
+        total += fixed[i].size;
+        ds_boot_log_c("[vm] committed %s addr=0x%08X bytes=%u RW", fixed[i].name, fixed[i].base, fixed[i].size);
+    }
+    if (vm_commit(VM_HLE_INJECT_BASE, VM_HLE_INJECT_SIZE) != CELL_OK) {
+        ds_boot_log_c("[vm] ERROR boot commit HLE/SFO/RSX scratch addr=0x%08X", VM_HLE_INJECT_BASE);
+        return CELL_ENOMEM;
+    }
+    total += VM_HLE_INJECT_SIZE;
+    ds_boot_log_c("[vm] explicit boot regions ready bytes=%llu; remaining guest holes reserved/noaccess",
+                  (unsigned long long)total);
+    return CELL_OK;
+}
+#endif
+
 static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int write, int exec)
 {
     if (!VM_READY) return CELL_EFAULT;
@@ -446,6 +497,10 @@ static inline uint32_t vm_stack_allocate(vm_stack_alloc* sa, uint32_t stack_size
      * 16 KB host would either refuse the mprotect or protect part of the
      * stack itself. On a 4 KB host this is the layout it always was. */
     uint32_t pg = vm_host_page_size();
+#ifdef PS3RECOMP_UWP
+    if (!stack_size || sa->next_addr > sa->region_end ||
+        (uint64_t)stack_size + 2ull * pg > sa->region_end - (uint64_t)sa->next_addr) return 0;
+#endif
     stack_size = VM_ALIGN_UP(stack_size, pg);
 
     /* Add a guard page */
@@ -455,10 +510,20 @@ static inline uint32_t vm_stack_allocate(vm_stack_alloc* sa, uint32_t stack_size
         return 0; /* out of stack space */
 
     uint32_t base = sa->next_addr;
-    sa->next_addr += total;
-
+#ifdef PS3RECOMP_UWP
+    if (vm_commit(base, total) != CELL_OK) {
+        ds_boot_log_c("[vm] ERROR worker stack commit addr=0x%08X bytes=%u", base, total);
+        return 0;
+    }
+    if (vm_protect(base, pg, 0, 0, 0) != CELL_OK) {
+        ds_boot_log_c("[vm] ERROR worker stack guard addr=0x%08X", base);
+        return 0;
+    }
+#else
     /* Guard page at the bottom (no access) */
     vm_protect(base, pg, 0, 0, 0);
+#endif
+    sa->next_addr += total;
 
     return base + pg; /* skip the guard page */
 }

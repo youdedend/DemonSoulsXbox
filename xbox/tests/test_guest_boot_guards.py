@@ -90,7 +90,7 @@ int main() {
 }
 ''')
     vm = (ROOT / "ps3recomp/runtime/memory/vm.h").read_text()
-    commit = vm[vm.index("static inline int32_t vm_commit("):vm.index("\nstatic inline int32_t vm_protect")]
+    commit = vm[vm.index("static inline int32_t vm_commit(uint32_t addr, uint32_t size)\n{"):vm.index("\n#ifdef PS3RECOMP_UWP\n/* No fault-driven commitment")]
     run_fixture("commit", r'''
 #include <cstdint>
 #include <cstddef>

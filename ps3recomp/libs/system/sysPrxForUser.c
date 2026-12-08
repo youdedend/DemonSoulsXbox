@@ -879,6 +879,9 @@ static u32 yz_bin_for(u32 need)
 static u32 yz_heap_alloc(u32 size, u32 align)
 {
     if (align < 16) align = 16;
+#ifdef PS3RECOMP_UWP
+    if ((align & (align - 1)) || (uint64_t)size + align + 16 > VM_HLE_HEAP_SIZE) return 0;
+#endif
     u32 need = size + align + 16;         /* header + worst-case alignment pad */
     u32 b = yz_bin_for(need);
     u32 raw;
@@ -890,6 +893,12 @@ static u32 yz_heap_alloc(u32 size, u32 align)
     } else {
         if (s_heap_bump == 0) s_heap_bump = YZ_HEAP_BASE;
         raw = s_heap_bump;
+#ifdef PS3RECOMP_UWP
+        if ((uint64_t)raw + (1u << b) > YZ_HEAP_END || vm_commit(raw, 1u << b) != CELL_OK) {
+            ds_boot_log_c("[heap] ERROR explicit HLE heap commit addr=0x%08X bytes=%u", raw, 1u << b);
+            slot_unlock(); return 0;
+        }
+#endif
         s_heap_bump += (1u << b);
         if (s_heap_bump > YZ_HEAP_END) { slot_unlock(); return 0; }
     }

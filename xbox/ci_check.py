@@ -529,9 +529,18 @@ check('_wfreopen_s(&reopened, L"NUL"' in _shell_cpp and
       _shell_cpp.split("bool redirect_runtime_log(", 1)[1].split("/* A default:", 1)[0].count("CreateFile2FromAppW(") == 1 and
       'ds_boot_log_c("%s", message)' in _shell_cpp and "RAM file/BSS readback verified" in _loader,
       "runtime opens once, never freopens log path, and dual-logs RSX / verified ELF milestones")
-check("AddVectoredExceptionHandler(1, vm_commit_veh)" in _runner and
-      "mbi.State != MEM_RESERVE" in _runner and "MEM_RESERVE, PAGE_NOACCESS" in _runner,
-      "UWP reserves without commit and only demand-commits previously reserved RW data pages")
+_uwp_vm = _runner.split("static bool alloc_guest_vm(void)", 1)[1].split("#elif defined(PS3RECOMP_UWP)", 1)[1].split("#else\n    /* No vectored", 1)[0]
+check("AddVectoredExceptionHandler" not in _uwp_vm and
+      "vm_uwp_commit_boot_regions()" in _uwp_vm and "MEM_RESERVE, PAGE_NOACCESS" in _uwp_vm and
+      "VEH unavailable on UWP; using explicit MEM_COMMIT" in _vm and
+      "VM_RSX_LOCAL_BASE" in _vm and "VM_CB_STACK_BASE" in _vm,
+      "UWP explicitly commits bounded boot RAM without any VEH registration dependency")
+check("vm_commit(base, total)" in _vm and
+      "vm_commit(raw, 1u << b)" in read(os.path.join(SDK, "libs/system/sysPrxForUser.c")) and
+      "vm_commit(ea, size)" in read(os.path.join(SDK, "libs/video/sys_rsx.c")) and
+      "vm_commit(ea, size)" in read(os.path.join(SDK, "libs/video/cellGcmSys.c")) and
+      "vm_commit(SPU_RAW_BASE + n * SPU_RAW_STRIDE, SPU_RAW_STRIDE)" in read(os.path.join(SDK, "runtime/spu/spu_raw.c")),
+      "UWP stacks/HLE heap/RSX IO/raw SPU windows commit before publication or writes")
 check("vm_alloc_from_app" in _vm and "end > VM_TOTAL_SIZE" in _vm and "64ull * 1024 * 1024" in _vm,
       "VM commit checks 64-bit range arithmetic, bounded chunks and allocation failures")
 check('FILE* f = uwp_fopen(path, "rb")' in _loader and "int is_external" not in _fs and
@@ -566,6 +575,12 @@ if _cc:
     print(_dry.stdout, end="")
     if _dry.returncode: print(_dry.stderr)
     check(_dry.returncode == 0, "actual dry-run and cellFs ABI wrappers fail closed at every tested stage")
+    if sys.platform.startswith("linux"):
+        _explicit = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_explicit_uwp_memory.py")],
+                                   capture_output=True, text=True, timeout=90)
+        print(_explicit.stdout, end="")
+        if _explicit.returncode: print(_explicit.stderr)
+        check(_explicit.returncode == 0, "actual UWP runner/vm_init commit without VEH, release on failures, preserve inaccessible holes/guard")
     _guards = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_guest_boot_guards.py")],
                              capture_output=True, text=True, timeout=90)
     print(_guards.stdout.strip())

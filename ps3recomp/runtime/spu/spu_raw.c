@@ -28,6 +28,9 @@
  */
 
 #include "spu_raw.h"
+#ifdef PS3RECOMP_UWP
+#include "../memory/vm.h"
+#endif
 #include "spu_context.h"
 #include "spu_workload.h"
 #include "spu_lifted_job.h"
@@ -650,6 +653,12 @@ static int64_t sc_raw_spu_create(ppu_context* ctx)
     uint32_t id_ea = (uint32_t)ctx->gpr[3];
     for (uint32_t n = 0; n < SPU_RAW_COUNT; n++) {
         if (s_spu[n].used) continue;
+#ifdef PS3RECOMP_UWP
+        if (vm_commit(SPU_RAW_BASE + n * SPU_RAW_STRIDE, SPU_RAW_STRIDE) != CELL_OK) {
+            ds_boot_log_c("[spu-raw] ERROR explicit LS/MMIO commit slot=%u", n);
+            return (int64_t)(int32_t)CELL_ENOMEM;
+        }
+#endif
         s_spu[n].used = 1;
         s_spu[n].base = SPU_RAW_BASE + n * SPU_RAW_STRIDE;
 

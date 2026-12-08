@@ -9,7 +9,7 @@
 ## Full Hardware Dry-Run (stub package)
 
 Select your decrypted PS3 EBOOT, then press **A: Full Hardware Dry-Run**.
-The 8 MiB guest worker enters `ds_boot_main`, reserves demand-committed RAM,
+The 8 MiB guest worker enters `ds_boot_main`, reserves guest address space and explicitly commits the fixed startup RAM,
 validates/loads real ELF PT_LOAD segments, derives the disc VFS root, calls the
 actual cellFsOpen/Read/Close guest handlers against
 `/dev_bdvd/PS3_GAME/USRDIR/EBOOT.elf`, initializes/reuses the RSX D3D12 backend,
@@ -73,14 +73,24 @@ in this revision still need fresh hardware verification:
   guarantee. Fatal SEH writes code, exception/access address, RIP, RSP, stack
   bounds and module+offset without scanning stack memory or taking the normal
   boot-log/CRT locks. Background unhandled faults and SIGABRT are logged too.
-- The 4 GiB guest arena is an aligned **virtual reservation**, not a 4 GiB
-  physical commit. Install the missing demand-commit VEH, only commit reserved
-  data pages in 64 KiB units, and explicitly commit ELF segments before writes.
-  `vm_commit` rejects overflowing ranges and splits requests into <=64 MiB
-  chunks; failures return before memcpy/memset. `sys_memory` retains its 213 MiB
-  guest user-pool cap; RSX and host allocations still share the OS's 5,120 MiB
-  Game Mode ceiling. No swap-backed/section alias or executable guest RAM was
-  added. This is not a claim that total gameplay usage has been measured.
+- The 4 GiB guest arena remains a **virtual reservation** (4 GiB aligned for
+  host-pointer-to-guest translation, plus the runner's inaccessible 64 KiB end
+  guard). **Xbox does not use VEH demand commitment.** The UWP compatibility
+  shim returns NULL for `AddVectoredExceptionHandler`; this is not a boot error.
+  Both runner and `vm_init` use the same explicit startup plan, nominally
+  **563 MiB + 64 KiB**, in RW-only chunks no larger than 64 MiB:
+  main/compatibility memory, actual RSX local VRAM at `0xC0000000`, initial
+  worker stacks, callback stacks, TLS, SPU windows and HLE/SFO/GCM scratch.
+  The `0x10000000` RSX mapped-main aperture is not a second copy of local VRAM;
+  user/mmapper allocations commit backing there on demand through allocators.
+  Additional stacks, HLE heap blocks, raw-SPU MMIO/local stores, ELF segments,
+  audio ports and RSX IO mappings commit **before** touching/publishing RAM and
+  return/log errors on allocation failure. Unowned holes remain inaccessible.
+  Startup failures release the entire reservation; no exception handler is
+  needed for correctness. Desktop Windows retains its existing VEH paging.
+  `sys_memory` retains its 213 MiB guest user-pool cap. The startup number is
+  not total gameplay usage: ELF/heap/GPU/host allocations still share Xbox's
+  5,120 MiB ceiling. New hardware logs are needed to verify this change.
 - All EBOOT/cellFs opens now use FromApp, including `D:\DevelopmentFiles`;
   binary mode is explicit. The loader validates file/segment/TLS bounds, caps
   its temporary ELF copy at 512 MiB, and logs open/read/allocation failures.
@@ -93,7 +103,11 @@ in this revision still need fresh hardware verification:
   targets/formats for recovery on that HRESULT or `D2DERR_RECREATE_TARGET`.
 
 Host tests: `python3 xbox/ci_check.py` includes fault-injected executions of the
-actual stream-redirect and VM-commit bodies. Also run
+actual stream-redirect and VM-commit bodies. On Linux it also executes
+`xbox/tests/test_explicit_uwp_memory.py`: real UWP runner/vm_init bodies with
+mmap-backed FromApp mocks and **no VEH declaration**, all 14 startup failure
+points, region touches, stack failure/guard checks, and inaccessible-hole tests.
+Also run
 `python3 ps3recomp/tools/test_loaded_image_memory.py`,
 `python3 ps3recomp/tools/test_user_memory_domain.py`, and
 `python3 ps3recomp/tools/test_loader_memory_domain.py` for loader/allocator

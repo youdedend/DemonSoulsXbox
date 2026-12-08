@@ -256,6 +256,13 @@ static int64_t sc_rsx_memory_allocate(ppu_context* ctx)
     u32 addr_ea = (u32)ctx->gpr[4];
     u32 size    = (u32)ctx->gpr[5];
 
+#ifdef PS3RECOMP_UWP
+    if (size > VM_RSX_LOCAL_SIZE) return (int64_t)(int32_t)CELL_EINVAL;
+    if (vm_commit(VM_RSX_LOCAL_BASE, size ? size : VM_RSX_LOCAL_SIZE) != CELL_OK) {
+        ds_boot_log_c("[sys_rsx] ERROR explicit local VRAM commit bytes=%u", size);
+        return (int64_t)(int32_t)CELL_ENOMEM;
+    }
+#endif
     u32 local = cellGcm_syscall_bringup(size);
     rsx_driver_info_init(size);
 
@@ -319,6 +326,15 @@ static int64_t sc_rsx_context_iomap(ppu_context* ctx)
     u32 ea   = (u32)ctx->gpr[5];
     u32 size = (u32)ctx->gpr[6];
 
+#ifdef PS3RECOMP_UWP
+    if (!size || ((ea | io | size) & 0xFFFFFu) ||
+        (uint64_t)ea + size > VM_TOTAL_SIZE || (uint64_t)io + size > 0x10000000ull)
+        return (int64_t)(int32_t)CELL_EINVAL;
+    if (vm_commit(ea, size) != CELL_OK) {
+        ds_boot_log_c("[sys_rsx] ERROR iomap explicit backing commit ea=0x%08X bytes=%u", ea, size);
+        return (int64_t)(int32_t)CELL_ENOMEM;
+    }
+#endif
     cellGcm_syscall_iomap(ea, io, size);
     if (rsx_dbg())
         fprintf(stderr, "[sys_rsx] iomap io=0x%08X <- ea=0x%08X size=0x%X\n",

@@ -134,7 +134,12 @@ static inline int ps3_is_guest_ptr_fault(uintptr_t at)
     return at >= 0x10000u && at < 0x100000000ull;
 }
 
-#ifdef _WIN32
+#if defined(PS3RECOMP_UWP)
+extern "C" void ps3_install_guest_ptr_trap(void)
+{
+    ds_boot_log_c("[ppu] optional guest-pointer VEH diagnostics unavailable on UWP; SEH logging remains active");
+}
+#elif defined(_WIN32)
 
 static LONG WINAPI ps3_guest_ptr_veh(EXCEPTION_POINTERS* ep)
 {
@@ -1198,7 +1203,7 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
  * armed via ppu_guard_page(guest_ea), the 4 KB host page is set read-only and a
  * VEH logs the faulting RIP of any write into it, then single-steps past it and
  * re-arms. Env-gated by the caller; only active during diagnosis. */
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 static volatile uintptr_t s_guard_page = 0;   /* host base of the guarded 4KB page */
 static volatile uint32_t  s_guard_ea   = 0;   /* guest ea being watched */
 /* Defined later in this file with C linkage; the guard handler needs it, and a
@@ -1334,7 +1339,13 @@ extern "C" void ppu_guard_page(uint32_t guest_ea)
     fflush(stderr);
 }
 #else
-extern "C" void ppu_guard_page(uint32_t guest_ea) { (void)guest_ea; }
+extern "C" void ppu_guard_page(uint32_t guest_ea) {
+#ifdef PS3RECOMP_UWP
+    ds_boot_log_c("[ppu] debug page guard disabled on UWP (no VEH), guest=0x%08X", guest_ea);
+#else
+    (void)guest_ea;
+#endif
+}
 #endif
 
 /* Guest address-space size (host sets this); 0 = unchecked. Bounds-checking

@@ -32,6 +32,9 @@
  * table. It comes first: everything below is written against that struct. */
 #include "ppu_recomp.h"
 #include "ps3emu/boot_log.h"
+#ifdef PS3RECOMP_UWP
+#include "../ps3recomp/runtime/memory/vm.h"
+#endif
 
 /* The Win32 names -- Sleep, GetTickCount64, CreateThread, InterlockedIncrement,
  * VirtualAlloc, the scalar typedefs -- from one place. On Windows this is a
@@ -303,42 +306,17 @@ static void derive_vfs_root(const char* eboot)
 /* ---------------------------------------------------------------------------
  * Guest VM
  * -----------------------------------------------------------------------*/
-#ifdef _WIN32
-/* Demand-paging for the flat VM: reserve the whole 4 GB guest space, which
- * costs no commit, and commit each 64 KB page on first access. Every 32-bit
- * guest offset is then valid, so a garbage guest pointer reads zero instead of
- * killing the process. Faults outside the arena fall through untouched. */
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
+/* Desktop-only demand paging. Xbox uses explicit commits, never VEH. */
 static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 {
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         ULONG_PTR fault = ep->ExceptionRecord->ExceptionInformation[1];
-        uintptr_t base  = (uintptr_t)vm_base;
-#ifdef PS3RECOMP_UWP
-        const uintptr_t demand_size = 0x100000000ull;
-#else
-        const uintptr_t demand_size = VM_SIZE;
-#endif
-        if (vm_base && fault >= base && fault < base + demand_size) {
-#ifdef PS3RECOMP_UWP
-            /* Handle demand commitment ONLY. Never turn a protection/execute
-             * violation on a committed page into a writable mapping. */
-            MEMORY_BASIC_INFORMATION mbi = {};
-            if (ep->ExceptionRecord->NumberParameters < 2 ||
-                ep->ExceptionRecord->ExceptionInformation[0] == 8 ||
-                !VirtualQuery((void*)fault, &mbi, sizeof mbi) || mbi.State != MEM_RESERVE)
-                return EXCEPTION_CONTINUE_SEARCH;
-#endif
+        uintptr_t base = (uintptr_t)vm_base;
+        if (vm_base && fault >= base && fault < base + VM_SIZE) {
             void* page = (void*)(fault & ~(uintptr_t)0xFFFF);
-#ifdef PS3RECOMP_UWP
-            if (VirtualAllocFromApp(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
-#else
             if (VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE))
-#endif
                 return EXCEPTION_CONTINUE_EXECUTION;
-#ifdef PS3RECOMP_UWP
-            ds_boot_log_c("[boot] ERROR demand commit guest=0x%llX size=65536 win32=%lu",
-                          (unsigned long long)(fault - base), (unsigned long)GetLastError());
-#endif
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -354,7 +332,8 @@ static bool alloc_guest_vm(void)
 #elif defined(PS3RECOMP_UWP)
     /* Reserve virtual address space, NOT 4 GiB of physical commit. Align to
      * 4 GiB for host-pointer -> guest truncation used by the HLE. The extra
-     * 64 KiB stays an inaccessible guard. Individual faults commit 64 KiB. */
+     * 64 KiB stays an inaccessible guard. Fixed boot windows are explicitly
+     * committed below; faults never allocate guest RAM on Xbox. */
     for (int attempt = 0; attempt < 8 && !vm_base; ++attempt) {
         void* probe = VirtualAllocFromApp(nullptr, VM_SIZE + 0x100000000ull,
                                          MEM_RESERVE, PAGE_NOACCESS);
@@ -370,14 +349,14 @@ static bool alloc_guest_vm(void)
         ds_boot_log_c("[boot] ERROR aligned VM reservation win32=%lu", (unsigned long)GetLastError());
         return false;
     }
-    if (!AddVectoredExceptionHandler(1, vm_commit_veh)) {
-        ds_boot_log_c("[boot] ERROR AddVectoredExceptionHandler(vm_commit_veh) win32=%lu", (unsigned long)GetLastError());
+    ppu_vm_size = 0;
+    if (vm_uwp_commit_boot_regions() != CELL_OK) {
+        ds_boot_log_c("[boot] ERROR explicit startup RAM commitment failed; releasing reservation");
         VirtualFree(vm_base, 0, MEM_RELEASE); vm_base = nullptr;
         return false;
     }
-    ds_boot_log_c("[boot] VM reserved base=%p virtual=%llu MiB; commit on demand in 64 KiB RW pages",
-                  vm_base, (unsigned long long)(VM_SIZE >> 20));
-    ppu_vm_size = 0;
+    ds_boot_log_c("[boot] VM reserved base=%p virtual=%llu MiB + guard; explicit startup commitment complete",
+                  vm_base, (unsigned long long)(VM_TOTAL_SIZE >> 20));
 
 #else
     /* No vectored exception handlers off Windows, so the arena is mapped up

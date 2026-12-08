@@ -3935,6 +3935,12 @@ s32 cellGcmMapMainMemory(u32 ea, u32 size, u32* offset)
     }
     printf("[cellGcmSys] MapMainMemory -> io 0x%08X\n", io_offset);
 
+#ifdef PS3RECOMP_UWP
+    if (vm_commit(ea, size) != CELL_OK) {
+        ds_boot_log_c("[cellGcmSys] ERROR explicit IO backing commit ea=0x%08X bytes=%u", ea, size);
+        return CELL_GCM_ERROR_FAILURE;
+    }
+#endif
     mapping->ea     = ea;
     mapping->io     = io_offset;
     mapping->size   = size;
@@ -3974,6 +3980,12 @@ s32 cellGcmMapEaIoAddress(u32 ea, u32 io, u32 size)
         return CELL_GCM_ERROR_FAILURE;
     }
 
+#ifdef PS3RECOMP_UWP
+    if (vm_commit(ea, size) != CELL_OK) {
+        ds_boot_log_c("[cellGcmSys] ERROR explicit IO backing commit ea=0x%08X bytes=%u", ea, size);
+        return CELL_GCM_ERROR_FAILURE;
+    }
+#endif
     mapping->ea     = ea;
     mapping->io     = io;
     mapping->size   = size;
