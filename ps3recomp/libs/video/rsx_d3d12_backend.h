@@ -61,6 +61,10 @@ void rsx_d3d12_backend_ui_handles(void** device, void** cmd_queue, void** swap_c
  * No-op on desktop. */
 void rsx_d3d12_backend_request_quit(void);
 
+/* UWP only: trim DXGI-managed allocations before the PLM suspension deadline.
+ * No-op on desktop; the backend retains ownership of the D3D12 device. */
+void rsx_d3d12_backend_trim(void);
+
 /* Shut down the D3D12 backend and release all resources. */
 void rsx_d3d12_backend_shutdown(void);
 

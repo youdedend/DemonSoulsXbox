@@ -113,6 +113,7 @@ void ps3_stdio_init(void)
     const char* unbuf = getenv("PS3_STDIO_UNBUFFERED");
     if (unbuf && unbuf[0] == '1') {
         setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
         return;
     }
 

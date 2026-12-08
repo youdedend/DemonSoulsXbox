@@ -41,7 +41,7 @@ print("== UWP shell / shim files present ==")
 for rel in [
     "xbox/XboxShell.h", "xbox/XboxShell.cpp",
     "xbox/uwp_include/unistd.h", "xbox/uwp_include/dirent.h",
-    "xbox/uwp_fs.c", "xbox/CMakeLists.txt",
+    "xbox/uwp_fs.c", "xbox/xbox_paths.h", "xbox/CMakeLists.txt",
     "xbox/Package.appxmanifest", "xbox/SETUP_XBOX.bat",
 ]:
     check(exists(rel), rel)
@@ -244,7 +244,36 @@ else:
             os.remove(_uexe)
         except OSError:
             pass
+print()
+print("== Xbox filesystem roots: custom selection and EBOOT layout ==")
+_path_test = os.path.join(XBOX, "tests", "test_xbox_paths.cpp")
+if _cc is None:
+    print("  skip no host C++ compiler; Xbox path test not run")
+else:
+    _path_exe = os.path.join(XBOX, "tests", ".xbox_paths_test_bin")
+    _path_build = subprocess.run([_cc, "-std=c++17", "-Wall", "-Wextra", "-pedantic",
+                                  "-I" + ROOT, _path_test, "-o", _path_exe],
+                                 capture_output=True, text=True)
+    if _path_build.returncode != 0:
+        check(False, "Xbox path test did not compile: " + _path_build.stderr.strip()[:400])
+    else:
+        _path_run = subprocess.run([_path_exe], capture_output=True, text=True)
+        for _ln in _path_run.stdout.splitlines():
+            if "PASS" in _ln or "FAIL" in _ln:
+                print("  " + _ln.strip())
+        check(_path_run.returncode == 0,
+              "custom/USB/LocalState roots and EBOOT-to-VFS roots resolve correctly")
+    try:
+        os.remove(_path_exe)
+    except OSError:
+        pass
+
 _ui_shell = read(os.path.join(XBOX, "XboxShell.cpp"))
+_ui_model = read(os.path.join(XBOX, "ui", "ui_model.h"))
+check("screenRevision()" in _ui_model and "m_input.Reset(held)" in _ui_shell,
+      "input edges are cleared and rebased to held buttons on screen transitions")
+check("void Reset(uint32_t held = 0)" in _ui_model and "IsDirection(bit)" in _ui_model,
+      "input reset suppresses held directions until release, then restarts repeat timing")
 check("MessageDialog" not in _ui_shell and "show_fatal_dialog" not in _ui_shell,
       "the MessageDialog popup is gone (the in-app UI replaces it)")
 check("rsx_d3d12_backend_ui_handles" in _ui_shell and "D3D12Overlay" in _ui_shell,
@@ -393,6 +422,55 @@ check("on_suspending" in _shell_cpp and "GetDeferral" in _shell_cpp,
       "PLM Suspending uses a deferral")
 check("cellPad_silence_all_rumble" in _shell_cpp,
       "PLM Suspending zeroes rumble")
+_susp_start = _shell_cpp.find("void XboxShell::on_suspending")
+_resume_start = _shell_cpp.find("void XboxShell::on_resuming", _susp_start)
+_susp_body = _shell_cpp[_susp_start:_resume_start] if _susp_start >= 0 and _resume_start > _susp_start else ""
+check("cellAudio_host_suspend" in _susp_body and "rsx_d3d12_backend_trim" in _susp_body,
+      "PLM Suspending stops XAudio2 and trims the DXGI device")
+check("cellAudio_host_resume" in _shell_cpp,
+      "PLM Resuming restarts the XAudio2 engine")
+_audio = read(os.path.join(SDK, "libs", "audio", "cellAudio.c"))
+check("IXAudio2_StopEngine(s_xa)" in _audio and "IXAudio2_StartEngine(s_xa)" in _audio,
+      "cellAudio lifecycle hooks stop/start the native XAudio2 engine")
+check("IDXGIDevice3" in _d3d_src and "->lpVtbl->Trim" in _d3d_src,
+      "D3D12 backend trims its DXGI device without transferring ownership")
+check("SystemNavigationManager::GetForCurrentView().BackRequested" in _shell_cpp
+      and "args.Handled(true)" in _shell_cpp,
+      "Xbox System BackRequested is handled while B remains an in-app action")
+
+print()
+print("== Device Portal logs and selected filesystem roots ==")
+check("FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE" in _shell_cpp
+      and "CreateFile2FromAppW(wide.c_str()" in _shell_cpp and "_dup2(fd, target)" in _shell_cpp,
+      "runtime stdout/stderr use FromApp handles shared with Device Portal")
+check('_putenv_s("PS3_STDIO_UNBUFFERED", "1")' in _shell_cpp,
+      "runtime log streams stay unbuffered after ppu_run stdio initialization")
+_stdio_impl = read(os.path.join(SDK, "runtime", "platform", "ps3_stdio.c"))
+check('if (unbuf && unbuf[0] == \'1\')' in _stdio_impl
+      and "setvbuf(stdout, NULL, _IONBF, 0);" in _stdio_impl
+      and "setvbuf(stderr, NULL, _IONBF, 0);" in _stdio_impl,
+      "PS3_STDIO_UNBUFFERED keeps both stdout and stderr write-through")
+check("xbox::paths::SelectStorageRootForEboot" in _shell_cpp
+      and "xbox::paths::VfsRootForEboot" in _shell_cpp,
+      "custom/USB/LocalState storage roots match the selected EBOOT; VFS maps to its disc root")
+
+# UWP CoreWindow swap chains must never carry tearing flags. Keep the desktop
+# feature query, but force the UWP branch to sync interval 0 / flags 0.
+_vsync_at = _d3d_src.find("if (d3d12_vsync_off())")
+_uwp_at = _d3d_src.find("#ifdef PS3RECOMP_UWP", _vsync_at)
+_desktop_at = _d3d_src.find("#else", _uwp_at)
+_uwp_vsync = _d3d_src[_uwp_at:_desktop_at] if _vsync_at >= 0 and _desktop_at > _uwp_at else ""
+check("s_d3d.tearing = 0;" in _uwp_vsync
+      and "DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING" not in _uwp_vsync
+      and "DXGI_PRESENT_ALLOW_TEARING" not in _uwp_vsync,
+      "UWP VSync-off disables tearing flags on the CoreWindow chain")
+_desktop_vsync_end = _d3d_src.find("#endif", _desktop_at)
+_desktop_vsync = _d3d_src[_desktop_at:_desktop_vsync_end] if _desktop_at >= 0 and _desktop_vsync_end > _desktop_at else ""
+check("IDXGIFactory5" in _desktop_vsync
+      and "DXGI_FEATURE_PRESENT_ALLOW_TEARING" in _desktop_vsync
+      and "DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING" in _desktop_vsync
+      and "s_d3d.tearing = tear ? 1 : 0;" in _desktop_vsync,
+      "desktop VSync-off retains its optional tearing capability path")
 
 print()
 print("== Saves are durable, not just renamed ==")
@@ -456,6 +534,51 @@ check("--dumpbin $imports" in _wf,
       "workflow runs the dumpbin import gate (xbox_preflight_audit.py)")
 check("name: uwp-release" in _wf and "name: uwp-diagnostics" in _wf,
       "release artifact split from diagnostics")
+check("publish-rolling-prerelease:" in _wf and "needs: uwp-build" in _wf
+      and "if: github.event_name == 'push'" in _wf,
+      "successful push builds publish through a dependent rolling-release job")
+check("ROLLING_TAG: xbox-rolling" in _wf and "prerelease: true" in _wf
+      and "make_latest: 'false'" in _wf,
+      "rolling Xbox release is explicitly a Pre-release, never marked Latest")
+check("DemonSoulsXbox.msix" in _wf and "DemonSoulsXbox.cer" in _wf
+      and "uploadReleaseAsset" in _wf and "deleteReleaseAsset" in _wf,
+      "rolling Pre-release replaces its assets with the signed package/certificate pair")
+check("$cerBytes = $sig.SignerCertificate.Export(" in _wf
+      and "WriteAllBytes($cerPath, $cerBytes)" in _wf,
+      "published certificate is exported from the actual MSIX signer (including secret signing keys)")
+
+print()
+print("== Crash stdio ordering: chained diagnostics survive the filter ==")
+_stdio_test = os.path.join(SDK, "runtime", "platform", "tests", "test_stdio_flush.c")
+_stdio_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _stdio_cc is None:
+    print("  skip no host C compiler; stdio crash test not run")
+else:
+    _stdio_exe = os.path.join(SDK, "runtime", "platform", "tests", ".stdio_flush_test_bin")
+    _stdio_build = subprocess.run([
+        _stdio_cc, "-std=gnu17", "-Wall", "-Wextra",
+        "-I" + os.path.join(SDK, "runtime", "platform"),
+        _stdio_test,
+        os.path.join(SDK, "runtime", "platform", "ps3_stdio.c"),
+        os.path.join(SDK, "runtime", "platform", "win32_compat.c"),
+        "-lpthread", "-o", _stdio_exe
+    ], capture_output=True, text=True)
+    if _stdio_build.returncode != 0:
+        check(False, "stdio flush test did not compile: " + _stdio_build.stderr.strip()[:500])
+    else:
+        _stdio_run = subprocess.run([_stdio_exe], capture_output=True, text=True, timeout=40)
+        for _ln in _stdio_run.stdout.splitlines():
+            if "test_stdio_flush" in _ln or "handler" in _ln or "SIGSEGV" in _ln:
+                print("  " + _ln.strip())
+        if _stdio_run.stderr:
+            print(_stdio_run.stderr.strip()[:800])
+        check(_stdio_run.returncode == 0,
+              "stdio flush test delivers the prior crash filter's post-flush diagnostic")
+    try:
+        os.remove(_stdio_exe)
+    except OSError:
+        pass
+
 _sha = read(os.path.join(ROOT, ".xbox_playbook_sha")).strip()
 check(re.fullmatch(r"[0-9a-f]{40}", _sha) is not None,
       ".xbox_playbook_sha records the synced playbook commit")

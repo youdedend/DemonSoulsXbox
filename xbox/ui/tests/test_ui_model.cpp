@@ -44,8 +44,10 @@ static void TestTabs() {
     CHECK(m.tab() == Tab::Home, "starts on Home");
     CHECK(m.focus() == 0, "Home starts focused on the primary action");
 
+    const uint32_t homeScreen = m.screenRevision();
     m.Apply(Action::TabNext);
     CHECK(m.tab() == Tab::Guide, "RB moves Home -> Install Guide");
+    CHECK(m.screenRevision() != homeScreen, "tab changes expose a screen revision to the input latch");
     m.Apply(Action::TabNext); m.Apply(Action::TabNext);
     CHECK(m.tab() == Tab::Settings, "RB twice more reaches Options");
     m.Apply(Action::TabNext);
@@ -192,6 +194,11 @@ static void TestInputRouter() {
     CHECK(r.Update(kBtnA, 0) == kBtnA, "a press is reported once on the leading edge");
     CHECK(r.Update(kBtnA, 16) == 0, "a held non-direction button does not repeat");
     CHECK(r.Update(0, 32) == 0, "release produces nothing");
+    r.Update(kBtnA, 48);
+    r.Reset(kBtnA);
+    CHECK(r.Update(kBtnA, 64) == 0, "reset suppresses a held A until release");
+    CHECK(r.Update(0, 80) == 0 && r.Update(kBtnA, 96) == kBtnA,
+          "A becomes a fresh leading edge after release");
 
     InputRouter d;
     CHECK(d.Update(kBtnDown, 0) == kBtnDown, "D-Pad down press");
@@ -199,6 +206,11 @@ static void TestInputRouter() {
     CHECK(d.Update(kBtnDown, 420) == kBtnDown, "held D-Pad repeats after 400 ms");
     CHECK(d.Update(kBtnDown, 480) == 0, "repeats are 120 ms apart");
     CHECK(d.Update(kBtnDown, 545) == kBtnDown, "second repeat lands at 120 ms");
+    d.Reset(kBtnDown);
+    CHECK(d.Update(kBtnDown, 10000) == 0,
+          "reset does not auto-repeat a held direction on the destination screen");
+    CHECK(d.Update(0, 10016) == 0 && d.Update(kBtnDown, 10032) == kBtnDown,
+          "direction repeats restart only after a release and new press");
 
     CHECK(ActionForBit(kBtnLB) == Action::TabPrev && ActionForBit(kBtnRB) == Action::TabNext, "LB/RB map to tabs");
     CHECK(ActionForBit(kBtnX) == Action::Rescan, "X maps to rescan");
@@ -439,18 +451,24 @@ static void TestGate2SettingsAndBrowser() {
           "A adjusts a controller setting and returns a persistence effect");
     m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
     CHECK(m.settingsFocus() == 14, "Current Game Folder is reachable");
+    const uint32_t settingsScreen = m.screenRevision();
     CHECK(m.Apply(Action::Select) == UiModel::Effect::BrowserOpen,
           "Current Game Folder opens the built-in browser");
     CHECK(m.browserMode() && m.tab() == Tab::Scanner, "browser opens as a scanner subview");
+    CHECK(m.screenRevision() != settingsScreen,
+          "opening a browser subview advances the screen revision");
     m.SetBrowserState("E:\\Games", { {"Demon", "E:\\Games\\Demon", true} }, {});
     CHECK(m.Apply(Action::Select) == UiModel::Effect::BrowserEnter,
           "A enters the selected directory");
     CHECK(m.BrowserEntryPath() == "E:\\Games\\Demon", "browser entry selection is preserved");
     CHECK(m.Apply(Action::SelectFolder) == UiModel::Effect::ChooseFolder,
           "Y chooses the current folder without requiring special folder names");
+    const uint32_t browserScreen = m.screenRevision();
     m.CompleteBrowserSelection();
     CHECK(!m.browserMode() && m.tab() == Tab::Settings,
           "folder selection returns to the settings page");
+    CHECK(m.screenRevision() != browserScreen,
+          "closing the browser subview advances the screen revision");
 }
 
 static void TestGate2DebugControls() {

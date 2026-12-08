@@ -152,13 +152,11 @@ def audit_manifest(manifest_path: Path) -> list[str]:
 # VCRUNTIME140_1.dll are the desktop CRT; KERNEL32.dll is the desktop kernel32
 # import library that /NODEFAULTLIB:kernel32.lib keeps out of the Store link.
 DUMPBIN_FORBIDDEN_IMPORTS = (
-    (r"VCRUNTIME140\.dll", "desktop VCRUNTIME140.dll (use VCRUNTIME140_APP.dll, /MD Store CRT)"),
     (r"VCRUNTIME140_1\.dll", "desktop VCRUNTIME140_1.dll (use VCRUNTIME140_1_APP.dll, /MD Store CRT)"),
     (r"KERNEL32\.dll", "desktop KERNEL32.dll (link WindowsApp.lib, not kernel32.lib)"),
 )
-DUMPBIN_REQUIRED_IMPORTS = (
-    (r"VCRUNTIME140_APP\.dll", "VCRUNTIME140_APP.dll (the Store CRT the exe must import)"),
-)
+DUMPBIN_STORE_CRT = r"VCRUNTIME140_APP\.dll"
+DUMPBIN_DESKTOP_CRT = r"VCRUNTIME140\.dll"
 
 
 def audit_dumpbin(dumpbin_path: Path) -> list[str]:
@@ -171,12 +169,19 @@ def audit_dumpbin(dumpbin_path: Path) -> list[str]:
     has_dll = re.search(r"\.dll\b", text, re.IGNORECASE) is not None
     if not (has_table and has_dll):
         return [f"{dumpbin_path}: import audit inconclusive: no parseable dumpbin import listing (cannot certify)."]
+
+    has_store_crt = re.search(rf"\b{DUMPBIN_STORE_CRT}", text, re.IGNORECASE) is not None
+    has_desktop_crt = re.search(rf"\b{DUMPBIN_DESKTOP_CRT}", text, re.IGNORECASE) is not None
+    if has_desktop_crt and not has_store_crt:
+        errors.append(f"{dumpbin_path}: Gate A: Imports desktop VCRUNTIME140.dll instead of VCRUNTIME140_APP.dll (/MD UWP CRT mismatch).")
+    elif has_desktop_crt:
+        errors.append(f"{dumpbin_path}: Gate A: desktop VCRUNTIME140.dll is forbidden even alongside the Store CRT.")
+    elif not has_store_crt:
+        errors.append(f"{dumpbin_path}: Gate A: does not import VCRUNTIME140_APP.dll (the Store CRT the exe must import).")
+
     for pattern, label in DUMPBIN_FORBIDDEN_IMPORTS:
         if re.search(rf"\b{pattern}", text, re.IGNORECASE):
             errors.append(f"{dumpbin_path}: Gate A/C: imports {label}.")
-    for pattern, label in DUMPBIN_REQUIRED_IMPORTS:
-        if not re.search(rf"\b{pattern}", text, re.IGNORECASE):
-            errors.append(f"{dumpbin_path}: Gate A: does not import {label}.")
     for bad_sym in ("LoadLibraryA", "LoadLibraryW", "ShowWindow", "GetBestRoute"):
         if re.search(rf"\b{bad_sym}\b", text):
             errors.append(f"{dumpbin_path}: Gate C: Disallowed desktop Win32 import '{bad_sym}' detected.")

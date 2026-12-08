@@ -115,6 +115,12 @@ s32 cellAudioSetPersonalDevice(s32 iPersonalStream, s32 iDevice);
 /* NID: 0x28BC1409 */
 s32 cellAudioUnsetPersonalDevice(s32 iPersonalStream);
 
+/* Host lifecycle hooks (not PS3 NIDs): the UWP shell stops XAudio2 while the
+ * app is suspended and restarts it when the app resumes. No-op on other audio
+ * backends. */
+void cellAudio_host_suspend(void);
+void cellAudio_host_resume(void);
+
 #ifdef __cplusplus
 }
 #endif

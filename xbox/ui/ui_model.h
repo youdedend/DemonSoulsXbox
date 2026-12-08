@@ -93,6 +93,18 @@ inline Action ActionForBit(uint32_t bit) {
  * buttons never repeat. Time is milliseconds from any monotonic clock. */
 class InputRouter {
 public:
+    /* Rebase the edge detector after a screen transition or lifecycle gap.
+     * Controls currently held stay suppressed until released; in particular,
+     * a held direction must not begin auto-repeat on the destination screen. */
+    void Reset(uint32_t held = 0) {
+        prev_ = held;
+        for (int i = 0; i < kBtnCount; i++) {
+            const uint32_t bit = 1u << i;
+            next_[i] = ((held & bit) && IsDirection(bit))
+                ? ~uint64_t{0} : 0;
+        }
+    }
+
     uint32_t Update(uint32_t held, uint64_t nowMs) {
         uint32_t presses = 0;
         for (int i = 0; i < kBtnCount; i++) {
@@ -502,6 +514,7 @@ public:
     int browserFocus() const { return browserFocus_; }
     int scroll(Tab t) const { return scroll_[(int)t]; }
     uint32_t focusRevision() const { return focusRev_; }
+    uint32_t screenRevision() const { return screenRev_; }
     bool browserMode() const { return browserMode_; }
     std::string const& browserPath() const { return browserPath_; }
     std::vector<BrowserEntry> const& browserEntries() const { return browserEntries_; }
@@ -671,6 +684,7 @@ private:
         tab_ = t;
         if (t == Tab::Home) guideColumn_ = 0;
         focusRev_++;
+        screenRev_++;
     }
     void SetColumn(int c) {
         if (guideColumn_ != c) { guideColumn_ = c; focusRev_++; }
@@ -682,6 +696,7 @@ private:
         if (!browserMode_) {
             browserReturnTab_ = tab_;
             browserMode_ = true;
+            screenRev_++;
             browserPath_.clear();
             browserFocus_ = 0;
             SetTab(Tab::Scanner);
@@ -689,13 +704,19 @@ private:
         return Effect::BrowserOpen;
     }
     void CloseBrowser() {
+        if (browserMode_) screenRev_++;
         browserMode_ = false;
         browserPath_.clear();
         browserEntries_.clear();
         SetTab(browserReturnTab_);
     }
     void CloseBrowserForTabSwitch() {
-        if (browserMode_) { browserMode_ = false; browserPath_.clear(); browserEntries_.clear(); }
+        if (browserMode_) {
+            browserMode_ = false;
+            browserPath_.clear();
+            browserEntries_.clear();
+            screenRev_++;
+        }
     }
     void Move(int d) {
         if (tab_ == Tab::Home) {
@@ -791,6 +812,7 @@ private:
     int scroll_[kTabCount] = {};
     int viewport_[kTabCount] = { 1, 1, 1, 1, 1 };
     uint32_t focusRev_ = 0;
+    uint32_t screenRev_ = 0;
     uint32_t safeModeCrashCount_ = 0;
     bool browserMode_ = false;
     std::string browserPath_;

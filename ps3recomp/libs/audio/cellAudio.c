@@ -487,6 +487,8 @@ static IXAudio2*              s_xa           = NULL;
 static IXAudio2MasteringVoice* s_xa_master   = NULL;
 static IXAudio2SourceVoice*   s_xa_source   = NULL;
 static volatile LONG          s_xa_busy      = 0;   /* buffers handed to XAudio2, not yet done */
+static SRWLOCK                 s_xa_engine_lock = SRWLOCK_INIT;
+static int                     s_xa_engine_stopped = 0;
 
 /* One buffer per submit; the voice copies from a per-buffer staging area so the
  * audio thread's mix buffer can be reused immediately. */
@@ -537,14 +539,19 @@ static int audio_backend_init(void)
     HRESULT hr;
     xa_init_callback();
 
+    /* The PLM callback can arrive while the guest is starting audio. Keep the
+     * engine pointer stable while voices are constructed or torn down. */
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
     hr = XAudio2Create(&s_xa, 0, XAUDIO2_DEFAULT_PROCESSOR);
     if (FAILED(hr)) {
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
         printf("[cellAudio] XAudio2Create failed: 0x%08lX\n", (unsigned long)hr);
         return -1;
     }
     hr = IXAudio2_CreateMasteringVoice(s_xa, &s_xa_master, 2, CELL_AUDIO_SAMPLE_RATE,
                                        0, NULL, NULL, AudioCategory_GameEffects);
     if (FAILED(hr)) {
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
         printf("[cellAudio] CreateMasteringVoice failed: 0x%08lX\n", (unsigned long)hr);
         return -1;
     }
@@ -562,10 +569,13 @@ static int audio_backend_init(void)
                                     XAUDIO2_DEFAULT_FREQ_RATIO, &s_xa_cb,
                                     NULL, NULL);
     if (FAILED(hr)) {
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
         printf("[cellAudio] CreateSourceVoice failed: 0x%08lX\n", (unsigned long)hr);
         return -1;
     }
     IXAudio2SourceVoice_Start(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+    s_xa_engine_stopped = 0;
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
     printf("[cellAudio] XAudio2: 2ch %d Hz float32, %d buffers\n",
            CELL_AUDIO_SAMPLE_RATE, XA_NUM_BUFFERS);
     return 0;
@@ -573,6 +583,7 @@ static int audio_backend_init(void)
 
 static void audio_backend_shutdown(void)
 {
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
     if (s_xa_source) {
         IXAudio2SourceVoice_Stop(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
         IXAudio2SourceVoice_DestroyVoice(s_xa_source);
@@ -581,6 +592,8 @@ static void audio_backend_shutdown(void)
     if (s_xa_master) { IXAudio2MasteringVoice_DestroyVoice(s_xa_master); s_xa_master = NULL; }
     if (s_xa)       { IXAudio2_Release(s_xa); s_xa = NULL; }
     s_xa_busy = 0;
+    s_xa_engine_stopped = 0;
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
 }
 
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
@@ -637,6 +650,35 @@ static u32 audio_backend_queued_samples(void)
 }
 
 #endif /* AUDIO_BACKEND_XAUDIO2 */
+
+/* Platform-lifecycle hooks called by the Xbox shell inside its PLM events.
+ * XAudio2 keeps its engine object across suspension, so resume is a StartEngine
+ * rather than a voice rebuild (which would discard queued state). */
+void cellAudio_host_suspend(void)
+{
+#if AUDIO_BACKEND_XAUDIO2
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (s_xa && !s_xa_engine_stopped) {
+        IXAudio2_StopEngine(s_xa);
+        s_xa_engine_stopped = 1;
+    }
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+#endif
+}
+
+void cellAudio_host_resume(void)
+{
+#if AUDIO_BACKEND_XAUDIO2
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (s_xa && s_xa_engine_stopped) {
+        const HRESULT hr = IXAudio2_StartEngine(s_xa);
+        if (SUCCEEDED(hr)) s_xa_engine_stopped = 0;
+        else printf("[cellAudio] XAudio2 StartEngine on resume failed: 0x%08lX\n",
+                    (unsigned long)hr);
+    }
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+#endif
+}
 
 /* ---------------------------------------------------------------------------
  * Mixing

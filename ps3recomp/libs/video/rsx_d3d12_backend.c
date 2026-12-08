@@ -779,6 +779,26 @@ void rsx_d3d12_backend_request_quit(void)
 void rsx_d3d12_backend_request_quit(void) {}
 #endif
 
+/* The UWP shell calls Trim from the Suspending deferral. Query through the
+ * backend-owned device so callers do not acquire or release its lifetime. */
+void rsx_d3d12_backend_trim(void)
+{
+#ifdef PS3RECOMP_UWP
+    IDXGIDevice3* dxgi_device = NULL;
+    if (!s_d3d.device) return;
+    HRESULT const hr = s_d3d.device->lpVtbl->QueryInterface(
+        s_d3d.device, &IID_IDXGIDevice3, (void**)&dxgi_device);
+    if (FAILED(hr) || !dxgi_device) {
+        fprintf(stderr, "[D3D12] IDXGIDevice3 unavailable for suspend Trim (0x%08lX)\n",
+                (unsigned long)hr);
+        return;
+    }
+    dxgi_device->lpVtbl->Trim(dxgi_device);
+    dxgi_device->lpVtbl->Release(dxgi_device);
+    fprintf(stderr, "[D3D12] IDXGIDevice3::Trim completed for suspension\n");
+#endif
+}
+
 /* ---------------------------------------------------------------------------
  * D3D12 initialization
  * -----------------------------------------------------------------------*/
@@ -915,10 +935,15 @@ static int init_d3d12(u32 width, u32 height)
     sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sc_desc.BufferCount = FRAME_COUNT;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    /* D3D12_VSYNC=0 presents with a sync interval of 0, but a windowed
-     * flip-model swap chain still waits for the compositor, which runs at the
-     * display's rate, unless it allows tearing. So allow it where DXGI can. */
+    /* D3D12_VSYNC=0 presents with a sync interval of 0. Xbox CoreWindow
+     * chains must not negotiate tearing; desktop windowed chains may use it. */
     if (d3d12_vsync_off()) {
+#ifdef PS3RECOMP_UWP
+        /* Toggling ALLOW_TEARING on Xbox can reset SraKmd_arden. VSync-off
+         * still uses Present(0, 0), without tearing flags or chain recreation. */
+        s_d3d.tearing = 0;
+        D3D_LOG("[D3D12] D3D12_VSYNC=0: CoreWindow tearing disabled; sync interval 0\n");
+#else
         IDXGIFactory5* factory5 = NULL;
         BOOL tear = FALSE;
         if (SUCCEEDED(factory->lpVtbl->QueryInterface(
@@ -931,6 +956,7 @@ static int init_d3d12(u32 width, u32 height)
         s_d3d.tearing = tear ? 1 : 0;
         if (tear) sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         D3D_LOG("[D3D12] D3D12_VSYNC=0: tearing %s\n", tear ? "allowed" : "not supported");
+#endif
     }
 
     IDXGISwapChain1* swap_chain1 = NULL;

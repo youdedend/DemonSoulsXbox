@@ -22,6 +22,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Core.Preview.h> /* SystemNavigationManager::BackRequested */
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Graphics.Display.Core.h>
@@ -44,13 +45,17 @@
 #include <cwchar>
 
 #include <direct.h>     /* _chdir, _rmdir, _mkdir */
-#include <io.h>         /* _unlink, _open */
+#include <fcntl.h>      /* _O_WRONLY, _O_TEXT */
+#include <io.h>         /* _dup2, _fileno, _open_osfhandle, _unlink */
 #include <sys/stat.h>   /* _stat, _S_IFDIR */
 #include <sys/types.h>
 
 #include "XboxShell.h"
+#include "xbox_paths.h"  /* game/storage root policy, host-tested */
 
-#include "../ps3recomp/libs/input/cellPad.h"   /* cellPad_silence_all_rumble (PLM) */
+#include "../ps3recomp/libs/audio/cellAudio.h" /* XAudio2 PLM lifecycle hooks */
+#include "../ps3recomp/libs/input/cellPad.h"  /* cellPad_silence_all_rumble (PLM) */
+#include "../ps3recomp/libs/video/rsx_d3d12_backend.h" /* Trim on PLM suspend */
 #include "uwp_fs.h"     /* uwp_fs_probe_usb: AppContainer-legal USB probing */
 
 using namespace winrt::Windows::ApplicationModel::Core;
@@ -330,6 +335,36 @@ bool mkdirs(std::string const& dir) {
 bool exists(std::string const& p) {
     struct _stat st;
     return _stat(p.c_str(), &st) == 0;
+}
+
+/* Redirect a CRT stream to a FromApp handle that remains readable while the
+ * title is running. CRT freopen() opens with implementation-defined sharing;
+ * Device Portal needs read/write/delete sharing to tail or download the log. */
+bool redirect_runtime_log(std::string const& path, FILE* stream) {
+    if (!stream || path.empty()) return false;
+    const std::wstring wide = s2w(path);
+    if (wide.empty()) return false;
+
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE h = CreateFile2FromAppW(wide.c_str(), GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   CREATE_ALWAYS, &params);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_TEXT);
+    if (fd < 0) {
+        CloseHandle(h);  /* ownership transfers only when _open_osfhandle succeeds */
+        return false;
+    }
+    (void)fflush(stream);
+    const int target = _fileno(stream);
+    const bool ok = target >= 0 && _dup2(fd, target) == 0;
+    _close(fd);          /* target has its own duplicate after a successful _dup2 */
+    if (!ok) return false;
+    clearerr(stream);
+    return setvbuf(stream, nullptr, _IONBF, 0) == 0;
 }
 
 /* A default: set only when the variable is not already set. */
@@ -811,6 +846,23 @@ void XboxShell::SetWindow(CoreWindow const& window) {
     m_window = window;
     bootlog("ds_boot: SetWindow(%p)", winrt::get_abi(m_window));
 
+    /* Xbox treats the physical B button as system Back unless the app claims
+     * it. The in-app model handles B; this event only suppresses app teardown. */
+    try {
+        using winrt::Windows::UI::Core::Preview::SystemNavigationManager;
+        m_backRequestedToken = SystemNavigationManager::GetForCurrentView().BackRequested(
+            [](winrt::Windows::Foundation::IInspectable const&,
+               winrt::Windows::UI::Core::Preview::BackRequestedEventArgs const& args) {
+                args.Handled(true);
+            });
+        bootlog("ds_boot: SystemNavigationManager BackRequested handled");
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: BackRequested registration failed (0x%08X)",
+                static_cast<unsigned>(e.code().value));
+    } catch (...) {
+        bootlog("ds_boot: BackRequested registration failed");
+    }
+
     /* The D3D12 backend binds its swap chain with CreateSwapChainForCoreWindow,
      * so it needs the window -- and it has to happen here, on the UI thread,
      * before the ~250 ms Xbox activation watchdog looks for a first frame. */
@@ -1231,10 +1283,12 @@ void XboxShell::Run() {
             }
 
             const uint64_t now = GetTickCount64();
-            const uint32_t presses = m_input.Update(read_input(m_window), now);
+            const uint32_t held = read_input(m_window);
+            const uint32_t presses = m_input.Update(held, now);
             for (int i = 0; i < xbox::ui::kBtnCount; i++) {
                 const uint32_t bit = 1u << i;
                 if (!(presses & bit)) continue;
+                const uint32_t screenBefore = m_ui.screenRevision();
                 const auto effect = m_ui.Apply(xbox::ui::ActionForBit(bit));
                 using Effect = xbox::ui::UiModel::Effect;
                 if (effect == Effect::Launch) {
@@ -1268,6 +1322,13 @@ void XboxShell::Run() {
                 } else if (effect == Effect::SettingsChanged) {
                     persist_preferences();
                 }
+                if (m_ui.screenRevision() != screenBefore) {
+                    /* Do not replay another held edge from this frame on the
+                     * destination view, and require release before it can fire
+                     * there again. */
+                    m_input.Reset(held);
+                    break;
+                }
             }
             if (m_launched) continue;
 
@@ -1300,39 +1361,35 @@ void XboxShell::Run() {
 /* ---- PLM ---------------------------------------------------------------- */
 //
 // UWP gives five seconds from the Suspending event before the process is
-// killed. Everything that matters has to be on disk inside the deferral:
-//
-//   1. stop the world (the frame loop already stops when the window is not
-//      visible, and the guest thread is parked by the shell),
-//   2. write the save state and the boot log through,
-//   3. drop the deferral.
-//
-// Rumble is zeroed first and unconditionally: a pad left buzzing after the app
-// is gone is the one failure state a player cannot ignore.
+// frozen. Keep this path bounded: silence rumble/audio, ask DXGI to trim its
+// allocations, record the event, and complete the deferral. Save writes use
+// the atomic/flush-through writer in cellSaveData; this callback does not start
+// new blocking USB I/O or pretend that the guest thread is a save barrier.
 void XboxShell::on_suspending(winrt::Windows::ApplicationModel::SuspendingEventArgs const& args) {
     auto deferral = args.SuspendingOperation().GetDeferral();
     bootlog("ds_boot: Suspending -- deferral taken");
 
     zero_rumble();
+    cellAudio_host_suspend();
+    rsx_d3d12_backend_trim();
+    if (m_window) m_input.Reset(read_input(m_window));
+    else m_input.Reset();
 
     /* The boot guard disarms on a healthy frame counter, not on suspend: a
      * suspend during boot must still count as "did not get healthy" so a
-     * crash loop is detected. */
-    /* Every bootlog() line is written through and flushed, so the log is
-     * already whole on disk; there is nothing to close for the log's sake.
-     * The save state is written by the guest (cellSaveData) under its own
-     * lock, and the deferral below outlives that write. */
-    bootlog("ds_boot: Suspending complete, completing deferral");
-
+     * crash loop is detected. All bootlog lines are flushed as they are written. */
+    bootlog("ds_boot: audio stopped, DXGI trimmed; completing Suspending deferral");
     deferral.Complete();
 }
 
 void XboxShell::on_resuming() {
     bootlog_open();
     bootlog("ds_boot: Resuming");
-    /* Input comes back through the CoreWindow pump in Run(); nothing else is
-     * re-armed here on purpose. The pads are re-read on the next frame, which
-     * also re-applies the deadzone instead of resuming with stale axis data. */
+    cellAudio_host_resume();
+    /* Suppress buttons held through the Guide/suspend until they are released;
+     * the next new press is then a clean rising edge. */
+    if (m_window) m_input.Reset(read_input(m_window));
+    else m_input.Reset();
 }
 
 void XboxShell::zero_rumble() {
@@ -1344,19 +1401,24 @@ void XboxShell::zero_rumble() {
 void XboxShell::Uninitialize() {
     bootlog("ds_boot: Uninitialize");
 
+    /* Revoke lifecycle callbacks before device teardown: a late Suspending
+     * event must not call Trim on a device being released. */
+    try {
+        if (m_suspendingToken) { CoreApplication::Suspending(m_suspendingToken); m_suspendingToken = {}; }
+        if (m_resumingToken)   { CoreApplication::Resuming(m_resumingToken);     m_resumingToken = {}; }
+        if (m_backRequestedToken) {
+            using winrt::Windows::UI::Core::Preview::SystemNavigationManager;
+            SystemNavigationManager::GetForCurrentView().BackRequested(m_backRequestedToken);
+            m_backRequestedToken = {};
+        }
+    } catch (...) { /* the framework is going away; nothing to report to */ }
+
     /* Ask the frame clock to stop presenting and go idle, then give its ~4 ms
      * loop a moment to see the quit before the backend releases the device. */
     if (m_overlay) m_overlay->Shutdown();   /* no-op after launch */
     rsx_d3d12_backend_request_quit();
     Sleep(30);
     rsx_d3d12_backend_shutdown();
-
-    /* Revoke the PLM handlers: they capture `this`, and a Suspend arriving
-     * after teardown began would run against a half-destroyed shell. */
-    try {
-        if (m_suspendingToken) { CoreApplication::Suspending(m_suspendingToken); m_suspendingToken = {}; }
-        if (m_resumingToken)   { CoreApplication::Resuming(m_resumingToken);     m_resumingToken = {}; }
-    } catch (...) { /* the framework is going away; nothing to report to */ }
 
     if (m_window) {
         try { if (m_sizeChangedToken) m_window.SizeChanged(m_sizeChangedToken); } catch (...) {}
@@ -1378,10 +1440,9 @@ void XboxShell::Uninitialize() {
 
 int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     persist_preferences();
-    /* The app's local folder (no capability needed for the app's own data).
-     * Everything the game reads/writes lives under here, mirroring the
-     * Android layout: <local>/game/PS3_GAME/USRDIR/EBOOT.elf, <local>/hdd0,
-     * <local>/hdd1, <local>/no_flash, <local>/gamedata, <local>/logs. */
+    /* LocalState is always available and is the final storage fallback. The
+     * selected game folder or discovered USB folder can hold durable data when
+     * it contains the chosen EBOOT; the disc VFS root is derived separately. */
     std::string F;
     try {
         F = ws2s(std::wstring(ApplicationData::Current().LocalFolder().Path()));
@@ -1407,14 +1468,18 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
         if (exists(cur)) remove((logs + "\\last_run_" + n + "_prev.txt").c_str());
         rename(cur.c_str(), (logs + "\\last_run_" + n + "_prev.txt").c_str());
     }
-    if (!freopen((logs + "\\last_run_out.txt").c_str(), "w", stdout))
-        bootlog("ds_boot: stdout log freopen failed");
-    if (!freopen((logs + "\\last_run_err.txt").c_str(), "w", stderr))
-        bootlog("ds_boot: stderr log freopen failed");
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    setvbuf(stderr, nullptr, _IONBF, 0);
+    if (!redirect_runtime_log(logs + "\\last_run_out.txt", stdout))
+        bootlog("ds_boot: stdout log open/redirect failed (GetLastError=%lu)",
+                (unsigned long)GetLastError());
+    if (!redirect_runtime_log(logs + "\\last_run_err.txt", stderr))
+        bootlog("ds_boot: stderr log open/redirect failed (GetLastError=%lu)",
+                (unsigned long)GetLastError());
 
     apply_ini(F + "\\des.ini");
+    /* The runtime's default 64-KiB stdio buffers would hide the latest guest
+     * lines from Device Portal until its timer fires. These shared log handles
+     * are unbuffered; preserve that contract when ppu_run() initializes stdio. */
+    _putenv_s("PS3_STDIO_UNBUFFERED", "1");
 
     /* USB root probing. The game's disc (EBOOT.elf) and saves may live on a USB
      * drive mounted by the Xbox Dev Mode host (e.g. E:\DemonsSouls). The
@@ -1424,22 +1489,27 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     uwp_fs_probe_usb("DemonsSouls", usb_root, sizeof usb_root);
     if (!m_customGameFolder.empty()) {
         bootlog("ds_boot: custom game folder selected: %s", m_customGameFolder.c_str());
-        _putenv_s("PS3_USB_ROOT", m_customGameFolder.c_str());
     } else if (usb_root[0]) {
         bootlog("ds_boot: USB auto-discovery fallback found: %s", usb_root);
-        _putenv_s("PS3_USB_ROOT", usb_root);
     } else {
         bootlog("ds_boot: no custom folder or USB fallback; using LocalFolder");
     }
 
-    /* Drives and saves (mirror android_main.cpp). The HDD1 cache is wiped
-     * before every run: a killed run leaves truncated files there. */
-    std::string root_base = usb_root[0] ? std::string(usb_root) : F;
+    /* Durable data follows the custom selection only when it contains this
+     * exact EBOOT; otherwise a matching discovered USB root wins, then
+     * LocalState. The VFS is the disc root implied by this EBOOT, not whichever
+     * directory happened to be probed earlier (selection may be PS3_GAME or
+     * USRDIR, and custom scans can fall back to a different game). */
+    std::string root_base = xbox::paths::SelectStorageRootForEboot(
+        m_customGameFolder, usb_root, F, eboot_path);
+    std::string const vfs_root = xbox::paths::VfsRootForEboot(eboot_path);
+    bootlog("ds_boot: storage root = %s; EBOOT VFS root = %s",
+            root_base.c_str(), vfs_root.c_str());
     def("PS3_HDD0_ROOT", (root_base + "\\hdd0").c_str());
     def("PS3_HDD1_ROOT", (root_base + "\\hdd1").c_str());
     def("PS3_DEV_FLASH", (root_base + "\\no_flash").c_str());
     def("PS3_GAMEDATA_ROOT", (root_base + "\\gamedata").c_str());
-    def("PS3_VFS_ROOT", root_base.c_str());
+    def("PS3_VFS_ROOT", vfs_root.c_str());
 
     for (char const* k : { "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT" }) {
         char const* d = getenv(k);

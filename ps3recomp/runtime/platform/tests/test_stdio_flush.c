@@ -27,6 +27,7 @@
 #  define _GNU_SOURCE
 #endif
 #include "../ps3_stdio.h"
+#include "../win32_compat.h" /* unhandled-filter chaining test */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -49,6 +50,15 @@ enum { END_EXIT, END_ABORT, END_CRASH, END_WAIT };
 /* Volatile so the compiler cannot see the store is to a fixed bad address. */
 static volatile uintptr_t g_bad_addr = 8;
 
+/* Installed before ps3_stdio_init(), like the boot harness's reporter. The
+ * stdio wrapper must flush this report after the prior filter returns. */
+static LONG WINAPI diagnostic_filter(EXCEPTION_POINTERS* ep)
+{
+    (void)ep;
+    fprintf(stderr, "handler-diagnostic\n");
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 typedef struct {
     pid_t pid;
     int   out, err;   /* read ends of the child's stdout and stderr */
@@ -68,7 +78,17 @@ static double now_ms(void)
 static void child_main(int ctl_w, int ctl_r, const char* flush_ms, int unbuffered, int end)
 {
     if (flush_ms) setenv("PS3_STDIO_FLUSH_MS", flush_ms, 1); else unsetenv("PS3_STDIO_FLUSH_MS");
-    if (unbuffered) setenv("PS3_STDIO_UNBUFFERED", "1", 1); else unsetenv("PS3_STDIO_UNBUFFERED");
+    if (unbuffered) {
+        setenv("PS3_STDIO_UNBUFFERED", "1", 1);
+        /* Force both streams into buffered mode first, including stderr (which
+         * many C libraries make unbuffered by default), so the env override is
+         * what the test observes rather than a libc default. */
+        setvbuf(stdout, NULL, _IOFBF, BUFSIZ);
+        setvbuf(stderr, NULL, _IOFBF, BUFSIZ);
+    } else {
+        unsetenv("PS3_STDIO_UNBUFFERED");
+    }
+    if (end == END_CRASH) SetUnhandledExceptionFilter(diagnostic_filter);
     ps3_stdio_init();
     /* The init banner goes to stderr; get it out of the way so the parent's
      * "nothing yet" check is about the line printed below. */
@@ -205,6 +225,12 @@ static void test_end(int end, const char* what, int want_sig)
     if (!ok) fprintf(stderr, "  %s: stdout=\"%s\" stderr=\"%s\"\n", what, out, err);
     CHECK(strstr(out, "out-line\n") != NULL);
     CHECK(strstr(err, "err-line\n") != NULL);
+    if (end == END_CRASH) {
+        const char* original = strstr(err, "err-line\n");
+        const char* report = strstr(err, "handler-diagnostic\n");
+        CHECK(report != NULL);                   /* chained filter output was flushed */
+        CHECK(original && report && original < report);  /* old output preceded the report */
+    }
     CHECK(took < 4000);                          /* not the 5 s timer */
     /* A crash may end in SIGSEGV or SIGBUS depending on the host (see
      * test_guest_ptr_trap.c); either is the fault, not some other death. */

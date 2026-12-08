@@ -140,6 +140,7 @@ private:
     winrt::event_token      m_sizeChangedToken{};
     winrt::event_token      m_suspendingToken{};
     winrt::event_token      m_resumingToken{};
+    winrt::event_token      m_backRequestedToken{};
     std::thread             m_bootThread;
     std::atomic<bool>       m_bootDone{ false };
     std::atomic<bool>       m_quit{ false };
