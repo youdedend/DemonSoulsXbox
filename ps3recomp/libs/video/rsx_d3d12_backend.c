@@ -779,23 +779,16 @@ void rsx_d3d12_backend_request_quit(void)
 void rsx_d3d12_backend_request_quit(void) {}
 #endif
 
-/* The UWP shell calls Trim from the Suspending deferral. Query through the
- * backend-owned device so callers do not acquire or release its lifetime. */
+/* D3D12 does not expose IDXGIDevice3. The shell first tries its D3D11On12
+ * overlay; after overlay shutdown there is no DXGI device to trim. */
 void rsx_d3d12_backend_trim(void)
 {
 #ifdef PS3RECOMP_UWP
-    IDXGIDevice3* dxgi_device = NULL;
-    if (!s_d3d.device) return;
-    HRESULT const hr = s_d3d.device->lpVtbl->QueryInterface(
-        s_d3d.device, &IID_IDXGIDevice3, (void**)&dxgi_device);
-    if (FAILED(hr) || !dxgi_device) {
-        fprintf(stderr, "[D3D12] IDXGIDevice3 unavailable for suspend Trim (0x%08lX)\n",
-                (unsigned long)hr);
-        return;
+    static int reported = 0;
+    if (!reported) {
+        reported = 1;
+        fprintf(stderr, "[D3D12] suspend Trim unsupported: no live D3D11On12 DXGI device; D3D12 has no IDXGIDevice3\n");
     }
-    dxgi_device->lpVtbl->Trim(dxgi_device);
-    dxgi_device->lpVtbl->Release(dxgi_device);
-    fprintf(stderr, "[D3D12] IDXGIDevice3::Trim completed for suspension\n");
 #endif
 }
 

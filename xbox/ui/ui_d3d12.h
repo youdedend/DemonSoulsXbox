@@ -37,6 +37,9 @@ public:
 
     bool Ready() const;
 
+    /* Trim the live D3D11On12 DXGI device. False if unavailable. */
+    bool Trim();
+
     /* Draws one frame of the model and presents it. Also refreshes the
      * model's scroll viewport. False on a GPU error, with the step in `error`. */
     bool DrawFrame(UiModel& model, uint64_t nowMs, std::string& error);

@@ -45,7 +45,7 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   /* WASAPI is not usable from an AppContainer: IMMDeviceEnumerator lives in
    * mmdeviceapi.h and is instantiated through CoCreateInstance, both
    * DESKTOP-family, and the audio session model it exposes does not exist in
-   * UWP. XAudio2 (xaudio2_9redist / xaudio2.lib) is the supported sink there,
+   * UWP. SDK XAudio2 (xaudio2.lib) is the supported sink there,
    * and this port already links it for that purpose. */
   #define AUDIO_BACKEND_SDL2    0
   #define AUDIO_BACKEND_WASAPI  0
@@ -481,6 +481,19 @@ static void audio_backend_wait(void)
  * consumed yet, which is what `room` and `queued_samples` are asked for.
  */
 #include <xaudio2.h>
+#if defined(PS3RECOMP_UWP) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#error "Xbox audio requires the SDK App-family XAudio2Create import, not the desktop loader"
+#endif
+
+/* Capture the returned HRESULT once; never replace it with GetLastError(). */
+static void xa_log_result(const char* operation, HRESULT hr, const void* object)
+{
+#ifdef PS3RECOMP_UWP
+    ds_boot_log_c("[cellAudio] %s hr=0x%08X object=%p", operation, (unsigned int)hr, object);
+#else
+    printf("[cellAudio] %s hr=0x%08X object=%p\n", operation, (unsigned int)hr, object);
+#endif
+}
 
 #define XA_NUM_BUFFERS 8   /* 8 * 256 frames @ 48 kHz = ~42 ms of slack */
 
@@ -505,57 +518,68 @@ static void __stdcall xa_on_buffer_end(IXAudio2VoiceCallback* cb, void* ctx)
     InterlockedDecrement(&s_xa_busy);
 }
 
-/* The callback interface is a vtable struct in C: fill it by hand.
- *
- * DECLARE_INTERFACE(X) in C expands to
- *     typedef const struct XVtbl XVtbl;  ... struct XVtbl { ... };
- * so the vtable type is const-qualified, and the stub object's lpVtbl is a
- * pointer to it. Only OnBufferEnd is used; the rest stay NULL, which XAudio2
- * treats as "not interested" for every callback it invokes through these
- * pointers (it checks each one).
- *
- * THIS_ in the declarations is (IXAudio2VoiceCallback*), so the callback's
- * first parameter is the interface pointer -- hence xa_on_buffer_end's shape. */
-/* The underlying struct, not the IXAudio2VoiceCallbackVtbl typedef: that one
- * is `typedef const struct IXAudio2VoiceCallbackVtbl IXAudio2VoiceCallbackVtbl`,
- * so a file-scope object of it could not be initialised. */
+/* Every callback slot must be callable. XAudio2 does not accept NULL slots.
+ * Keep callbacks nonblocking; the dry-run reads the error on its own thread. */
+static volatile LONG s_xa_voice_error = 0;
+static void __stdcall xa_on_pass_start(IXAudio2VoiceCallback* cb, UINT32 bytes)
+{ (void)cb; (void)bytes; }
+static void __stdcall xa_on_pass_end(IXAudio2VoiceCallback* cb) { (void)cb; }
+static void __stdcall xa_on_context(IXAudio2VoiceCallback* cb, void* ctx)
+{ (void)cb; (void)ctx; }
+static void __stdcall xa_on_voice_error(IXAudio2VoiceCallback* cb, void* ctx, HRESULT hr)
+{ (void)cb; (void)ctx; InterlockedExchange(&s_xa_voice_error, (LONG)hr); }
+
 static struct IXAudio2VoiceCallbackVtbl s_xa_cb_vtbl;
-static IXAudio2VoiceCallback             s_xa_cb;
+static IXAudio2VoiceCallback s_xa_cb;
 
 static void xa_init_callback(void)
 {
-    memset(&s_xa_cb_vtbl, 0, sizeof s_xa_cb_vtbl);
-    s_xa_cb_vtbl.OnVoiceProcessingPassStart = NULL;
-    s_xa_cb_vtbl.OnVoiceProcessingPassEnd   = NULL;
-    s_xa_cb_vtbl.OnStreamEnd                = NULL;
-    s_xa_cb_vtbl.OnBufferStart              = NULL;
+    s_xa_cb_vtbl.OnVoiceProcessingPassStart = xa_on_pass_start;
+    s_xa_cb_vtbl.OnVoiceProcessingPassEnd   = xa_on_pass_end;
+    s_xa_cb_vtbl.OnStreamEnd                = xa_on_pass_end;
+    s_xa_cb_vtbl.OnBufferStart              = xa_on_context;
     s_xa_cb_vtbl.OnBufferEnd                = xa_on_buffer_end;
-    s_xa_cb_vtbl.OnLoopEnd                  = NULL;
-    s_xa_cb_vtbl.OnVoiceError               = NULL;
+    s_xa_cb_vtbl.OnLoopEnd                  = xa_on_context;
+    s_xa_cb_vtbl.OnVoiceError               = xa_on_voice_error;
     s_xa_cb.lpVtbl = &s_xa_cb_vtbl;
+}
+
+/* Caller holds the engine lock, including on every partial-init failure. */
+static void xa_release_locked(void)
+{
+    if (s_xa_source) {
+        IXAudio2SourceVoice_Stop(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+        IXAudio2SourceVoice_DestroyVoice(s_xa_source);
+        s_xa_source = NULL;
+    }
+    if (s_xa_master) { IXAudio2MasteringVoice_DestroyVoice(s_xa_master); s_xa_master = NULL; }
+    if (s_xa) { IXAudio2_Release(s_xa); s_xa = NULL; }
+    InterlockedExchange(&s_xa_busy, 0);
+    s_xa_stage_next = 0;
+    s_xa_engine_stopped = 0;
 }
 
 static int audio_backend_init(void)
 {
     HRESULT hr;
-    xa_init_callback();
 
     /* The PLM callback can arrive while the guest is starting audio. Keep the
      * engine pointer stable while voices are constructed or torn down. */
     AcquireSRWLockExclusive(&s_xa_engine_lock);
-    hr = XAudio2Create(&s_xa, 0, XAUDIO2_DEFAULT_PROCESSOR);
-    if (FAILED(hr)) {
+    if (s_xa && s_xa_master && s_xa_source) {
         ReleaseSRWLockExclusive(&s_xa_engine_lock);
-        printf("[cellAudio] XAudio2Create failed: 0x%08lX\n", (unsigned long)hr);
-        return -1;
+        return 0;
     }
+    xa_release_locked();
+    xa_init_callback();
+    InterlockedExchange(&s_xa_voice_error, 0);
+    hr = XAudio2Create(&s_xa, 0, XAUDIO2_DEFAULT_PROCESSOR);
+    xa_log_result("XAudio2Create [SDK import]", hr, s_xa);
+    if (FAILED(hr) || !s_xa) goto fail;
     hr = IXAudio2_CreateMasteringVoice(s_xa, &s_xa_master, 2, CELL_AUDIO_SAMPLE_RATE,
                                        0, NULL, NULL, AudioCategory_GameEffects);
-    if (FAILED(hr)) {
-        ReleaseSRWLockExclusive(&s_xa_engine_lock);
-        printf("[cellAudio] CreateMasteringVoice failed: 0x%08lX\n", (unsigned long)hr);
-        return -1;
-    }
+    xa_log_result("CreateMasteringVoice", hr, s_xa_master);
+    if (FAILED(hr) || !s_xa_master) goto fail;
 
     WAVEFORMATEX wfx;
     memset(&wfx, 0, sizeof wfx);
@@ -569,31 +593,26 @@ static int audio_backend_init(void)
     hr = IXAudio2_CreateSourceVoice(s_xa, &s_xa_source, &wfx, 0,
                                     XAUDIO2_DEFAULT_FREQ_RATIO, &s_xa_cb,
                                     NULL, NULL);
-    if (FAILED(hr)) {
-        ReleaseSRWLockExclusive(&s_xa_engine_lock);
-        printf("[cellAudio] CreateSourceVoice failed: 0x%08lX\n", (unsigned long)hr);
-        return -1;
-    }
-    IXAudio2SourceVoice_Start(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+    xa_log_result("CreateSourceVoice", hr, s_xa_source);
+    if (FAILED(hr) || !s_xa_source) goto fail;
+    hr = IXAudio2SourceVoice_Start(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+    xa_log_result("SourceVoice Start", hr, s_xa_source);
+    if (FAILED(hr)) goto fail;
     s_xa_engine_stopped = 0;
     ReleaseSRWLockExclusive(&s_xa_engine_lock);
     printf("[cellAudio] XAudio2: 2ch %d Hz float32, %d buffers\n",
            CELL_AUDIO_SAMPLE_RATE, XA_NUM_BUFFERS);
     return 0;
+fail:
+    xa_release_locked();
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    return -1;
 }
 
 static void audio_backend_shutdown(void)
 {
     AcquireSRWLockExclusive(&s_xa_engine_lock);
-    if (s_xa_source) {
-        IXAudio2SourceVoice_Stop(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
-        IXAudio2SourceVoice_DestroyVoice(s_xa_source);
-        s_xa_source = NULL;
-    }
-    if (s_xa_master) { IXAudio2MasteringVoice_DestroyVoice(s_xa_master); s_xa_master = NULL; }
-    if (s_xa)       { IXAudio2_Release(s_xa); s_xa = NULL; }
-    s_xa_busy = 0;
-    s_xa_engine_stopped = 0;
+    xa_release_locked();
     ReleaseSRWLockExclusive(&s_xa_engine_lock);
 }
 
@@ -602,6 +621,7 @@ int cellAudioHardwareDryRun(void)
 {
     HRESULT apartment = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     int result = -1;
+    xa_log_result("CoInitializeEx dry-run MTA", apartment, NULL);
     if (FAILED(apartment)) {
         ds_boot_log_c("[dry-run] CoInitializeEx(XAudio2) failed hr=0x%08lX", (unsigned long)apartment);
         return -1;
@@ -612,17 +632,19 @@ int cellAudioHardwareDryRun(void)
         memset(&buffer, 0, sizeof buffer);
         buffer.AudioBytes = sizeof silence;
         buffer.pAudioData = (const BYTE*)silence;
-        HRESULT start = IXAudio2SourceVoice_Start(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
         InterlockedIncrement(&s_xa_busy);
         HRESULT submit = IXAudio2SourceVoice_SubmitSourceBuffer(s_xa_source, &buffer, NULL);
+        xa_log_result("SubmitSourceBuffer dry-run", submit, s_xa_source);
         if (FAILED(submit)) InterlockedDecrement(&s_xa_busy);
         ULONGLONG deadline = GetTickCount64() + 2000;
-        while (SUCCEEDED(start) && SUCCEEDED(submit) &&
+        while (SUCCEEDED(submit) &&
                InterlockedCompareExchange(&s_xa_busy, 0, 0) != 0 && GetTickCount64() < deadline) Sleep(1);
-        result = SUCCEEDED(start) && SUCCEEDED(submit) &&
+        HRESULT voice_error = (HRESULT)InterlockedCompareExchange(&s_xa_voice_error, 0, 0);
+        xa_log_result("OnVoiceError dry-run", voice_error, s_xa_source);
+        result = SUCCEEDED(voice_error) && SUCCEEDED(submit) &&
                  InterlockedCompareExchange(&s_xa_busy, 0, 0) == 0 ? 0 : -1;
-        ds_boot_log_c("[dry-run] XAudio2 start=0x%08lX submit=0x%08lX completed=%d",
-            (unsigned long)start, (unsigned long)submit, result == 0);
+        ds_boot_log_c("[dry-run] XAudio2 submit=0x%08X voice_error=0x%08X completed=%d",
+            (unsigned int)submit, (unsigned int)voice_error, result == 0);
     }
     audio_backend_shutdown(); /* also clean partial initialization on failure */
     CoUninitialize();
@@ -657,8 +679,13 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     buf.pAudioData = (const BYTE*)stage;
 
     InterlockedIncrement(&s_xa_busy);
-    if (FAILED(IXAudio2SourceVoice_SubmitSourceBuffer(s_xa_source, &buf, NULL)))
+    const HRESULT submit_hr = IXAudio2SourceVoice_SubmitSourceBuffer(s_xa_source, &buf, NULL);
+    if (FAILED(submit_hr)) {
+        static int logged = 0;
+        if (!logged) { xa_log_result("SubmitSourceBuffer mixer", submit_hr, s_xa_source); logged = 1; }
         InterlockedDecrement(&s_xa_busy);
+        g_audio_dropped += num_samples;
+    }
 }
 
 /* Frames the device can take right now; -1 with no device open. */

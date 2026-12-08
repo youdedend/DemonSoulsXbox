@@ -141,8 +141,13 @@ target_include_directories(ps3recomp_runtime PRIVATE
 # Platform-specific link libraries
 if(WIN32)
     if(PS3RECOMP_UWP)
+        # Must be defined BEFORE the force-included windows.h. Otherwise SDK
+        # xaudio2.h can select its desktop LoadLibraryEx inline instead of the
+        # direct xaudio2.lib import. Keep this surgical to the audio TU.
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/audio/cellAudio.c"
+            APPEND PROPERTY COMPILE_DEFINITIONS WINAPI_FAMILY=WINAPI_FAMILY_APP)
         # UWP / Xbox Dev Mode. WindowsApp.lib is the AppContainer umbrella: it
-        # covers the COM the WASAPI audio backend uses (the desktop ole32), the
+        # covers COM apartment initialization (instead of desktop ole32), the
         # ...FromApp memory/file APIs, and the WinRT projection base. XInput
         # and XAudio2 ship their own AppContainer import libs. Winsock is also
         # reachable through WindowsApp but is listed explicitly (the network

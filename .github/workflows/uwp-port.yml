@@ -23,6 +23,19 @@ on:
         default: auto
 
 jobs:
+  host-regressions:
+    if: "!startsWith(github.event.head_commit.message, 'DEBUG: build-log')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xbox host regression gates (includes fault-injected XAudio2 backend)
+        run: |
+          python3 scripts/xbox_preflight_audit.py --root . --manifest xbox/Package.appxmanifest --scorecard
+          python3 xbox/ci_check.py
+          git diff --check
+
   uwp-build:
     # Skip CI on the debug commits that publish the build log back to the repo
     # (prevents an infinite loop). Anchored to the subject line so ordinary
@@ -690,6 +703,15 @@ jobs:
             throw ("import audit inconclusive: table=$hasTable dllRefs=$hasDlls; cannot certify the import list")
           }
 
+          # Linking xaudio2.lib alone is not proof: a desktop SDK inline can
+          # resolve the entry point dynamically (incompatible with our UWP
+          # loader stand-ins). Require the actual PE import of the SDK API.
+          $hasXAudio2CreateImport = $importText -match '(?m)\bXAudio2Create\b'
+          if (-not $hasXAudio2CreateImport) {
+            throw "Missing direct SDK XAudio2Create import; reject desktop dynamic-loader path"
+          }
+          Write-Host "Direct SDK XAudio2Create PE import: PASS"
+
           $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
           $violations = @()
           foreach ($dll in $forbidden) {
@@ -832,8 +854,8 @@ jobs:
   # release is a single rolling Pre-release, not a new version per commit.
   publish-rolling-prerelease:
     name: Publish rolling Xbox Pre-release
-    needs: uwp-build
-    if: github.event_name == 'push' && needs.uwp-build.result == 'success'
+    needs: [uwp-build, host-regressions]
+    if: github.event_name == 'push' && needs.uwp-build.result == 'success' && needs.host-regressions.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

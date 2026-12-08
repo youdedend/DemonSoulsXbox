@@ -464,8 +464,29 @@ check("cellAudio_host_resume" in _shell_cpp,
 _audio = read(os.path.join(SDK, "libs", "audio", "cellAudio.c"))
 check("IXAudio2_StopEngine(s_xa)" in _audio and "IXAudio2_StartEngine(s_xa)" in _audio,
       "cellAudio lifecycle hooks stop/start the native XAudio2 engine")
-check("IDXGIDevice3" in _d3d_src and "->lpVtbl->Trim" in _d3d_src,
-      "D3D12 backend trims its DXGI device without transferring ownership")
+check("m_overlay->Trim()" in _susp_body and "p_->d3d11.As(dxgi)" in _overlay_cpp
+      and "dxgi->Trim()" in _overlay_cpp and "Com<IDXGIDevice3>" in _overlay_cpp
+      and "static int reported = 0" in _d3d_src
+      and "s_d3d.device->lpVtbl->QueryInterface(\n        s_d3d.device, &IID_IDXGIDevice3" not in _d3d_src,
+      "suspend Trim uses the live D3D11On12 DXGI device, not an ID3D12Device query")
+_boot_worker = _shell_cpp.split("DWORD XboxShell::run_boot_thread()", 1)[1].split("DWORD WINAPI", 1)[0]
+check("CoInitializeEx(nullptr, COINIT_MULTITHREADED)" in _boot_worker
+      and _boot_worker.index("CoInitializeEx(") < _boot_worker.index("ds_boot_main(")
+      and "~BootApartment() { CoUninitialize(); }" in _boot_worker
+      and "if (FAILED(apartment))" in _boot_worker,
+      "ds_boot_main worker initializes MTA, fails closed, and balances COM on exit")
+_xa_body = _audio.split("#include <xaudio2.h>", 1)[1].split("#endif /* AUDIO_BACKEND_XAUDIO2 */", 1)[0]
+check("WINAPI_FAMILY=WINAPI_FAMILY_APP" in sdkc and
+      "WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)" in _xa_body and
+      "#error" in _xa_body and "LoadLibrary" not in _xa_body and
+      "XAudio2Create(&s_xa, 0, XAUDIO2_DEFAULT_PROCESSOR)" in _xa_body and
+      all("FAILED(hr) || !" + ptr in _xa_body for ptr in ("s_xa", "s_xa_master", "s_xa_source")),
+      "Xbox audio uses SDK App-family import and checks HRESULT plus every output pointer")
+check(all("s_xa_cb_vtbl." + slot + " " in _xa_body for slot in (
+      "OnVoiceProcessingPassStart", "OnVoiceProcessingPassEnd", "OnStreamEnd", "OnBufferStart",
+      "OnBufferEnd", "OnLoopEnd", "OnVoiceError")) and
+      not re.search(r"s_xa_cb_vtbl\.\w+\s*=\s*NULL", _xa_body),
+      "all seven XAudio2 voice callback slots are callable")
 check("::SystemNavigationManager::GetForCurrentView().BackRequested" in _shell_cpp
       and "winrt::Windows::UI::Core::BackRequestedEventArgs const&" in _shell_cpp
       and "args.Handled(true)" in _shell_cpp,
@@ -566,10 +587,17 @@ print(_prepare.stdout, end="")
 if _prepare.returncode: print(_prepare.stderr)
 check(_prepare.returncode == 0, "private recomp input selection/archive safety tests pass")
 _workflow = read(os.path.join(ROOT, ".github", "workflows", "uwp-port.yml"))
+check("$hasXAudio2CreateImport" in _workflow and "Missing direct SDK XAudio2Create import" in _workflow,
+      "Windows PE audit requires a real direct XAudio2Create import")
 check("secrets.RECOMP_ARCHIVE_URL" in _workflow and "secrets.RECOMP_EBOOT_URL" in _workflow and
       "-DRECOMP_DIR=$env:RECOMP_DIR" in _workflow and "recomp_mode:" in _workflow,
       "workflow supports optional private PPU input and explicit stub/full dispatch modes")
 if _cc:
+    _xa = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_xaudio2_backend.py")],
+                         capture_output=True, text=True, timeout=60)
+    print(_xa.stdout, end="")
+    if _xa.returncode: print(_xa.stderr)
+    check(_xa.returncode == 0, "actual XAudio2 backend fault-injection/cleanup/callback regressions pass")
     _dry = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_hardware_dry_run.py")],
                           capture_output=True, text=True)
     print(_dry.stdout, end="")
@@ -649,7 +677,7 @@ check("--dumpbin $imports" in _wf,
       "workflow runs the dumpbin import gate (xbox_preflight_audit.py)")
 check("name: uwp-release" in _wf and "name: uwp-diagnostics" in _wf,
       "release artifact split from diagnostics")
-check("publish-rolling-prerelease:" in _wf and "needs: uwp-build" in _wf
+check("publish-rolling-prerelease:" in _wf and "needs: [uwp-build, host-regressions]" in _wf
       and "if: github.event_name == 'push'" in _wf,
       "successful push builds publish through a dependent rolling-release job")
 check("ROLLING_TAG: xbox-rolling" in _wf and "prerelease: true" in _wf

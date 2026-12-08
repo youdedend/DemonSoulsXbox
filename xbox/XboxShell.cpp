@@ -1346,6 +1346,15 @@ DWORD XboxShell::run_boot_thread() {
     ULONG guarantee = 64 * 1024;
     if (!SetThreadStackGuarantee(&guarantee))
         bootlog("ds_boot: SetThreadStackGuarantee failed win32=%lu", (unsigned long)GetLastError());
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bootlog("ds_boot: boot worker CoInitializeEx(MTA) hr=0x%08X", static_cast<unsigned>(apartment));
+    if (FAILED(apartment)) {
+        m_bootRc = -1;
+        m_bootDone = true;
+        return static_cast<DWORD>(-1);
+    }
+    // S_OK and S_FALSE each own one matching CoUninitialize, including throws.
+    struct BootApartment { ~BootApartment() { CoUninitialize(); } } bootApartment;
     try {
         char arg0[] = "DemonsSoulsRecomp";
         std::string a1 = m_bootPath;
@@ -1527,14 +1536,14 @@ void XboxShell::on_suspending(winrt::Windows::ApplicationModel::SuspendingEventA
 
     zero_rumble();
     cellAudio_host_suspend();
-    rsx_d3d12_backend_trim();
+    if (!(m_overlay && m_overlay->Trim())) rsx_d3d12_backend_trim();
     if (m_window) m_input.Reset(read_input(m_window));
     else m_input.Reset();
 
     /* The boot guard disarms on a healthy frame counter, not on suspend: a
      * suspend during boot must still count as "did not get healthy" so a
      * crash loop is detected. All bootlog lines are flushed as they are written. */
-    bootlog("ds_boot: audio stopped, DXGI trimmed; completing Suspending deferral");
+    bootlog("ds_boot: audio stopped, DXGI Trim attempted; completing Suspending deferral");
     deferral.Complete();
 }
 

@@ -1144,6 +1144,15 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
 
 bool D3D12Overlay::Ready() const { return p_ && p_->ready; }
 
+bool D3D12Overlay::Trim() {
+    if (!p_ || !p_->d3d11) return false;
+    Com<IDXGIDevice3> dxgi;
+    if (FAILED(p_->d3d11.As(dxgi)) || !dxgi) return false;
+    dxgi->Trim();
+    if (p_->log) p_->log("[UI] D3D11On12 IDXGIDevice3::Trim completed for suspension");
+    return true;
+}
+
 const std::string& D3D12Overlay::AdapterName() const { return p_->adapter; }
 
 void D3D12Overlay::ReleaseTargets() {
@@ -1350,6 +1359,7 @@ bool D3D12Overlay::Init(void*, void*, void*, std::wstring const&, std::string& e
     return false;
 }
 bool D3D12Overlay::Ready() const { return false; }
+bool D3D12Overlay::Trim() { return false; }
 bool D3D12Overlay::DrawFrame(UiModel&, uint64_t, std::string& error) {
     error = "the D3D12 setup overlay is Windows-only";
     return false;
