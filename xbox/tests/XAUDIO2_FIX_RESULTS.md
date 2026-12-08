@@ -53,3 +53,11 @@ The host gates now run in a Linux Actions job required by the rolling publisher;
 the separate real Windows build/package/sign/import audit remains required.
 Host mocks do not validate SDK ABI, console audio, suspend behavior or gameplay.
 A new Series S run is required to confirm that the final hardware dry-run passes.
+
+## Windows compile follow-up
+
+The first Actions attempt (`48022099974`, `26964ae`) passed the Linux gates but
+caught a missing direct `<objbase.h>` include in the shell under
+`WIN32_LEAN_AND_MEAN` (COINIT_MULTITHREADED / CoUninitialize declarations).
+The follow-up adds that SDK include explicitly and guards it in `ci_check.py`.
+No package was published from the failed attempt.

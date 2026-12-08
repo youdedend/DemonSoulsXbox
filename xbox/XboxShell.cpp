@@ -16,6 +16,7 @@
  *      stack memory, which the Xbox fastfails as STATUS_HEAP_CORRUPTION.
  */
 #include <windows.h>
+#include <objbase.h>          /* CoInitializeEx, COINIT_MULTITHREADED, CoUninitialize */
 #include <fileapifromapp.h>   /* CreateFile2FromAppW, CreateDirectoryFromAppW */
 
 #include <winrt/Windows.Foundation.h>

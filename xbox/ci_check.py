@@ -470,7 +470,8 @@ check("m_overlay->Trim()" in _susp_body and "p_->d3d11.As(dxgi)" in _overlay_cpp
       and "s_d3d.device->lpVtbl->QueryInterface(\n        s_d3d.device, &IID_IDXGIDevice3" not in _d3d_src,
       "suspend Trim uses the live D3D11On12 DXGI device, not an ID3D12Device query")
 _boot_worker = _shell_cpp.split("DWORD XboxShell::run_boot_thread()", 1)[1].split("DWORD WINAPI", 1)[0]
-check("CoInitializeEx(nullptr, COINIT_MULTITHREADED)" in _boot_worker
+check("#include <objbase.h>" in _shell_cpp and
+      "CoInitializeEx(nullptr, COINIT_MULTITHREADED)" in _boot_worker
       and _boot_worker.index("CoInitializeEx(") < _boot_worker.index("ds_boot_main(")
       and "~BootApartment() { CoUninitialize(); }" in _boot_worker
       and "if (FAILED(apartment))" in _boot_worker,
