@@ -539,7 +539,9 @@ check(all(stage in _runner for stage in ("ds_boot_main entry", "args EBOOT=", "V
 check(_shell_cpp.index("if (ds_boot_lifted_function_count() == 0)") < _shell_cpp.index("m_overlay->Shutdown()") and
       "launchError_" in _model_h and "return g_sys_process_exit_called ? (int)g_sys_process_exit_code : rc;" in _runner,
       "empty diagnostic builds stay on Home with a visible error; guest return failures keep their status")
-check("DWRITE_FACTORY_TYPE_ISOLATED" in _overlay_cpp and "SetFontFallback(localOnlyFallback.get())" in _overlay_cpp and
+check("CreateCustomFontFileReference" in _overlay_cpp and "PackageFontStream" in _overlay_cpp and
+      "CreateFontFileReference(" not in _overlay_cpp and "ERROR_CROSS_PARTITION_VIOLATION" in _overlay_cpp and
+      "DWRITE_FACTORY_TYPE_ISOLATED" in _overlay_cpp and "SetFontFallback(localOnlyFallback.get())" in _overlay_cpp and
       "layout->GetMetrics" in _overlay_cpp and "EndDraw(&tag1, &tag2)" in _overlay_cpp,
       "overlay avoids broker font fallback, validates text layouts and tags deferred draw errors")
 if _cc:

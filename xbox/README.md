@@ -36,9 +36,10 @@ in this revision still need fresh hardware verification:
 - All EBOOT/cellFs opens now use FromApp, including `D:\DevelopmentFiles`;
   binary mode is explicit. The loader validates file/segment/TLS bounds, caps
   its temporary ELF copy at 512 MiB, and logs open/read/allocation failures.
-- `0x8007067D` is `ERROR_INVALID_SID`, not `D2DERR_WRONG_STATE`. The font-cache
+- `0x8007067D` is `ERROR_CROSS_PARTITION_VIOLATION`, not `D2DERR_WRONG_STATE`. The font-cache
   broker/fallback is a suspected source, not a proven hardware diagnosis.
-  DirectWrite now uses an isolated factory and an empty local-only fallback;
+  DirectWrite now reads packaged fonts through FromApp-backed memory streams,
+  with an isolated factory and an empty local-only fallback;
   packaged Cinzel/Source Sans 3 remain unchanged. Text metrics are validated
   before submitting D2D commands; EndDraw includes tab/revision tags and clears
   targets/formats for recovery on that HRESULT or `D2DERR_RECREATE_TARGET`.

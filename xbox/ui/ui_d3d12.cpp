@@ -17,6 +17,7 @@
 #if defined(_WIN32)
 
 #include <windows.h>
+#include <fileapifromapp.h>
 
 #include <d3d11.h>
 #include <d3d11on12.h>
@@ -109,12 +110,105 @@ std::string ToUtf8(const wchar_t* w) {
     return s;
 }
 
+/* DirectWrite must not reopen a package path from a private font-cache
+ * partition (ERROR_CROSS_PARTITION_VIOLATION / 0x8007067D). Supply immutable
+ * font bytes through the public custom-stream interface instead. */
+class PackageFontStream final : public IDWriteFontFileStream {
+public:
+    explicit PackageFontStream(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDWriteFontFileStream)) {
+            *out = static_cast<IDWriteFontFileStream*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = (ULONG)InterlockedDecrement(&refs_); if (!n) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE ReadFileFragment(void const** start, UINT64 offset,
+                                               UINT64 size, void** context) override {
+        if (!start || !context) return E_POINTER;
+        *start = nullptr; *context = nullptr;
+        if (offset > bytes_.size() || size > bytes_.size() - offset) return E_FAIL;
+        *start = bytes_.data() + (size_t)offset;
+        return S_OK;
+    }
+    void STDMETHODCALLTYPE ReleaseFileFragment(void*) override {}
+    HRESULT STDMETHODCALLTYPE GetFileSize(UINT64* size) override {
+        if (!size) return E_POINTER;
+        *size = bytes_.size(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetLastWriteTime(UINT64* time) override {
+        if (!time) return E_POINTER;
+        *time = 0; return S_OK; /* package fonts are immutable for this process */
+    }
+private:
+    ~PackageFontStream() = default;
+    LONG refs_ = 1;
+    std::vector<uint8_t> bytes_;
+};
+
+class PackageFontFileLoader final : public IDWriteFontFileLoader {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IDWriteFontFileLoader)) {
+            *out = static_cast<IDWriteFontFileLoader*>(this); AddRef(); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = (ULONG)InterlockedDecrement(&refs_); if (!n) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE CreateStreamFromKey(void const* key, UINT32 keySize,
+                                                   IDWriteFontFileStream** stream) override {
+        if (!stream) return E_POINTER;
+        *stream = nullptr;
+        if (!key || keySize < sizeof(wchar_t) || keySize % sizeof(wchar_t)) return E_INVALIDARG;
+        const wchar_t* path = static_cast<const wchar_t*>(key);
+        if (path[keySize / sizeof(wchar_t) - 1] != 0) return E_INVALIDARG;
+        HANDLE file = CreateFile2FromAppW(path, GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 64 * 1024 * 1024) {
+            CloseHandle(file); return E_FAIL;
+        }
+        try {
+            std::vector<uint8_t> bytes((size_t)size.QuadPart);
+            DWORD read = 0;
+            BOOL ok = ReadFile(file, bytes.data(), (DWORD)bytes.size(), &read, nullptr);
+            DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            CloseHandle(file); file = INVALID_HANDLE_VALUE;
+            if (!ok) return HRESULT_FROM_WIN32(error);
+            if (read != bytes.size()) return E_FAIL;
+            auto* memoryStream = new (std::nothrow) PackageFontStream(std::move(bytes));
+            if (!memoryStream) return E_OUTOFMEMORY;
+            *stream = memoryStream;
+            return S_OK;
+        } catch (std::bad_alloc const&) {
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            return E_OUTOFMEMORY;
+        }
+    }
+private:
+    ~PackageFontFileLoader() = default;
+    LONG refs_ = 1;
+};
+
 /* DirectWrite's custom collection loader lets the package use its bundled
  * fonts without installing them into the user's profile. */
 class PackageFontEnumerator final : public IDWriteFontFileEnumerator {
 public:
-    PackageFontEnumerator(IDWriteFactory* factory, std::wstring path) : factory_(factory), path_(std::move(path)) {
+    PackageFontEnumerator(IDWriteFactory* factory, IDWriteFontFileLoader* loader, std::wstring path)
+        : factory_(factory), loader_(loader), path_(std::move(path)) {
         if (factory_) factory_->AddRef();
+        if (loader_) loader_->AddRef();
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
@@ -131,8 +225,11 @@ public:
     HRESULT STDMETHODCALLTYPE MoveNext(BOOL* hasCurrent) override {
         if (!hasCurrent) return E_POINTER;
         if (advanced_) { *hasCurrent = FALSE; return S_OK; }
-        advanced_ = true; *hasCurrent = TRUE;
-        return factory_->CreateFontFileReference(path_.c_str(), nullptr, current_.put());
+        advanced_ = true;
+        HRESULT hr = factory_->CreateCustomFontFileReference(path_.c_str(),
+            (UINT32)((path_.size() + 1) * sizeof(wchar_t)), loader_, current_.put());
+        *hasCurrent = SUCCEEDED(hr);
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE GetCurrentFontFile(IDWriteFontFile** file) override {
         if (!file) return E_POINTER;
@@ -141,16 +238,18 @@ public:
         (*file)->AddRef(); return S_OK;
     }
 private:
-    ~PackageFontEnumerator() { current_.Reset(); if (factory_) factory_->Release(); }
+    ~PackageFontEnumerator() { current_.Reset(); if (loader_) loader_->Release(); if (factory_) factory_->Release(); }
     LONG refs_ = 1;
     bool advanced_ = false;
     IDWriteFactory* factory_ = nullptr;
+    IDWriteFontFileLoader* loader_ = nullptr;
     std::wstring path_;
     Com<IDWriteFontFile> current_;
 };
 
 class PackageFontLoader final : public IDWriteFontCollectionLoader {
 public:
+    explicit PackageFontLoader(IDWriteFontFileLoader* loader) : loader_(loader) { loader_->AddRef(); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
@@ -171,13 +270,14 @@ public:
         const wchar_t* path = static_cast<const wchar_t*>(key);
         size_t len = 0; while (len < chars && path[len] != L'\0') ++len;
         if (len == 0 || len == chars) return E_INVALIDARG;
-        auto* e = new (std::nothrow) PackageFontEnumerator(factory, std::wstring(path, len));
+        auto* e = new (std::nothrow) PackageFontEnumerator(factory, loader_, std::wstring(path, len));
         if (!e) return E_OUTOFMEMORY;
         *enumerator = e;
         return S_OK;
     }
 private:
-    ~PackageFontLoader() = default;
+    ~PackageFontLoader() { loader_->Release(); }
+    IDWriteFontFileLoader* loader_ = nullptr;
     LONG refs_ = 1;
 };
 
@@ -259,6 +359,8 @@ struct D3D12Overlay::Impl {
     Com<IDWriteFactory>      dwrite;
     Com<IDWriteFontFallback> localOnlyFallback;
     Com<IDWriteFontCollectionLoader> fontLoader;
+    Com<IDWriteFontFileLoader> fontFileLoader;
+    bool fontFileLoaderRegistered = false;
     Com<IDWriteFontCollection> displayFonts;
     Com<IDWriteFontCollection> bodyFonts;
     std::wstring assetDirectory;
@@ -334,7 +436,20 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
     if (I.assetsLoaded) return;
     I.assetsLoaded = true;
 
-    PackageFontLoader* loader = new (std::nothrow) PackageFontLoader();
+    auto* fileLoader = new (std::nothrow) PackageFontFileLoader();
+    if (fileLoader) {
+        I.fontFileLoader = Com<IDWriteFontFileLoader>::Borrow(fileLoader);
+        fileLoader->Release();
+        HRESULT fileHr = I.dwrite->RegisterFontFileLoader(I.fontFileLoader.get());
+        I.fontFileLoaderRegistered = SUCCEEDED(fileHr);
+        if (I.log) {
+            char message[128];
+            std::snprintf(message, sizeof message, "[overlay] RegisterFontFileLoader(FromApp streams): 0x%08lX", (unsigned long)fileHr);
+            I.log(message);
+        }
+    }
+    PackageFontLoader* loader = I.fontFileLoaderRegistered
+        ? new (std::nothrow) PackageFontLoader(I.fontFileLoader.get()) : nullptr;
     if (loader) {
         I.fontLoader = Com<IDWriteFontCollectionLoader>::Borrow(loader);
         loader->Release();
@@ -347,6 +462,11 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
             };
             HRESULT fontHr = loadFont(L"fonts\\Cinzel-VF.ttf", I.displayFonts);
             if (SUCCEEDED(fontHr)) fontHr = loadFont(L"fonts\\SourceSans3-VF.ttf", I.bodyFonts);
+            if (I.log) {
+                char message[128];
+                std::snprintf(message, sizeof message, "[overlay] packaged font collections (memory streams): 0x%08lX", (unsigned long)fontHr);
+                I.log(message);
+            }
             if (FAILED(fontHr)) {
                 /* Georgia and Segoe UI are the documented system fallbacks. */
                 I.displayFonts.Reset();
@@ -946,7 +1066,7 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
                              reinterpret_cast<IUnknown**>(I.dwrite.put()));
     trace("DWriteCreateFactory", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "DWriteCreateFactory failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
-    /* 0x8007067D = HRESULT_FROM_WIN32(ERROR_INVALID_SID), not a D2D
+    /* 0x8007067D is ERROR_CROSS_PARTITION_VIOLATION, not a D2D
      * wrong-state code. Avoid shared font-cache/broker fallback under Xbox's
      * AppContainer. An empty fallback is deliberately local-only; missing
      * glyphs render as missing glyphs, never as a deferred EndDraw failure. */
@@ -1064,6 +1184,10 @@ void D3D12Overlay::Shutdown() {
         I.dwrite->UnregisterFontCollectionLoader(I.fontLoader.get());
     I.fontLoaderRegistered = false;
     I.fontLoader.Reset();
+    if (I.fontFileLoaderRegistered && I.dwrite && I.fontFileLoader)
+        I.dwrite->UnregisterFontFileLoader(I.fontFileLoader.get());
+    I.fontFileLoaderRegistered = false;
+    I.fontFileLoader.Reset();
     I.brush.Reset();
     I.fog.Reset();
     I.vignette.Reset();
@@ -1195,7 +1319,7 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
         std::snprintf(b, sizeof b, "D2D EndDraw failed (0x%08lX) tab_tag=%llu revision=%llu",
                       (unsigned long)hr, (unsigned long long)tag1, (unsigned long long)tag2);
         error = b;
-        if (hr == D2DERR_RECREATE_TARGET || hr == HRESULT_FROM_WIN32(ERROR_INVALID_SID)) {
+        if (hr == D2DERR_RECREATE_TARGET || hr == static_cast<HRESULT>(0x8007067Du) /* ERROR_CROSS_PARTITION_VIOLATION */) {
             I.formats.clear();
             ReleaseTargets(); /* balanced ReleaseWrappedResources/Flush happened above */
         }
