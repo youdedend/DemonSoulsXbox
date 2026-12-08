@@ -434,9 +434,10 @@ check("IXAudio2_StopEngine(s_xa)" in _audio and "IXAudio2_StartEngine(s_xa)" in 
       "cellAudio lifecycle hooks stop/start the native XAudio2 engine")
 check("IDXGIDevice3" in _d3d_src and "->lpVtbl->Trim" in _d3d_src,
       "D3D12 backend trims its DXGI device without transferring ownership")
-check("SystemNavigationManager::GetForCurrentView().BackRequested" in _shell_cpp
+check("::SystemNavigationManager::GetForCurrentView().BackRequested" in _shell_cpp
+      and "winrt::Windows::UI::Core::BackRequestedEventArgs const&" in _shell_cpp
       and "args.Handled(true)" in _shell_cpp,
-      "Xbox System BackRequested is handled while B remains an in-app action")
+      "Xbox System BackRequested uses the projected type and stays handled while B is in-app")
 
 print()
 print("== Device Portal logs and selected filesystem roots ==")

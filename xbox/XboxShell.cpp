@@ -849,10 +849,9 @@ void XboxShell::SetWindow(CoreWindow const& window) {
     /* Xbox treats the physical B button as system Back unless the app claims
      * it. The in-app model handles B; this event only suppresses app teardown. */
     try {
-        using winrt::Windows::UI::Core::Preview::SystemNavigationManager;
-        m_backRequestedToken = SystemNavigationManager::GetForCurrentView().BackRequested(
+        m_backRequestedToken = ::SystemNavigationManager::GetForCurrentView().BackRequested(
             [](winrt::Windows::Foundation::IInspectable const&,
-               winrt::Windows::UI::Core::Preview::BackRequestedEventArgs const& args) {
+               winrt::Windows::UI::Core::BackRequestedEventArgs const& args) {
                 args.Handled(true);
             });
         bootlog("ds_boot: SystemNavigationManager BackRequested handled");
@@ -1407,8 +1406,7 @@ void XboxShell::Uninitialize() {
         if (m_suspendingToken) { CoreApplication::Suspending(m_suspendingToken); m_suspendingToken = {}; }
         if (m_resumingToken)   { CoreApplication::Resuming(m_resumingToken);     m_resumingToken = {}; }
         if (m_backRequestedToken) {
-            using winrt::Windows::UI::Core::Preview::SystemNavigationManager;
-            SystemNavigationManager::GetForCurrentView().BackRequested(m_backRequestedToken);
+            ::SystemNavigationManager::GetForCurrentView().BackRequested(m_backRequestedToken);
             m_backRequestedToken = {};
         }
     } catch (...) { /* the framework is going away; nothing to report to */ }
