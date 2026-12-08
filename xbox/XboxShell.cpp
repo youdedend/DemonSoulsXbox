@@ -24,6 +24,7 @@
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Core.Preview.h> /* SystemNavigationManager::BackRequested */
 #include <winrt/Windows.UI.Input.h>
+#include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Graphics.Display.Core.h>
 #include <winrt/Windows.Gaming.Input.h>   /* Gamepad, GamepadReading: controller input */
@@ -445,8 +446,8 @@ constexpr int kEbootDirCap   = 1500;   /* bounds the walk over a large USB drive
 struct EbootHit {
     std::wstring path;
     uint64_t size = 0;
-    unsigned char magic[4] = { 0, 0, 0, 0 };
-    bool elf  = false;   /* 7F 'E' 'L' 'F': loadable by the PPU loader */
+    unsigned char magic[20] = {};
+    bool elf  = false;   /* validated PS3 PPC64 big-endian ELF */
     bool self = false;   /* 'S' 'C' 'E' 00 (53 43 45 00): encrypted SELF, not loadable here */
 };
 
@@ -514,7 +515,7 @@ std::string bytes_to_string(std::vector<uint8_t> const& bytes) {
     return std::string(bytes.begin(), bytes.end());
 }
 
-bool app_read_head4(std::wstring const& p, unsigned char out[4]) {
+bool app_read_elf_header(std::wstring const& p, unsigned char (&out)[20]) {
     CREATEFILE2_EXTENDED_PARAMETERS params{};
     params.dwSize = sizeof(params);
     params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
@@ -523,9 +524,10 @@ bool app_read_head4(std::wstring const& p, unsigned char out[4]) {
                                          OPEN_EXISTING, &params);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD got = 0;
-    BOOL const ok = ReadFile(h, out, 4, &got, nullptr);
+    BOOL const ok = ReadFile(h, out, sizeof out, &got, nullptr);
     CloseHandle(h);
-    return ok && got == 4;
+    return ok && (got == sizeof out ||
+        xbox::ui::ClassifyMagic(out, got) == xbox::ui::EbootVerdict::EncryptedSelf);
 }
 
 void eboot_scan_dir(std::wstring const& dir, int depth, EbootScan& s) {
@@ -538,8 +540,8 @@ void eboot_scan_dir(std::wstring const& dir, int depth, EbootScan& s) {
         uint64_t sz = 0;
         if (!app_path_info(p, isDir, &sz) || isDir) continue;
 
-        unsigned char m[4] = { 0, 0, 0, 0 };
-        if (!app_read_head4(p, m)) {
+        unsigned char m[20] = {};
+        if (!app_read_elf_header(p, m)) {
             bootlog("ds_boot: EBOOT candidate %ls exists but cannot be read (GetLastError=%lu)",
                     p.c_str(), (unsigned long)GetLastError());
             continue;
@@ -547,13 +549,13 @@ void eboot_scan_dir(std::wstring const& dir, int depth, EbootScan& s) {
         EbootHit h;
         h.path = p;
         h.size = sz;
-        for (int k = 0; k < 4; k++) h.magic[k] = m[k];
-        h.elf  = (m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F');
+        for (int k = 0; k < 20; k++) h.magic[k] = m[k];
+        h.elf = xbox::ui::ClassifyMagic(m) == xbox::ui::EbootVerdict::ValidElf;
         /* Encrypted SELF: the magic is 'SCE' + NUL (53 43 45 00). Reported, never launched. */
         h.self = (m[0] == 'S' && m[1] == 'C' && m[2] == 'E' && m[3] == 0x00);
         bootlog("ds_boot: EBOOT candidate %ls magic %02X %02X %02X %02X (%s)",
                 p.c_str(), m[0], m[1], m[2], m[3],
-                h.elf ? "ELF" : (h.self ? "SELF, encrypted" : "unknown format"));
+                h.elf ? "PS3 PPC64 big-endian ELF" : (h.self ? "SELF, encrypted" : "rejected: not a PS3 PPC64 big-endian ELF"));
         s.hits.push_back(h);
     }
 
@@ -601,9 +603,9 @@ xbox::ui::FolderStatus inspect_game_folder(std::string const& folder) {
     xbox::ui::FolderStatus result;
     bool foundSelf = false;
     for (std::string const& candidate : xbox::ui::ResolveEbootPathsForFolder(folder)) {
-        unsigned char magic[4] = {};
-        if (!app_read_head4(s2w(candidate), magic)) continue;
-        if (magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
+        unsigned char magic[20] = {};
+        if (!app_read_elf_header(s2w(candidate), magic)) continue;
+        if (xbox::ui::ClassifyMagic(magic) == xbox::ui::EbootVerdict::ValidElf) {
             result.verdict = xbox::ui::FolderVerdict::ValidElf;
             result.imagePath = candidate;
             return result;
@@ -862,6 +864,21 @@ void XboxShell::SetWindow(CoreWindow const& window) {
         bootlog("ds_boot: BackRequested registration failed");
     }
 
+    rsx_d3d12_backend_set_log_callback([](const char* message) { bootlog("%s", message); });
+    try {
+        bool disabled = winrt::Windows::UI::ViewManagement::ApplicationViewScaling::TrySetDisableLayoutScaling(true);
+        bootlog("ds_boot: TrySetDisableLayoutScaling(true) = %d", disabled);
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: TrySetDisableLayoutScaling failed (0x%08X)", static_cast<unsigned>(e.code().value));
+    }
+    try {
+        m_window.Activate();
+        bootlog("ds_boot: CoreWindow.Activate succeeded (0x00000000)");
+    } catch (winrt::hresult_error const& e) {
+        bootlog("ds_boot: CoreWindow.Activate failed (0x%08X); staying in Launcher Home", static_cast<unsigned>(e.code().value));
+        return;
+    }
+
     /* The D3D12 backend binds its swap chain with CreateSwapChainForCoreWindow,
      * so it needs the window -- and it has to happen here, on the UI thread,
      * before the ~250 ms Xbox activation watchdog looks for a first frame. */
@@ -900,7 +917,6 @@ void XboxShell::SetWindow(CoreWindow const& window) {
         });
     } catch (...) { bootlog("ds_boot: SizeChanged subscription failed (ignored)"); }
 
-    try { m_window.Activate(); } catch (...) { bootlog("ds_boot: Activate threw (ignored)"); }
 }
 
 void XboxShell::Load(winrt::hstring const& entryPoint) {
@@ -1085,7 +1101,7 @@ void XboxShell::refresh_scan() {
         for (auto const& h : found.hits) {
             EbootCandidate c;
             c.path = ws2s(h.path); c.size = h.size;
-            for (int k = 0; k < 4; k++) c.magic[k] = h.magic[k];
+            for (int k = 0; k < 20; k++) c.magic[k] = h.magic[k];
             c.verdict = xbox::ui::ClassifyMagic(c.magic);
             customOnly.candidates.push_back(std::move(c));
         }
@@ -1103,7 +1119,7 @@ void XboxShell::refresh_scan() {
         EbootCandidate c;
         c.path = ws2s(h.path);
         c.size = h.size;
-        for (int k = 0; k < 4; k++) c.magic[k] = h.magic[k];
+        for (int k = 0; k < 20; k++) c.magic[k] = h.magic[k];
         c.verdict = xbox::ui::ClassifyMagic(c.magic);
         s.candidates.push_back(c);
     }
@@ -1140,31 +1156,38 @@ void XboxShell::refresh_hardware() {
  * the same one the guest will present on later, so Shutdown() must run before
  * the guest starts (begin_launch). */
 void XboxShell::start_overlay() {
+    bootlog("ds_boot: start_overlay begin (D3D11On12 / Direct2D / DirectWrite)");
     void* dev = nullptr;
     void* q = nullptr;
     void* sc = nullptr;
     rsx_d3d12_backend_ui_handles(&dev, &q, &sc);
+    bootlog("ds_boot: overlay backend handles device=%p queue=%p swapchain=%p (0x%08lX)",
+            dev, q, sc, (unsigned long)((dev && q && sc) ? S_OK : E_POINTER));
     if (!dev || !q || !sc) {
         bootlog("ds_boot: UI overlay unavailable (backend has no device or swap chain)");
         return;
     }
     wchar_t modulePath[MAX_PATH]{};
     const DWORD moduleLength = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
-    if (moduleLength == 0 || moduleLength >= MAX_PATH) {
+    const HRESULT moduleHr = moduleLength == 0 ? HRESULT_FROM_WIN32(GetLastError()) :
+        (moduleLength >= MAX_PATH ? HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) : S_OK);
+    bootlog("ds_boot: overlay GetModuleFileNameW: 0x%08lX", (unsigned long)moduleHr);
+    if (FAILED(moduleHr)) {
         bootlog("ds_boot: cannot locate packaged UI assets (GetModuleFileNameW=%lu)", moduleLength);
         return;
     }
     std::wstring assetDirectory(modulePath, moduleLength);
     const size_t slash = assetDirectory.find_last_of(L"\\/");
     if (slash == std::wstring::npos) {
-        bootlog("ds_boot: executable path has no package directory");
+        bootlog("ds_boot: overlay package directory failed (0x%08lX)", (unsigned long)E_INVALIDARG);
         return;
     }
     assetDirectory.resize(slash);
     assetDirectory += L"\\Assets";
     auto ov = std::make_unique<xbox::ui::D3D12Overlay>();
     std::string err;
-    if (!ov->Init(dev, q, sc, assetDirectory, err)) {
+    if (!ov->Init(dev, q, sc, assetDirectory, err,
+                  [](const char* message) { bootlog("%s", message); })) {
         bootlog("ds_boot: UI overlay init failed: %s", err.c_str());
         return;
     }
@@ -1174,9 +1197,19 @@ void XboxShell::start_overlay() {
 }
 
 /* The one place the guest starts. Called only from Run, on a player's Launch
- * press (or the no-overlay fallback), so nothing presents before it. */
+ * press, so nothing presents before it. */
 void XboxShell::begin_launch(std::string const& eboot) {
     if (m_launched) return;
+    if (!m_overlay || !m_overlay->Ready()) {
+        bootlog("ds_boot: ERROR launch blocked: UI overlay unavailable; staying in Launcher Home");
+        return;
+    }
+    unsigned char header[20] = {};
+    if (!app_read_elf_header(s2w(eboot), header) ||
+        xbox::ui::ClassifyMagic(header) != xbox::ui::EbootVerdict::ValidElf) {
+        bootlog("ds_boot: ERROR launch blocked: image is not a PS3 PPC64 big-endian ELF");
+        return;
+    }
     bootlog("ds_boot: launch requested -> %s", eboot.c_str());
 
     if (setup_filesystem_and_env(eboot) != 0) {
@@ -1235,19 +1268,13 @@ void XboxShell::Run() {
     bootlog("ds_boot: Run");
 
     if (!m_window) {
-        /* Nothing can be shown without a window. Start the title only if the
-         * scan found it, so a headless start still runs the game. */
-        if (m_ui.status() == xbox::ui::GameStatus::Ready) begin_launch(m_ui.scan().readyPath);
-        if (m_launched) while (!m_quit && !m_bootDone) Sleep(10);
+        bootlog("ds_boot: ERROR no CoreWindow; guest launch blocked");
         bootlog("ds_boot: Run returning with no window");
         return;
     }
 
-    /* No overlay (its init failed, already logged) means the player cannot
-     * press anything. Launch a READY image directly rather than sit dark. */
-    if (!(m_overlay && m_overlay->Ready()) && m_ui.status() == xbox::ui::GameStatus::Ready) {
-        bootlog("ds_boot: UI overlay unavailable -- launching the ready image directly");
-        begin_launch(m_ui.scan().readyPath);
+    if (!(m_overlay && m_overlay->Ready())) {
+        bootlog("ds_boot: ERROR UI overlay unavailable -- staying in Launcher Home; guest launch blocked");
     }
 
     /* Pump the CoreWindow dispatcher and read input on the UI thread. Before
@@ -1281,6 +1308,11 @@ void XboxShell::Run() {
                 continue;
             }
 
+            if (!m_overlay || !m_overlay->Ready()) {
+                /* Keep Home inert, not a blind controller-driven launcher. */
+                Sleep(16);
+                continue;
+            }
             const uint64_t now = GetTickCount64();
             const uint32_t held = read_input(m_window);
             const uint32_t presses = m_input.Update(held, now);

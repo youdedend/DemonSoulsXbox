@@ -812,17 +812,26 @@ static int d3d12_vsync_off(void)
     return off;
 }
 
-/* Init diagnostics. On the UWP build they go to ds_boot.log through the shell's
- * ds_boot_log_c (XboxShell.cpp), so a failed step leaves its HRESULT on the
- * device. On desktop they keep the printf / fprintf(stderr) route they had. */
-#ifdef PS3RECOMP_UWP
-void ds_boot_log_c(const char* fmt, ...);
-#define D3D_LOG(...)    ds_boot_log_c(__VA_ARGS__)
-#define D3D_ERRLOG(...) ds_boot_log_c(__VA_ARGS__)
-#else
-#define D3D_LOG(...)    printf(__VA_ARGS__)
-#define D3D_ERRLOG(...) fprintf(stderr, __VA_ARGS__)
-#endif
+/* Registered before init by the shell; kept outside s_d3d so resetting
+ * backend state cannot erase the write-through boot-log destination. */
+static void (*s_log_callback)(const char*);
+void rsx_d3d12_backend_set_log_callback(void (*cb)(const char*))
+{
+    s_log_callback = cb;
+}
+
+static void d3d_log(const char* fmt, ...)
+{
+    char message[4096];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof message, fmt, args);
+    va_end(args);
+    if (s_log_callback) s_log_callback(message);
+    else fputs(message, stderr);
+}
+#define D3D_LOG(...)    d3d_log(__VA_ARGS__)
+#define D3D_ERRLOG(...) d3d_log(__VA_ARGS__)
 
 static int init_d3d12(u32 width, u32 height)
 {
@@ -854,13 +863,19 @@ static int init_d3d12(u32 width, u32 height)
 
     /* Create DXGI factory */
     IDXGIFactory4* factory = NULL;
+#ifdef PS3RECOMP_UWP
+    hr = CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void**)&factory);
+    D3D_LOG("[D3D12] CreateDXGIFactory2: 0x%08lX\n", (unsigned long)hr);
+#else
     hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory);
+    D3D_LOG("[D3D12] CreateDXGIFactory1: 0x%08lX\n", (unsigned long)hr);
+#endif
     if (FAILED(hr)) {
-        D3D_LOG("[D3D12] ERROR: CreateDXGIFactory1 failed (0x%08lX)\n", hr);
+        D3D_LOG("[D3D12] ERROR: DXGI factory creation failed (0x%08lX)\n", hr);
         return -1;
     }
 
-    D3D_LOG("[D3D12] ok: CreateDXGIFactory1\n");
+    D3D_LOG("[D3D12] ok: DXGI factory creation\n");
 
     /* Create D3D12 device. On a dual-GPU laptop a NULL adapter usually lands on
      * the integrated GPU; explicitly pick the high-performance (discrete)
@@ -877,11 +892,22 @@ static int init_d3d12(u32 width, u32 height)
                 ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
                 : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
             IDXGIAdapter1* adapter = NULL;
-            for (UINT ai = 0; factory6->lpVtbl->EnumAdapterByGpuPreference(
-                     factory6, ai, pref, &IID_IDXGIAdapter1, (void**)&adapter)
-                     != DXGI_ERROR_NOT_FOUND; ai++) {
+            for (UINT ai = 0; ; ai++) {
+                hr = factory6->lpVtbl->EnumAdapterByGpuPreference(
+                    factory6, ai, pref, &IID_IDXGIAdapter1, (void**)&adapter);
+                if (hr == DXGI_ERROR_NOT_FOUND) break;
+                if (FAILED(hr)) {
+                    D3D_LOG("[D3D12] EnumAdapterByGpuPreference(%u) failed (0x%08lX)\n", ai, (unsigned long)hr);
+                    break; /* default-adapter fallback below */
+                }
                 DXGI_ADAPTER_DESC1 ad;
-                adapter->lpVtbl->GetDesc1(adapter, &ad);
+                hr = adapter->lpVtbl->GetDesc1(adapter, &ad);
+                if (FAILED(hr)) {
+                    D3D_LOG("[D3D12] GetDesc1(adapter %u) failed (0x%08lX)\n", ai, (unsigned long)hr);
+                    adapter->lpVtbl->Release(adapter);
+                    adapter = NULL;
+                    continue;
+                }
                 HRESULT const dhr = (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
                     ? E_FAIL
                     : D3D12CreateDevice((IUnknown*)adapter,
@@ -895,7 +921,7 @@ static int init_d3d12(u32 width, u32 height)
                 }
                 if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
                     D3D_LOG("[D3D12] adapter %u: %ls -- D3D12CreateDevice FL 11_0 failed (0x%08lX)\n",
-                            ai, ad.Description, dhr);
+                            ai, ad.Description, (unsigned long)dhr);
                 adapter->lpVtbl->Release(adapter);
                 adapter = NULL;
             }
@@ -976,7 +1002,7 @@ static int init_d3d12(u32 width, u32 height)
             (unsigned)sc_desc.Flags, (unsigned)sc_desc.Scaling,
             (int)s_d3d.tearing, (void*)s_d3d.core_window);
     if (!s_d3d.core_window)
-        D3D_LOG("[D3D12] ERROR: no CoreWindow -- rsx_d3d12_backend_set_core_window was not called\n");
+        D3D_LOG("[D3D12] ERROR: CoreWindow hand-off missing (0x%08lX)\n", (unsigned long)E_POINTER);
     hr = factory->lpVtbl->CreateSwapChainForCoreWindow(
         factory, (IUnknown*)s_d3d.cmd_queue,
         s_d3d.core_window, &sc_desc, NULL, &swap_chain1);
@@ -986,7 +1012,11 @@ static int init_d3d12(u32 width, u32 height)
         s_d3d.hwnd, &sc_desc, NULL, NULL, &swap_chain1);
 #endif
     if (FAILED(hr)) {
-        D3D_LOG("[D3D12] ERROR: swap chain creation failed (0x%08lX)\n", hr);
+#ifdef PS3RECOMP_UWP
+        D3D_LOG("[D3D12] ERROR: CreateSwapChainForCoreWindow failed (0x%08lX)\n", (unsigned long)hr);
+#else
+        D3D_LOG("[D3D12] ERROR: CreateSwapChainForHwnd failed (0x%08lX)\n", (unsigned long)hr);
+#endif
         factory->lpVtbl->Release(factory);
         return -1;
     }
@@ -1124,7 +1154,9 @@ static int init_d3d12(u32 width, u32 height)
     }
 
     /* Close the command list (it starts in recording state) */
-    s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+    hr = s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+    D3D_LOG("[D3D12] Close(initial command list): 0x%08lX\n", (unsigned long)hr);
+    if (FAILED(hr)) return -1;
 
     /* Create fence */
     hr = s_d3d.device->lpVtbl->CreateFence(
@@ -1136,6 +1168,9 @@ static int init_d3d12(u32 width, u32 height)
     }
 
     s_d3d.fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    hr = s_d3d.fence_event ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    D3D_LOG("[D3D12] CreateEvent(fence): 0x%08lX\n", (unsigned long)hr);
+    if (!s_d3d.fence_event) return -1;
     memset(s_d3d.fence_values, 0, sizeof(s_d3d.fence_values));
 
     /* ---------------------------------------------------------------
@@ -1192,9 +1227,14 @@ static int init_d3d12(u32 width, u32 height)
             D3D_LOG("[D3D12] Root signature serialization failed (0x%08lX): %s\n", hr,
                    error_blob ? (const char*)error_blob->lpVtbl->GetBufferPointer(error_blob) : "?");
             if (error_blob) error_blob->lpVtbl->Release(error_blob);
+#ifdef PS3RECOMP_UWP
+            goto guest_init_unavailable;
+#else
             return -1;
+#endif
         }
 
+        if (error_blob) error_blob->lpVtbl->Release(error_blob);
         hr = s_d3d.device->lpVtbl->CreateRootSignature(
             s_d3d.device, 0,
             signature_blob->lpVtbl->GetBufferPointer(signature_blob),
@@ -1203,7 +1243,11 @@ static int init_d3d12(u32 width, u32 height)
         signature_blob->lpVtbl->Release(signature_blob);
         if (FAILED(hr)) {
             D3D_LOG("[D3D12] Root signature creation failed (0x%08lX)\n", hr);
+#ifdef PS3RECOMP_UWP
+            goto guest_init_unavailable;
+#else
             return -1;
+#endif
         }
     }
 
@@ -1246,16 +1290,16 @@ static int init_d3d12(u32 width, u32 height)
         if (FAILED(hr)) {
             D3D_LOG("[D3D12] VS compile failed (0x%08lX): %s\n", hr,
                    err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "unknown");
-            if (err) err->lpVtbl->Release(err);
         }
+        if (err) { err->lpVtbl->Release(err); err = NULL; }
 
         hr = D3DCompile(ps_hlsl, sizeof(ps_hlsl) - 1, "ps_basic", NULL, NULL,
                         "main", "ps_5_0", 0, 0, &ps_blob, &err);
         if (FAILED(hr)) {
             D3D_LOG("[D3D12] PS compile failed (0x%08lX): %s\n", hr,
                    err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "unknown");
-            if (err) err->lpVtbl->Release(err);
         }
+        if (err) { err->lpVtbl->Release(err); err = NULL; }
 
         if (vs_blob && ps_blob) {
             D3D12_INPUT_ELEMENT_DESC input_layout[] = {
@@ -1351,9 +1395,10 @@ static int init_d3d12(u32 width, u32 height)
 
             ID3DBlob *vtb = NULL, *ptb = NULL, *e2 = NULL;
             hr = D3DCompile(vs_tex, sizeof(vs_tex) - 1, "vs_tex", NULL, NULL, "main", "vs_5_0", 0, 0, &vtb, &e2);
-            if (FAILED(hr)) D3D_LOG("[D3D12] VS(tex) compile failed: %s\n", e2 ? (const char*)e2->lpVtbl->GetBufferPointer(e2) : "?");
+            if (FAILED(hr)) D3D_LOG("[D3D12] VS(tex) compile failed (0x%08lX): %s\n", (unsigned long)hr, e2 ? (const char*)e2->lpVtbl->GetBufferPointer(e2) : "?");
+            if (e2) { e2->lpVtbl->Release(e2); e2 = NULL; }
             hr = D3DCompile(ps_tex, sizeof(ps_tex) - 1, "ps_tex", NULL, NULL, "main", "ps_5_0", 0, 0, &ptb, &e2);
-            if (FAILED(hr)) D3D_LOG("[D3D12] PS(tex) compile failed: %s\n", e2 ? (const char*)e2->lpVtbl->GetBufferPointer(e2) : "?");
+            if (FAILED(hr)) D3D_LOG("[D3D12] PS(tex) compile failed (0x%08lX): %s\n", (unsigned long)hr, e2 ? (const char*)e2->lpVtbl->GetBufferPointer(e2) : "?");
 
             if (vtb && ptb) {
                 D3D12_INPUT_ELEMENT_DESC il[] = {
@@ -1394,6 +1439,7 @@ static int init_d3d12(u32 width, u32 height)
             }
             if (vtb) vtb->lpVtbl->Release(vtb);
             if (ptb) ptb->lpVtbl->Release(ptb);
+            if (e2) e2->lpVtbl->Release(e2);
         }
 
         /* SRV descriptor heap (shader-visible). Layout: slot 0 = legacy atlas
@@ -1408,9 +1454,10 @@ static int init_d3d12(u32 width, u32 height)
                 sh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
                 sh.NumDescriptors = 2048;
                 sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-                if (FAILED(s_d3d.device->lpVtbl->CreateDescriptorHeap(
-                        s_d3d.device, &sh, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.samp_heap)))
-                    D3D_LOG("[D3D12] sampler heap creation failed%c", 10);
+                hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(
+                        s_d3d.device, &sh, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.samp_heap);
+                if (FAILED(hr))
+                    D3D_LOG("[D3D12] CreateDescriptorHeap(sampler) failed (0x%08lX)\n", (unsigned long)hr);
                 else {
                     s_d3d.samp_inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
                         s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -1471,10 +1518,12 @@ static int init_d3d12(u32 width, u32 height)
             s_d3d.device, &heap_props, D3D12_HEAP_FLAG_NONE,
             &buf_desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
             &IID_ID3D12Resource, (void**)&s_d3d.vertex_buffer);
+        D3D_LOG("[D3D12] CreateCommittedResource(vertex_buffer): 0x%08lX\n", (unsigned long)hr);
         if (SUCCEEDED(hr)) {
             D3D12_RANGE read_range = {0, 0};
-            s_d3d.vertex_buffer->lpVtbl->Map(
+            hr = s_d3d.vertex_buffer->lpVtbl->Map(
                 s_d3d.vertex_buffer, 0, &read_range, &s_d3d.vb_mapped);
+            D3D_LOG("[D3D12] Map(vertex_buffer): 0x%08lX\n", (unsigned long)hr);
             s_d3d.vb_view.BufferLocation =
                 s_d3d.vertex_buffer->lpVtbl->GetGPUVirtualAddress(s_d3d.vertex_buffer);
             s_d3d.vb_view.StrideInBytes = VERTEX_STRIDE;
@@ -1538,11 +1587,16 @@ static int init_d3d12(u32 width, u32 height)
         ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
         hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
         if (SUCCEEDED(hr)) {
-            s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
+            hr = s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
                 sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
                 &IID_ID3D12RootSignature, (void**)&s_d3d.vp_root_sig);
+            D3D_LOG("[D3D12] CreateRootSignature(VP): 0x%08lX\n", (unsigned long)hr);
             sig->lpVtbl->Release(sig);
-        } else if (err) { D3D_LOG("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
+        } else {
+            D3D_LOG("[D3D12] D3D12SerializeRootSignature(VP) failed (0x%08lX): %s\n",
+                    (unsigned long)hr, err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
+        }
+        if (err) err->lpVtbl->Release(err);
 
         /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -1564,20 +1618,24 @@ static int init_d3d12(u32 width, u32 height)
          * MAX_VERTICES * 256 * 2 bytes and grows fast. */
         D3D_ERRLOG("[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
                 (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+        hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
-            s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
-        else
-            D3D_ERRLOG("[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
+                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb);
+        D3D_LOG("[D3D12] CreateCommittedResource(vp_vb): 0x%08lX\n", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            hr = s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
+            D3D_LOG("[D3D12] Map(vp_vb): 0x%08lX\n", (unsigned long)hr);
+        }
 
         bd.Width = (u64)VP_MAX_INDICES * 4 * 2;   /* u32 indices, x2 parity */
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+        hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_ib)))
-            s_d3d.vp_ib->lpVtbl->Map(s_d3d.vp_ib, 0, &nr, &s_d3d.vp_ib_mapped);
-        else
-            D3D_ERRLOG("[VPIB] allocation failed -- indexed draws are expanded to lists%c", 10);
+                &IID_ID3D12Resource, (void**)&s_d3d.vp_ib);
+        D3D_LOG("[D3D12] CreateCommittedResource(vp_ib): 0x%08lX\n", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            hr = s_d3d.vp_ib->lpVtbl->Map(s_d3d.vp_ib, 0, &nr, &s_d3d.vp_ib_mapped);
+            D3D_LOG("[D3D12] Map(vp_ib): 0x%08lX\n", (unsigned long)hr);
+        }
 
         bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * 2;   /* per-draw constant slots, x2 parity */
         /* A failure here is silent and catastrophic: vp_record_cb returns early,
@@ -1585,21 +1643,34 @@ static int init_d3d12(u32 width, u32 height)
          * zeros -- indistinguishable from a broken vertex program. Say so. */
         D3D_ERRLOG("[VPCB] per-draw constant buffer: %llu MB (%d draws)%c",
                 (unsigned long long)(bd.Width >> 20), MAX_DRAWS, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+        hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_cb)))
-            s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
+                &IID_ID3D12Resource, (void**)&s_d3d.vp_cb);
+        D3D_LOG("[D3D12] CreateCommittedResource(vp_cb): 0x%08lX\n", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            hr = s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
+            D3D_LOG("[D3D12] Map(vp_cb): 0x%08lX\n", (unsigned long)hr);
+        }
 
         bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * 2;  /* per-draw FP slots (b1), x2 parity */
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
+        hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
                 D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb)))
-            s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+                &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb);
+        D3D_LOG("[D3D12] CreateCommittedResource(vp_fpcb): 0x%08lX\n", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            hr = s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+            D3D_LOG("[D3D12] Map(vp_fpcb): 0x%08lX\n", (unsigned long)hr);
+        }
 
         D3D_LOG("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
                (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
     }
 
+#ifdef PS3RECOMP_UWP
+guest_init_unavailable:
+    if (!s_d3d.pipeline_ready)
+        D3D_LOG("[D3D12] Guest pipeline unavailable; launcher device/swapchain/RTVs retained\n");
+#endif
     D3D_LOG("[D3D12] Initialization complete (%ux%u, %u buffers, pipeline=%s)\n",
            width, height, FRAME_COUNT,
            s_d3d.pipeline_ready ? "ready" : "NOT ready");
@@ -7835,7 +7906,14 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
      * defaults; the shell passes the real HDMI resolution to its own init. */
     if (s_d3d.initialized) return 0;
 #endif
+#ifdef PS3RECOMP_UWP
+    IUnknown* core_window = s_d3d.core_window;
+#endif
     memset(&s_d3d, 0, sizeof(s_d3d));
+#ifdef PS3RECOMP_UWP
+    s_d3d.core_window = core_window; /* preserve the shell's owned hand-off */
+#endif
+    D3D_LOG("[D3D12] rsx_d3d12_backend_init: %ux%u\n", width, height);
     s_d3d.width = width;
     s_d3d.height = height;
     s_d3d.clear_color[0] = 0.0f;
@@ -7864,13 +7942,14 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     }
     s_d3d.hwnd = create_window(width, height, title);
     if (!s_d3d.hwnd) {
-        printf("[D3D12] ERROR: Window creation failed\n");
+        D3D_LOG("[D3D12] ERROR: create_window/CoreWindow hand-off failed (0x%08lX)\n",
+                (unsigned long)E_HANDLE);
         return -1;
     }
 
     /* Initialize D3D12 */
     if (init_d3d12(width, height) != 0) {
-        printf("[D3D12] ERROR: D3D12 initialization failed\n");
+        D3D_LOG("[D3D12] ERROR: D3D12 initialization failed (see exact step above)\n");
         return -1;
     }
 
@@ -8069,6 +8148,7 @@ void rsx_d3d12_backend_present(void)
 #include <stdio.h>
 
 /* Stub for non-Windows — D3D12 is Windows-only */
+void rsx_d3d12_backend_set_log_callback(void (*cb)(const char*)) { (void)cb; }
 int rsx_d3d12_backend_init(u32 w, u32 h, const char* t)
 {
     (void)w; (void)h; (void)t;

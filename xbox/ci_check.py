@@ -405,15 +405,47 @@ check("XboxUnknown" in _tier_h and "return ConsoleTier::XboxOne;\n    }" not in 
       "an unrecognised Microsoft device id is not reported as Xbox One")
 check("GetFileAttributesExFromAppW" in _shell_cpp and "FindFirstFileExFromAppW" in _shell_cpp,
       "EBOOT search uses the FromApp file APIs")
-check("EBOOT.BIN" in _shell_cpp and "SCE" in _shell_cpp,
+_model_h = read(os.path.join(XBOX, "ui/ui_model.h"))
+check("EBOOT.BIN" in _shell_cpp and "EncryptedSelf" in _model_h,
       "EBOOT.BIN is accepted, and an encrypted SELF is reported, not launched")
 check("return make_dirs_leaf_first(s2w(dir));" in _shell_cpp and "_mkdir(part" not in _shell_cpp,
       "mkdirs is leaf-first through CreateDirectoryFromAppW (no _mkdir walk)")
 check("GetGamingDeviceModelInformation hr=0x%08lX vendorId=0x%08X deviceId=0x%08X" in _shell_cpp,
       "boot log records the raw vendor and device ids")
 _d3d_src = read(os.path.join(SDK, "libs/video/rsx_d3d12_backend.c"))
-check("ds_boot_log_c" in _d3d_src and "#define D3D_LOG(...)    ds_boot_log_c" in _d3d_src,
-      "D3D12 init diagnostics reach ds_boot.log on UWP")
+check("rsx_d3d12_backend_set_log_callback" in _d3d_src and
+      "if (s_log_callback) s_log_callback(message);" in _d3d_src and
+      "#define D3D_LOG(...)    d3d_log" in _d3d_src and
+      'rsx_d3d12_backend_set_log_callback([](const char* message) { bootlog("%s", message); });' in _shell_cpp,
+      "D3D12 init diagnostics use a registered direct boot-log callback")
+_set_window = _shell_cpp.split("void XboxShell::SetWindow", 1)[1].split("void XboxShell::Load", 1)[0]
+_init_pos = _set_window.index("rsx_d3d12_backend_init(")
+check(all(_set_window.index(token) < _init_pos for token in (
+    "rsx_d3d12_backend_set_log_callback", "TrySetDisableLayoutScaling(true)", "m_window.Activate()")),
+    "log callback, native scaling and CoreWindow activation precede D3D12 init")
+check("IUnknown* core_window = s_d3d.core_window;" in _d3d_src and
+      _d3d_src.index("s_d3d.core_window = core_window;") >
+      _d3d_src.index("IUnknown* core_window = s_d3d.core_window;"),
+      "backend state reset preserves the shell CoreWindow hand-off")
+check("#ifdef PS3RECOMP_UWP\n    hr = CreateDXGIFactory2(0, &IID_IDXGIFactory4" in _d3d_src,
+      "UWP creates DXGI factory with CreateDXGIFactory2")
+check(_d3d_src.count("goto guest_init_unavailable;") == 2 and
+      "launcher device/swapchain/RTVs retained" in _d3d_src,
+      "guest root-signature failures do not abort launcher initialization")
+check(all(token in _model_h for token in ("size >= 20", "m[4] == 2", "m[5] == 2", "m[18]", "m[19]", "== 21")) and
+      "ReadFile(h, out, sizeof out, &got" in _shell_cpp and
+      "ClassifyMagic(header)" in _shell_cpp and
+      "ClassifyMagic(magic)" in _shell_cpp and "ClassifyMagic(m)" in _shell_cpp,
+      "auto scan, folder browser and launch use strict PS3 PPC64 big-endian ELF validator")
+_run_prefix = _shell_cpp.split("void XboxShell::Run()", 1)[1].split("/* Pump the CoreWindow", 1)[0]
+check("begin_launch(" not in _run_prefix and "guest launch blocked" in _run_prefix,
+      "missing window/overlay never silently auto-launches a game")
+_overlay_cpp = read(os.path.join(XBOX, "ui/ui_d3d12.cpp"))
+check(all('trace("' + step + '"' in _overlay_cpp for step in (
+    "D3D11On12CreateDevice", "ID3D11On12Device query", "D2D1CreateFactory",
+    "ID2D1Factory1::CreateDevice", "CreateDeviceContext", "DWriteCreateFactory")) and
+    '[](const char* message) { bootlog("%s", message); }' in _shell_cpp,
+    "overlay logs each D3D11On12, Direct2D and DirectWrite init HRESULT")
 
 check("Arm(" in _shell_cpp, "boot guard is armed before guest code")
 check("TickHealthyFrame" in _shell_cpp or "Clear()" in _shell_cpp,

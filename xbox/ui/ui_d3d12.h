@@ -32,7 +32,8 @@ public:
      * headers. Returns false and fills `error` with the failing step and its
      * HRESULT. The objects are referenced, not owned. */
     bool Init(void* d3d12Device, void* commandQueue, void* swapChain,
-              std::wstring const& assetDirectory, std::string& error);
+              std::wstring const& assetDirectory, std::string& error,
+              void (*log)(const char*) = nullptr);
 
     bool Ready() const;
 

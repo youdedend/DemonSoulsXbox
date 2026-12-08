@@ -162,13 +162,21 @@ inline RootVerdict RootVerdictFromError(uint32_t win32Error) {
 
 enum class EbootVerdict { ValidElf, EncryptedSelf, Unknown };
 
-/* The first four bytes decide the format. 7F 45 4C 46 is an ELF the PPU
- * loader can run. 53 43 45 00 ("SCE" + NUL) is an encrypted SELF that has to
- * be decrypted first. Anything else is not a game image. */
-inline EbootVerdict ClassifyMagic(const uint8_t m[4]) {
-    if (m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F') return EbootVerdict::ValidElf;
-    if (m[0] == 'S' && m[1] == 'C' && m[2] == 'E' && m[3] == 0x00) return EbootVerdict::EncryptedSelf;
+/* Only PS3 PPU ELF64, big-endian, EM_PPC64 images are launchable.
+ * SELF magic is enough to explain decryption, never enough to launch. */
+inline EbootVerdict ClassifyMagic(const uint8_t* m, size_t size) {
+    if (!m || size < 4) return EbootVerdict::Unknown;
+    if (m[0] == 'S' && m[1] == 'C' && m[2] == 'E' && m[3] == 0x00)
+        return EbootVerdict::EncryptedSelf;
+    if (size >= 20 && m[0] == 0x7F && m[1] == 'E' && m[2] == 'L' && m[3] == 'F' &&
+        m[4] == 2 && m[5] == 2 && ((uint16_t(m[18]) << 8) | m[19]) == 21)
+        return EbootVerdict::ValidElf;
     return EbootVerdict::Unknown;
+}
+
+template<size_t N>
+inline EbootVerdict ClassifyMagic(const uint8_t (&m)[N]) {
+    return ClassifyMagic(m, N);
 }
 
 struct RootProbe {
@@ -181,7 +189,7 @@ struct RootProbe {
 struct EbootCandidate {
     std::string  path;
     uint64_t     size = 0;
-    uint8_t      magic[4] = { 0, 0, 0, 0 };
+    uint8_t      magic[20] = {};
     EbootVerdict verdict = EbootVerdict::Unknown;
 };
 

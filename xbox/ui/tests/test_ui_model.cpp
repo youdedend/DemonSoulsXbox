@@ -30,6 +30,7 @@ static EbootCandidate Cand(std::string path, uint8_t a, uint8_t b, uint8_t c, ui
     e.path = std::move(path);
     e.size = size;
     e.magic[0] = a; e.magic[1] = b; e.magic[2] = c; e.magic[3] = d;
+    e.magic[4] = 2; e.magic[5] = 2; e.magic[19] = 21;
     e.verdict = ClassifyMagic(e.magic);
     return e;
 }
@@ -225,12 +226,41 @@ static void TestInputRouter() {
 /* ------------------------------------------------- EBOOT classification */
 static void TestEbootClassification() {
     std::printf("EBOOT classification:\n");
-    const uint8_t elf[4] = { 0x7F, 0x45, 0x4C, 0x46 };
+    uint8_t elf[20] = { 0x7F, 0x45, 0x4C, 0x46, 2, 2 };
+    elf[19] = 21;
     const uint8_t self[4] = { 0x53, 0x43, 0x45, 0x00 };
     const uint8_t junk[4] = { 0x00, 0x00, 0x00, 0x00 };
-    CHECK(ClassifyMagic(elf) == EbootVerdict::ValidElf, "7F 45 4C 46 is a valid ELF");
+    CHECK(ClassifyMagic(elf) == EbootVerdict::ValidElf, "ELF64 big-endian EM_PPC64 is a valid PS3 ELF");
     CHECK(ClassifyMagic(self) == EbootVerdict::EncryptedSelf, "53 43 45 00 is an encrypted SELF");
     CHECK(ClassifyMagic(junk) == EbootVerdict::Unknown, "other bytes are unknown");
+
+    for (size_t n = 0; n < 20; ++n)
+        CHECK(ClassifyMagic(elf, n) == EbootVerdict::Unknown, "truncated ELF cannot launch");
+    CHECK(ClassifyMagic(nullptr, 20) == EbootVerdict::Unknown, "null header rejected");
+    elf[4] = 1;
+    CHECK(ClassifyMagic(elf) == EbootVerdict::Unknown, "ELF32 rejected");
+    elf[4] = 2; elf[5] = 1; elf[18] = 62; elf[19] = 0;
+    CHECK(ClassifyMagic(elf) == EbootVerdict::Unknown, "PS4 x86_64 little-endian ELF rejected");
+    EbootCandidate ps4;
+    ps4.path = "D:\\DevelopmentFiles\\CUSA01127\\EBOOT.elf";
+    std::memcpy(ps4.magic, elf, sizeof elf);
+    ps4.verdict = ClassifyMagic(ps4.magic);
+    ScanResult ps4Only;
+    ps4Only.candidates = { ps4 };
+    ClassifyScan(ps4Only);
+    CHECK(ps4Only.status != GameStatus::Ready && ps4Only.readyPath.empty(), "PS4 dump never appears READY");
+    elf[18] = 0; elf[19] = 21;
+    CHECK(ClassifyMagic(elf) == EbootVerdict::Unknown, "little-endian PPC64 rejected");
+    elf[5] = 2; elf[19] = 62;
+    CHECK(ClassifyMagic(elf) == EbootVerdict::Unknown, "big-endian wrong machine rejected");
+    elf[18] = 21; elf[19] = 0;
+    CHECK(ClassifyMagic(elf) == EbootVerdict::Unknown, "machine must be read in big-endian order");
+    elf[18] = 0; elf[19] = 21;
+    for (size_t n = 0; n < 4; ++n) {
+        elf[n] ^= 1;
+        CHECK(ClassifyMagic(elf) == EbootVerdict::Unknown, "each ELF magic byte required");
+        elf[n] ^= 1;
+    }
 
     ScanResult elfOnly;
     elfOnly.candidates = { Elf("D:\\DevelopmentFiles\\a\\PS3_GAME\\USRDIR\\EBOOT.elf") };

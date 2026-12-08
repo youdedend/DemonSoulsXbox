@@ -34,6 +34,9 @@
 extern "C" {
 #endif
 
+/* Set before init; callback receives preformatted diagnostics, including failures. */
+void rsx_d3d12_backend_set_log_callback(void (*cb)(const char*));
+
 /* Initialize the D3D12 backend.
  * Creates a Win32 window, D3D12 device, swap chain, and registers
  * as the active rsx_backend.
