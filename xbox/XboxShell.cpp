@@ -423,9 +423,10 @@ bool redirect_runtime_log(std::string const& path) {
     }
     int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_APPEND | _O_TEXT);
     if (fd < 0) {
-        CloseHandle(h);
+        const int error = errno;
         unsigned long dos = 0; _get_doserrno(&dos);
-        bootlog("ds_boot: runtime _open_osfhandle failed errno=%d doserrno=%lu", errno, dos);
+        CloseHandle(h);
+        bootlog("ds_boot: runtime _open_osfhandle failed errno=%d doserrno=%lu", error, dos);
         return false;
     }
     bool ok = true;
@@ -946,7 +947,7 @@ void XboxShell::SetWindow(CoreWindow const& window) {
         bootlog("ds_boot: BackRequested registration failed");
     }
 
-    rsx_d3d12_backend_set_log_callback([](const char* message) { bootlog("%s", message); });
+    rsx_d3d12_backend_set_log_callback([](const char* message) { ds_boot_log_c("%s", message); });
     try {
         bool disabled = winrt::Windows::UI::ViewManagement::ApplicationViewScaling::TrySetDisableLayoutScaling(true);
         bootlog("ds_boot: TrySetDisableLayoutScaling(true) = %d", disabled);

@@ -3733,6 +3733,24 @@ extern "C" uint32_t ppu_load_elf(const char* path)
         memcpy(vm_base + (uint32_t)p_vaddr, file + p_offset, (size_t)p_filesz);
         if (p_memsz > p_filesz)
             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
+#ifdef PS3RECOMP_UWP
+        /* Hardware readiness includes readback, not just successful metadata
+         * parsing: verify every file byte and the complete zero-filled BSS. */
+        if (memcmp(vm_base + (uint32_t)p_vaddr, file + p_offset, (size_t)p_filesz) != 0) {
+            ds_boot_log_c("[boot] ERROR ELF segment %u RAM readback mismatch", i);
+            free(file); return 0;
+        }
+        static const uint8_t zeros[4096] = {};
+        for (uint64_t off = p_filesz; off < p_memsz;) {
+            size_t bytes = (size_t)((p_memsz - off) < sizeof zeros ? (p_memsz - off) : sizeof zeros);
+            if (memcmp(vm_base + (uint32_t)p_vaddr + off, zeros, bytes) != 0) {
+                ds_boot_log_c("[boot] ERROR ELF segment %u BSS readback mismatch", i);
+                free(file); return 0;
+            }
+            off += bytes;
+        }
+        ds_boot_log_c("[boot] ELF PT_LOAD %u RAM file/BSS readback verified", i);
+#endif
         g_ppu_image_ranges.push_back({p_vaddr, p_vaddr + (p_memsz > p_filesz ? p_memsz : p_filesz)});
         loaded++;
     }

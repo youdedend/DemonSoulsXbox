@@ -416,7 +416,7 @@ _d3d_src = read(os.path.join(SDK, "libs/video/rsx_d3d12_backend.c"))
 check("rsx_d3d12_backend_set_log_callback" in _d3d_src and
       "if (s_log_callback) s_log_callback(message);" in _d3d_src and
       "#define D3D_LOG(...)    d3d_log" in _d3d_src and
-      'rsx_d3d12_backend_set_log_callback([](const char* message) { bootlog("%s", message); });' in _shell_cpp,
+      'rsx_d3d12_backend_set_log_callback([](const char* message) { ds_boot_log_c("%s", message); });' in _shell_cpp,
       "D3D12 init diagnostics use a registered direct boot-log callback")
 _set_window = _shell_cpp.split("void XboxShell::SetWindow", 1)[1].split("void XboxShell::Load", 1)[0]
 _init_pos = _set_window.index("rsx_d3d12_backend_init(")
@@ -525,6 +525,10 @@ check("WriteFile(g_log" in _crash and "FlushFileBuffers(g_log)" in _crash and
 check("_wfreopen_s" in _shell_cpp and "fd != target" in _shell_cpp and
       "doserrno=%lu" in _shell_cpp and "ds_runtime.log" in _shell_cpp,
       "runtime redirect handles missing console descriptors, self-dup and CRT errno diagnostics")
+check('_wfreopen_s(&reopened, L"NUL"' in _shell_cpp and
+      _shell_cpp.split("bool redirect_runtime_log(", 1)[1].split("/* A default:", 1)[0].count("CreateFile2FromAppW(") == 1 and
+      'ds_boot_log_c("%s", message)' in _shell_cpp and "RAM file/BSS readback verified" in _loader,
+      "runtime opens once, never freopens log path, and dual-logs RSX / verified ELF milestones")
 check("AddVectoredExceptionHandler(1, vm_commit_veh)" in _runner and
       "mbi.State != MEM_RESERVE" in _runner and "MEM_RESERVE, PAGE_NOACCESS" in _runner,
       "UWP reserves without commit and only demand-commits previously reserved RW data pages")
