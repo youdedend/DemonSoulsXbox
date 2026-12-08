@@ -1,4 +1,4 @@
-# Xbox Series X|S Dev Mode (UWP) — Mandatory Pre-Flight Gates & 15 Verified Hardware Landmines
+# Xbox Series X|S Dev Mode (UWP) — Mandatory Pre-Flight Gates & 55 Verified Hardware Landmines
 
 > **MANDATORY FOR ALL CONTRIBUTORS & AI AGENTS:** Read this entire checklist before writing or shipping any Xbox UWP code. Every rule below was verified on real **Xbox Series S / Series X Developer Mode** hardware.
 
@@ -32,7 +32,7 @@
 
 ---
 
-## 15 Verified Live Xbox Series S/X Hardware Landmines
+## 55 Verified Live Xbox Series S/X Hardware Landmines
 
 1. **C++/WinRT `CoreApplication::Run` stack fastfail:** Never pass a stack-allocated `winrt::implements` (`GameViewSource{}`) — always `winrt::make<T>()`. In C++/CX (`/ZW`), always annotate `WinMain` with `[Platform::MTAThread]`.
 2. **D3D12MA v3 `pAdapter` & `SetResource(nullptr)` bugs:** `D3D12MA::CreateAllocator` requires non-null `pAdapter` (`IDXGIAdapter*`) or returns `E_INVALIDARG`. Never call `allocation->SetResource(nullptr)` when `ppvResource == nullptr`; use the two-reference pattern (`IID_PPV_ARGS(&raw)`). Fall back from `ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED` to `ALLOCATOR_FLAG_NONE`.
@@ -99,3 +99,23 @@
 53. **Edge-Triggered Controller Debounce on Screen Transitions (`skitzellez/xemu-uwp` `ea117ae`):** Pressing `A` to open a dialog/browser will immediately confirm/close the newly opened screen on Frame 1 unless UI navigation uses strict rising-edge detection (`now && !prev`) and clears latched buttons on every screen transition.
 54. **Non-Overlapping HUD Zones (`nirally/Vitox`):** Pin save/trophy/status notifications to top-left while keeping FPS/RAM/CPU telemetry in top-right so notifications never cover performance stats.
 55. **Explicit HLE Import / NID Gating (`nirally/Vitox`):** Never silently ignore unimplemented guest console imports (PS3/PS4/Vita NIDs) — route through an explicit dispatch table that logs the exact missing symbol and fails cleanly instead of causing silent downstream memory corruption.
+
+## Repository-specific startup regression guard
+
+Synced with `xbox-uwp-playbook` main at `0e2d27ac4608eb89c563da9b899da9ef8ea04f3f`.
+The local audit also retains the stricter fail-closed PE import checks.
+
+- Preserve the shell's CoreWindow across the D3D12 backend state reset; activate
+  it and disable layout scaling before backend initialization. Register the
+  backend log callback first so even pre-device failures reach `ds_boot.log`.
+- Keep the launcher device/swapchain/RTVs alive when optional guest shader or
+  root-signature compilation fails. Log overlay initialization and wrapped
+  backbuffer creation steps with HRESULTs.
+- Accept only ELF64, big-endian, EM_PPC64 headers (at least 20 bytes). A PS4
+  x86_64 ELF must not become a Ready game. An encrypted SELF is diagnostic only.
+- Missing UI must never trigger auto-launch or invisible controller actions.
+  Revalidate the image at explicit launch to catch replacements after scanning.
+
+`python3 xbox/ci_check.py` checks these structures and runs the host ELF
+classification regressions. A fresh Series S boot log and visible Launcher Home
+are still required to verify the fix on real hardware; CI is not that evidence.
