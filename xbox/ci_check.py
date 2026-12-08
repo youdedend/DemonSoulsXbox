@@ -588,8 +588,13 @@ print(_prepare.stdout, end="")
 if _prepare.returncode: print(_prepare.stderr)
 check(_prepare.returncode == 0, "private recomp input selection/archive safety tests pass")
 _workflow = read(os.path.join(ROOT, ".github", "workflows", "uwp-port.yml"))
-check("$hasXAudio2CreateImport" in _workflow and "Missing direct SDK XAudio2Create import" in _workflow,
-      "Windows PE audit requires a real direct XAudio2Create import")
+check("scripts/check_xaudio2_import.py --symbols" in _workflow and
+      "cellAudio.c.obj" in _workflow and "--imports $importFile" in _workflow,
+      "Windows audit proves direct XAudio2Create COFF reference and final SDK PE import")
+_xa_imports = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_xaudio2_import.py")],
+                             capture_output=True, text=True, timeout=30)
+check(_xa_imports.returncode == 0, "XAudio2 import audit accepts SDK named/ordinal imports and rejects absent/loader evidence")
+if _xa_imports.returncode: print(_xa_imports.stderr)
 check("secrets.RECOMP_ARCHIVE_URL" in _workflow and "secrets.RECOMP_EBOOT_URL" in _workflow and
       "-DRECOMP_DIR=$env:RECOMP_DIR" in _workflow and "recomp_mode:" in _workflow,
       "workflow supports optional private PPU input and explicit stub/full dispatch modes")

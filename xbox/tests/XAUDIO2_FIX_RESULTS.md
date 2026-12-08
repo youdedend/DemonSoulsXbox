@@ -17,8 +17,9 @@ Modern SDK headers have a desktop inline `XAudio2Create` loader as well as an
 App-family direct import. Our UWP loader stand-ins return NULL; that desktop
 inline is not a valid Xbox path. The audio TU now explicitly selects the App
 family before the force-included Windows headers and rejects a desktop
-partition at compile time. The Windows PE audit requires an actual imported
-`XAudio2Create` symbol, not just an xaudio2 library in the link command.
+partition at compile time. The Windows audit requires an actual undefined `__imp_XAudio2Create` (or
+versioned SDK equivalent) in `cellAudio.c.obj` plus `XAUDIO2_9.dll` in the final
+PE. This supports SDK import-by-ordinal, not just a library in the link command.
 This eliminates the dynamic-loader hazard; it does not prove the old binary
 used that path. Downloading the old diagnostics artifact was blocked by the
 artifact storage connection, so that binary was not inspected locally.
@@ -61,3 +62,11 @@ caught a missing direct `<objbase.h>` include in the shell under
 `WIN32_LEAN_AND_MEAN` (COINIT_MULTITHREADED / CoUninitialize declarations).
 The follow-up adds that SDK include explicitly and guards it in `ci_check.py`.
 No package was published from the failed attempt.
+
+The second attempt (`48023143784`, `e91bedf`) compiled, packaged and signed, but
+the initial name-only import assertion failed. The final audit checks the audio
+COFF object's undefined direct-import reference and the final SDK DLL together,
+so SDK ordinal imports are accepted without accepting a dynamic loader. Seven
+fixture regressions cover named/versioned/ordinal imports and reject absent,
+defined-local, loader-only and malformed evidence. Both symbol and PE dumps
+are retained as diagnostics, and successful evidence is emitted as an annotation.

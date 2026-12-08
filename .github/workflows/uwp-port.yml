@@ -703,14 +703,26 @@ jobs:
             throw ("import audit inconclusive: table=$hasTable dllRefs=$hasDlls; cannot certify the import list")
           }
 
-          # Linking xaudio2.lib alone is not proof: a desktop SDK inline can
-          # resolve the entry point dynamically (incompatible with our UWP
-          # loader stand-ins). Require the actual PE import of the SDK API.
-          $hasXAudio2CreateImport = $importText -match '(?m)\bXAudio2Create\b'
-          if (-not $hasXAudio2CreateImport) {
-            throw "Missing direct SDK XAudio2Create import; reject desktop dynamic-loader path"
+          # SDK import libraries may use ordinal imports. Require both the
+          # actual audio object's direct __imp_ reference AND the final SDK
+          # DLL import, not merely a library in the link command or a PE name.
+          $audioObjects = @(Get-ChildItem -Path (Join-Path $env:GITHUB_WORKSPACE 'build') -Recurse -File -Filter 'cellAudio.c.obj')
+          if ($audioObjects.Count -ne 1) { throw "Expected one cellAudio.c.obj, found $($audioObjects.Count)" }
+          $symbolsFile = Join-Path $env:GITHUB_WORKSPACE 'xaudio2-object-symbols.txt'
+          $symbolsErr = Join-Path $env:GITHUB_WORKSPACE 'xaudio2-object-symbols.err'
+          $symbolsProcess = Start-Process -FilePath $env:DUMPBIN -NoNewWindow -Wait -PassThru `
+              -ArgumentList @('/symbols', "`"$($audioObjects[0].FullName)`"") `
+              -RedirectStandardOutput $symbolsFile -RedirectStandardError $symbolsErr
+          if ($symbolsProcess.ExitCode -ne 0) { throw "dumpbin audio symbols failed: $($symbolsProcess.ExitCode)" }
+          $xaEvidence = & python scripts/check_xaudio2_import.py --symbols $symbolsFile --imports $importFile 2>&1
+          $xaExit = $LASTEXITCODE
+          $xaEvidence | ForEach-Object { Write-Host $_ }
+          if ($xaExit -ne 0) {
+            $refs = (Get-Content $symbolsFile | Select-String 'XAudio2Create|LoadLibrary') -join '; '
+            $dlls = (Get-Content $importFile | Select-String '(?i)\.dll|XAudio2') -join '; '
+            throw "XAudio2 SDK import audit failed: $xaEvidence; COFF: $refs; PE: $dlls"
           }
-          Write-Host "Direct SDK XAudio2Create PE import: PASS"
+          Write-Host "::notice::$xaEvidence"
 
           $forbidden = @("user32", "gdi32", "dbghelp", "winmm", "avrt", "xinput1_4", "ntdll")
           $violations = @()
@@ -779,6 +791,8 @@ jobs:
             sign.log
             imports.txt
             imports.err
+            xaudio2-object-symbols.txt
+            xaudio2-object-symbols.err
             dumpbin-audit.log
           if-no-files-found: ignore
 
