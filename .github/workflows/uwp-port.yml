@@ -21,6 +21,11 @@ on:
         type: choice
         options: [auto, stub, full]
         default: auto
+      recomp_source:
+        description: 'Use private-eboot release asset or configured URL secrets'
+        type: choice
+        options: [url, private-release]
+        default: url
 
 jobs:
   host-regressions:
@@ -394,11 +399,13 @@ jobs:
           RECOMP_MODE: ${{ inputs.recomp_mode || 'auto' }}
           HAS_ARCHIVE: ${{ secrets.RECOMP_ARCHIVE_URL != '' }}
           HAS_EBOOT: ${{ secrets.RECOMP_EBOOT_URL != '' }}
+          RECOMP_SOURCE: ${{ inputs.recomp_source || 'url' }}
         with:
           script: |
             const trusted = ['push', 'workflow_dispatch'].includes(context.eventName);
             const requested = process.env.RECOMP_MODE !== 'stub' && trusted &&
-              (process.env.HAS_ARCHIVE === 'true' || process.env.HAS_EBOOT === 'true');
+              (process.env.HAS_ARCHIVE === 'true' || process.env.HAS_EBOOT === 'true' ||
+               process.env.RECOMP_SOURCE === 'private-release' || process.env.RECOMP_MODE === 'full');
             if (requested) {
               const info = await github.rest.repos.get(context.repo);
               if (!info.data.private) core.setFailed('Full recomp requires a private repository: public Actions artifacts are not owner-only.');
@@ -411,6 +418,8 @@ jobs:
           RECOMP_MODE: ${{ inputs.recomp_mode || 'auto' }}
           RECOMP_ARCHIVE_URL: ${{ secrets.RECOMP_ARCHIVE_URL }}
           RECOMP_EBOOT_URL: ${{ secrets.RECOMP_EBOOT_URL }}
+          RECOMP_PRIVATE_RELEASE: ${{ inputs.recomp_source == 'private-release' && '1' || '0' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python xbox/prepare_recomp.py
           if ($LASTEXITCODE -ne 0) { throw 'Recomp input preparation failed' }

@@ -83,6 +83,40 @@ def download(url, dest):
             out.write(chunk)
 
 
+def download_private_release(dest, work):
+    """Fetch a fixed private release asset with the runner's GitHub token.
+
+    Check visibility and size before downloading, and never put gh diagnostics
+    or authorization data into the workflow log. No release URL is required.
+    """
+    repo = os.environ.get('GITHUB_REPOSITORY', '')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+        raise ValueError('Invalid repository')
+    if not os.environ.get('GH_TOKEN'):
+        raise ValueError('Missing workflow token')
+    gh = shutil.which('gh') or 'gh'
+    info = subprocess.run([gh, 'repo', 'view', repo, '--json', 'isPrivate'],
+                          check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if json.loads(info.stdout).get('isPrivate') is not True:
+        raise ValueError('Private release input requires a private repository')
+    info = subprocess.run([gh, 'release', 'view', 'private-eboot', '--repo', repo,
+                           '--json', 'isDraft,assets'],
+                          check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    release = json.loads(info.stdout)
+    assets = [item for item in release.get('assets', []) if item.get('name') == 'EBOOT.elf']
+    if release.get('isDraft') is not False or len(assets) != 1:
+        raise ValueError('Expected one published private EBOOT asset')
+    size = assets[0].get('size')
+    if type(size) is not int or not 0 < size <= MAX_DOWNLOAD:
+        raise ValueError('Private input exceeds download limit or has invalid size')
+    with (work / 'release-private.log').open('wb') as log:
+        subprocess.run([gh, 'release', 'download', 'private-eboot', '--repo', repo,
+                        '--pattern', 'EBOOT.elf', '--output', str(dest)],
+                       check=True, stdout=log, stderr=subprocess.STDOUT)
+    if dest.stat().st_size != size:
+        raise ValueError('Downloaded input size mismatch')
+
+
 def validate_sources(root):
     candidates = list(root.rglob('ppu_recomp.h'))
     valid = []
@@ -119,9 +153,14 @@ def main():
         raise ValueError('Invalid recomp mode')
     archive_url = os.environ.get('RECOMP_ARCHIVE_URL', '')
     eboot_url = os.environ.get('RECOMP_EBOOT_URL', '')
+    release_input = (os.environ.get('RECOMP_PRIVATE_RELEASE', '') == '1' or
+                     (mode == 'full' and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+                      and not archive_url and not eboot_url))
+    if release_input:
+        archive_url = eboot_url = ''
     # Untrusted PR runs always use public sources, even same-repo PRs.
     trusted = os.environ.get('GITHUB_EVENT_NAME') in ('push', 'workflow_dispatch')
-    private = trusted and mode != 'stub' and bool(archive_url or eboot_url)
+    private = trusted and mode != 'stub' and bool(archive_url or eboot_url or release_input)
     if mode == 'full' and not private:
         raise ValueError('Full mode requires a private input secret on a trusted event')
     selected = repo / 'xbox/ci_stub_recomp'
@@ -132,7 +171,10 @@ def main():
         output = work / 'sources'
         payload = work / 'input'
         try:
-            download(archive_url or eboot_url, payload)
+            if release_input:
+                download_private_release(payload, work)
+            else:
+                download(archive_url or eboot_url, payload)
             if archive_url:
                 unpack(payload, output)
             else:

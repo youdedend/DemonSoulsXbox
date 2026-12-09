@@ -103,7 +103,7 @@ class PrepareTests(unittest.TestCase):
                         patch.object(p, 'download', side_effect=AssertionError('network unexpected')):
                     p.main()
                 self.assertIn('RECOMP_BUILD_KIND=' + expected, envfile.read_text())
-        with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'RECOMP_MODE': 'full'}, clear=True):
+        with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'pull_request', 'RECOMP_MODE': 'full'}, clear=True):
             with self.assertRaises(ValueError):
                 p.main()
 
@@ -120,6 +120,40 @@ class PrepareTests(unittest.TestCase):
                 p.main()
             self.assertIn('RECOMP_BUILD_KIND=full', envfile.read_text())
             self.assertFalse((Path(tmp) / 'ds-private-recomp/input').exists())
+
+    def test_private_release_download_requires_private_and_exact_asset(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {'GITHUB_REPOSITORY': 'owner/repo', 'GH_TOKEN': 'not-a-real-token'}
+            def fake_run(args, **kwargs):
+                if args[1:3] == ['repo', 'view']:
+                    return subprocess.CompletedProcess(args, 0, stdout=b'{"isPrivate":true}')
+                if args[1:3] == ['release', 'view']:
+                    body = {'isDraft': False, 'assets': [{'name': 'EBOOT.elf', 'size': 4}]}
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps(body).encode())
+                self.assertEqual(args[1:3], ['release', 'download'])
+                self.assertIn('EBOOT.elf', args)
+                (root / 'input').write_bytes(b'test')
+                return subprocess.CompletedProcess(args, 0)
+            with patch.dict(os.environ, env, clear=True), patch.object(p.subprocess, 'run', fake_run):
+                p.download_private_release(root / 'input', root)
+                self.assertEqual((root / 'input').read_bytes(), b'test')
+            with patch.dict(os.environ, env, clear=True), patch.object(p.subprocess, 'run',
+                    return_value=subprocess.CompletedProcess([], 0, stdout=b'{"isPrivate":false}')) as call:
+                with self.assertRaises(ValueError):
+                    p.download_private_release(root / 'input', root)
+                self.assertEqual(call.call_count, 1)
+
+    def test_private_release_not_used_on_pr_or_stub(self):
+        for event, mode in [('pull_request', 'auto'), ('workflow_dispatch', 'stub')]:
+            with tempfile.TemporaryDirectory() as tmp, self.subTest(event=event, mode=mode):
+                envfile = Path(tmp) / 'env'
+                with patch.dict(os.environ, {'GITHUB_EVENT_NAME': event, 'RECOMP_MODE': mode,
+                        'RECOMP_PRIVATE_RELEASE': '1', 'GITHUB_ENV': str(envfile)}, clear=True), \
+                        patch.object(p, 'download_private_release', side_effect=AssertionError('unexpected download')):
+                    p.main()
+                self.assertIn('RECOMP_BUILD_KIND=hardware-dry-run', envfile.read_text())
 
     def test_eboot_with_spu_runs_both_pipelines(self):
         self.test_eboot_runs_real_lifter(with_spu=True)
