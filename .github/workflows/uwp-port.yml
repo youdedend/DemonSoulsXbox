@@ -78,6 +78,10 @@ jobs:
       - name: Fetch C++/WinRT (Microsoft.Windows.CppWinRT)
         shell: pwsh
         run: |
+          trap {
+            ($_ | Out-String) | Out-File -FilePath (Join-Path $env:GITHUB_WORKSPACE 'fetch-error.log') -Encoding utf8
+            throw
+          }
           # C++/WinRT is header-only: cppwinrt.exe generates the winrt/*.h
           # projection headers from the Windows SDK's winmd files. It ships in
           # the Microsoft.Windows.CppWinRT NuGet package; CMake wants that
@@ -822,7 +826,7 @@ jobs:
             // Packaging runs after this step, so on a makeappx failure the
             // build log is green and makeappx.log is the one worth reading.
             // Prefer whichever actually exists rather than assuming the build.
-            for (const cand of ['dumpbin-audit.log', 'sign.log', 'makeappx.log', 'build-output.log']) {
+            for (const cand of ['fetch-error.log', 'dumpbin-audit.log', 'sign.log', 'makeappx.log', 'build-output.log']) {
               try { logText = fs.readFileSync(cand, 'utf8'); break; } catch (e) {}
             }
             if (!logText) {
