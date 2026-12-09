@@ -503,7 +503,10 @@ jobs:
           if [ "$RECOMP_BUILD_KIND" != "hardware-dry-run" ]; then
             # Generated code/compiler diagnostics can embed private guest data.
             rc=0
-            cmake --build build --config Release -- -k 0 > build-output.log 2>&1 || rc=$?
+            # Limit concurrent compiler processes: the full generated units are
+            # large and the previous build reported possible memory exhaustion.
+            # This is a stability tradeoff, not a guaranteed speedup.
+            cmake --build build --config Release --parallel 2 -- -k 0 > build-output.log 2>&1 || rc=$?
             if [ "$rc" -ne 0 ]; then
               # Publish only fixed numeric categories; never copy a diagnostic,
               # path, symbol, guest string, or raw log into Actions annotations.
