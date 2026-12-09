@@ -114,7 +114,22 @@ jobs:
             Write-Host "  curl exit $LASTEXITCODE; trying the next endpoint"
           }
           if (-not $ok) {
-            throw "Could not download Microsoft.Windows.CppWinRT $ver. Endpoints tried: $($urls -join ' | ')"
+            # Some hosted images have no nuget.org connectivity. Fall back to
+            # an SDK-provided projection generator, outside the pinned cache.
+            $existing = @(
+              "$env:USERPROFILE\.nuget\packages\microsoft.windows.cppwinrt",
+              'C:\Program Files (x86)\Microsoft Visual Studio\Shared\NuGetPackages\microsoft.windows.cppwinrt',
+              'C:\Program Files (x86)\Windows Kits\10\bin'
+            ) | Where-Object { Test-Path $_ } |
+              ForEach-Object { Get-ChildItem $_ -Recurse -Filter cppwinrt.exe -ErrorAction SilentlyContinue } |
+              Select-Object -First 1
+            if (-not $existing) { throw "C++/WinRT download failed and no SDK generator is installed" }
+            $fallback = "$env:RUNNER_TEMP\cppwinrt-fallback"
+            New-Item -ItemType Directory -Path "$fallback\build\native" -Force | Out-Null
+            Copy-Item $existing.FullName "$fallback\build\native\cppwinrt.exe" -Force
+            echo "CPPWINRT_ROOT=$fallback" >> $env:GITHUB_ENV
+            Write-Warning 'Using image-provided C++/WinRT because pinned package download failed'
+            exit 0
           }
 
           $zip = "$dst\pkg.zip"
@@ -797,7 +812,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
-        if: failure() && env.RECOMP_BUILD_KIND == 'hardware-dry-run'
+        if: failure() && (env.RECOMP_BUILD_KIND == 'hardware-dry-run' || env.RECOMP_BUILD_KIND == '')
         uses: actions/github-script@v7
         with:
           script: |
