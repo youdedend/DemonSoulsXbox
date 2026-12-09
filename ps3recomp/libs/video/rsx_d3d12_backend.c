@@ -1,3 +1,4 @@
+#include "rsx_fence_status.h"
 /*
  * ps3recomp - D3D12 RSX Backend
  *
@@ -417,6 +418,7 @@ typedef struct {
     u32 fps;
 
     int initialized;
+    volatile LONG fence_device_lost;
 } D3D12State;
 
 static D3D12State s_d3d;
@@ -1674,59 +1676,67 @@ guest_init_unavailable:
  * Frame sync helpers
  * -----------------------------------------------------------------------*/
 
+/* The sentinel must be handled before any ordering comparison. The latch
+ * prevents repeated waits/logging and is reset with the rest of s_d3d on init. */
+static int fence_completed(u64 *completed)
+{
+    if (InterlockedCompareExchange(&s_d3d.fence_device_lost, 0, 0)) return 0;
+    *completed = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
+    if (rsx_fence_device_removed(*completed)) {
+        if (InterlockedCompareExchange(&s_d3d.fence_device_lost, 1, 0) == 0) {
+            HRESULT reason = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+            D3D_LOG("[D3D12] fence reports device loss, removed=0x%08lX\n", (unsigned long)reason);
+        }
+        return 0;
+    }
+    return 1;
+}
+
 static void wait_for_gpu(void)
 {
+    u64 completed;
     u32 fi = s_d3d.frame_index;
+    if (!fence_completed(&completed)) return;
     s_d3d.fence_values[fi]++;
     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, s_d3d.fence_values[fi]);
-
-    if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[fi]) {
+    if (!fence_completed(&completed)) return;
+    if (completed < s_d3d.fence_values[fi]) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
             s_d3d.fence, s_d3d.fence_values[fi], s_d3d.fence_event);
-        /* NEVER wait unbounded here: this runs on the vblank ticker, which also
-         * drives the guest's vblank handlers, the FIFO drain, and the fence
-         * publication. A device removal (TDR) leaves the D3D12 fence unsignaled
-         * forever and an INFINITE wait silently froze the ENTIRE emulation --
-         * observed on LBP as a boot that died the moment the 2048x2048
-         * offscreen RT was created (last log line), every guest thread parked.
-         * Degrade loudly instead: bounded waits + the removal reason, then
-         * carry on (subsequent D3D calls fail visibly but the game keeps
-         * running headless). */
         for (int tries = 0; tries < 3; tries++) {
-            if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT)
-                return;
+            DWORD result = WaitForSingleObject(s_d3d.fence_event, 2000);
+            if (!fence_completed(&completed)) return;
+            if (result != WAIT_TIMEOUT) return;
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             printf("[D3D12] wait_for_gpu STUCK %ds: want %llu got %llu removed=0x%08lX\n",
-                   2 * (tries + 1),
-                   (unsigned long long)s_d3d.fence_values[fi],
-                   (unsigned long long)s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence),
-                   (long)rr);
+                   2 * (tries + 1), (unsigned long long)s_d3d.fence_values[fi],
+                   (unsigned long long)completed, (unsigned long)rr);
             fflush(stdout);
-            if (rr != 0 /* S_OK: device still alive, keep waiting a bit */)
-                break;
+            if (rr != 0) break;
         }
     }
 }
 
 static void move_to_next_frame(void)
 {
+    u64 completed;
+    if (!fence_completed(&completed)) return;
     u64 current_fence = s_d3d.fence_values[s_d3d.frame_index];
     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, current_fence);
-
     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
-
-    if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[s_d3d.frame_index]) {
+    if (!fence_completed(&completed)) return;
+    if (completed < s_d3d.fence_values[s_d3d.frame_index]) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
             s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index], s_d3d.fence_event);
-        if (WaitForSingleObject(s_d3d.fence_event, 2000) == WAIT_TIMEOUT) {
+        DWORD result = WaitForSingleObject(s_d3d.fence_event, 2000);
+        if (!fence_completed(&completed)) return;
+        if (result == WAIT_TIMEOUT) {
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             printf("[D3D12] FENCE STUCK 2s: want %llu got %llu removed=0x%08lX\n",
                    (unsigned long long)s_d3d.fence_values[s_d3d.frame_index],
-                   (unsigned long long)s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence),
-                   (long)rr);
+                   (unsigned long long)completed, (unsigned long)rr);
         }
     }
-
     s_d3d.fence_values[s_d3d.frame_index] = current_fence + 1;
 }
 
@@ -4660,7 +4670,10 @@ static void guest_fb_present(u32 fi)
 int rsx_d3d12_backend_device_status(void)
 {
     if (!s_d3d.device) return (int)E_POINTER;
-    return (int)s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+    HRESULT reason = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+    if (InterlockedCompareExchange(&s_d3d.fence_device_lost, 0, 0) && SUCCEEDED(reason))
+        return (int)DXGI_ERROR_DEVICE_REMOVED;
+    return (int)reason;
 }
 
 int rsx_d3d12_resync_swapchain(void)
@@ -8130,6 +8143,7 @@ int rsx_d3d12_backend_test_frames(unsigned count)
 
 void rsx_d3d12_backend_present(void)
 {
+    if (InterlockedCompareExchange(&s_d3d.fence_device_lost, 0, 0)) return;
     if (blink_dbg())
         printf("[PRESENT] draws=%u clears_since_last=%u clear_presents=%u\n",
                s_d3d.draw_count, s_dbg_clears_since_present, s_clear_presents);

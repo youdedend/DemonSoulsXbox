@@ -226,6 +226,8 @@ class Pipeline(unittest.TestCase):
                     'extern void spu_register_all(void);\n'
                     'SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);\n'
                     'void spu_indirect_branch(spu_context* ctx) { (void)ctx; assert(0); }\n'
+                    'int g_spu_ls_watch_n = 0;\n'
+                    'void spu_ls_watch_slow(uint32_t a, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)a; (void)w; (void)p; (void)pc; (void)lr; assert(0); }\n'
                     'unsigned char image[] = {' + byte_list + '};\n'
                     'int main(void) { unsigned char ls[SPU_LS_SIZE] = {0}; uint32_t entry;\n'
                     'assert(spu_elf_load_to_ls(image, sizeof image, ls, &entry));\n'
@@ -282,6 +284,8 @@ class Pipeline(unittest.TestCase):
             'extern spu_lifted_entry_fn spu_lookup(uint32_t, int);\n'
             'SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);\n'
             'void spu_indirect_branch(spu_context* ctx) { (void)ctx; assert(0); }\n'
+                    'int g_spu_ls_watch_n = 0;\n'
+                    'void spu_ls_watch_slow(uint32_t a, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)a; (void)w; (void)p; (void)pc; (void)lr; assert(0); }\n'
             'int main(void) { spu_register_all();\n' + '\n'.join(body) + '\nreturn 0; }\n')
         # Minimal consumer uses the same CMake generation helper as the template.
         cmake_source = 'cmake_minimum_required(VERSION 3.20)\nproject(proof C)\n'

@@ -30,10 +30,14 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
       - name: Xbox host regression gates (includes fault-injected XAudio2 backend)
         run: |
           python3 scripts/xbox_preflight_audit.py --root . --manifest xbox/Package.appxmanifest --scorecard
           python3 xbox/ci_check.py
+          python3 -m unittest discover -s xbox/tests -p "test_*.py"
+          python3 ps3recomp/tools/test_spu_program_pipeline.py
           git diff --check
 
   uwp-build:
@@ -46,11 +50,14 @@ jobs:
     if: "!startsWith(github.event.head_commit.message, 'DEBUG: build-log')"
 
     runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       issues: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       # Gates A/B/C + the 15 hardware landmines, and the 0-100% scorecard.
       # Runs before anything expensive: a W^X or manifest-order regression is
@@ -62,6 +69,12 @@ jobs:
           python scripts/xbox_preflight_audit.py --root . --manifest xbox/Package.appxmanifest --scorecard
           if ($LASTEXITCODE -ne 0) { throw "xbox_preflight_audit.py failed (exit $LASTEXITCODE)" }
 
+      - name: Cache pinned C++/WinRT
+        uses: actions/cache@v4
+        with:
+          path: cppwinrt
+          key: cppwinrt-2.0.240111.5-windows-v1
+
       - name: Fetch C++/WinRT (Microsoft.Windows.CppWinRT)
         shell: pwsh
         run: |
@@ -71,29 +84,14 @@ jobs:
           # package unpacked at a prefix (CPPWINRT_ROOT) with its build/native
           # layout intact.
           #
-          # Order of preference, cheapest first:
-          #   1. a cppwinrt.exe already on the image (VS / NuGet cache / SDK)
-          #   2. the .nupkg from nuget.org, via curl.exe (binary-safe, real exit
-          #      code) across the three endpoints that serve it
+          # Restore the exact pinned package from cache, or fetch it from NuGet.
           $ErrorActionPreference = 'Stop'
           $ver = "2.0.240111.5"
           $dst = "$PWD\cppwinrt"
 
-          $existing = @(
-            "$env:USERPROFILE\.nuget\packages\microsoft.windows.cppwinrt",
-            'C:\Program Files (x86)\Microsoft Visual Studio\Shared\NuGetPackages\microsoft.windows.cppwinrt'
-          ) | Where-Object { Test-Path $_ } |
-            ForEach-Object { Get-ChildItem $_ -Recurse -Filter cppwinrt.exe -ErrorAction SilentlyContinue } |
-            Select-Object -First 1
-          if (-not $existing) {
-            $existing = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse `
-                          -Filter cppwinrt.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          }
-          if ($existing) {
-            Write-Host "cppwinrt.exe already on the image: $($existing.FullName)"
-            New-Item -ItemType Directory -Path "$dst\build\native" -Force | Out-Null
-            Copy-Item $existing.FullName "$dst\build\native\cppwinrt.exe" -Force
+          if (Test-Path "$dst\build\native\cppwinrt.exe") {
             echo "CPPWINRT_ROOT=$dst" >> $env:GITHUB_ENV
+            Write-Host "Using cached pinned C++/WinRT $ver"
             exit 0
           }
 
@@ -119,7 +117,10 @@ jobs:
             throw "Could not download Microsoft.Windows.CppWinRT $ver. Endpoints tried: $($urls -join ' | ')"
           }
 
-          Expand-Archive -Path $nupkg -DestinationPath $dst -Force
+          $zip = "$dst\pkg.zip"
+          Move-Item -Path $nupkg -Destination $zip -Force
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          Remove-Item $zip -Force
           if (-not (Test-Path "$dst\build\native\cppwinrt.exe")) {
             Write-Host "unpacked top level:"; Get-ChildItem $dst | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.Name)" }
             throw "cppwinrt.exe not found after unpack"
@@ -127,61 +128,30 @@ jobs:
           Write-Host "cppwinrt: $dst\build\native\cppwinrt.exe"
           echo "CPPWINRT_ROOT=$dst" >> $env:GITHUB_ENV
 
+      - name: Remove preinstalled LLVM before cache restore
+        shell: pwsh
+        run: |
+          if (Test-Path 'C:\Program Files\LLVM') {
+            Remove-Item 'C:\Program Files\LLVM' -Recurse -Force
+          }
+
+      - name: Cache pinned LLVM
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\LLVM
+          key: llvm-23.1.7-windows-x64-v1
+
       - name: Setup LLVM (clang-cl)
         shell: pwsh
         run: |
-          # The MSVC STL that ships on this image now hard-errors with
-          #   STL1000: Unexpected compiler version, expected Clang 22 or newer
-          # when it is reached by anything older, so the image's preinstalled
-          # "C:\Program Files\LLVM" (currently clang 20) cannot compile a
-          # single C++ TU. Nothing here needs a bleeding-edge compiler, so pin
-          # a known-good official release explicitly instead of inheriting the
-          # image's copy; bump $want when the STL moves again.
-          $want = 23
-          $installed = $null
-          $probe = "C:\Program Files\LLVM\bin\clang-cl.exe"
-          if (Test-Path $probe) {
-            $ver = (& $probe --version 2>$null | Out-String)
-            if ($ver -match 'clang version (\d+)') {
-              $installed = [int]$Matches[1]
-              Write-Host "Preinstalled clang-cl major: $installed"
-            }
-          }
-
-          if ($installed -eq $null -or $installed -lt $want) {
-            $llvmRoot = "C:\Program Files\LLVM"
-            if (Test-Path $llvmRoot) { Remove-Item $llvmRoot -Recurse -Force -ErrorAction SilentlyContinue }
-
-            # Pick the newest stable release whose major is >= $want. Do the
-            # filtering with an explicit loop rather than a Where-Object script
-            # block: $Matches is reset by every -match, so a chained match inside
-            # the pipeline compares against the wrong capture group.
-            $tag = $null
-            try {
-              $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/llvm/llvm-project/releases?per_page=20" -Headers @{ 'User-Agent' = 'uwp-ci' }
-              foreach ($r in $rels) {
-                if ($r.prerelease) { continue }
-                if ($r.tag_name -notmatch '^llvmorg-(\d+)\.') { continue }
-                $major = [int]$Matches[1]
-                if ($major -ge $want) { $tag = $r.tag_name; break }
-              }
-            } catch {
-              Write-Host "release lookup failed: $_"
-            }
-            if (-not $tag) { $tag = "llvmorg-$want.1.0"; Write-Host "Falling back to $tag" }
-            $ver = $tag -replace '^llvmorg-', ''
-
-            # The .tar.xz assets need an xz-capable tar and carry '+'/'=' in the
-            # file name; the .msi installs to the standard location unattended
-            # and is what a Windows user would run anyway.
-            $url = "https://github.com/llvm/llvm-project/releases/download/$tag/LLVM-$ver-win64.msi"
-            Write-Host "Downloading $url"
-
+          $ver = '23.1.7'
+          $root = 'C:\Program Files\LLVM'
+          $probe = Join-Path $root 'bin\clang-cl.exe'
+          if (-not (Test-Path $probe)) {
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$ver/LLVM-$ver-win64.msi"
             $msi = "$env:RUNNER_TEMP\llvm.msi"
-            curl.exe -sS -L --retry 3 --retry-delay 5 -o $msi $url
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $msi)) { throw "LLVM download failed ($url)" }
-            Write-Host ("Downloaded {0:N1} MB" -f ((Get-Item $msi).Length / 1MB))
-
+            & curl.exe -fsSL --retry 3 --retry-delay 5 -o $msi $url
+            if ($LASTEXITCODE -ne 0) { throw 'LLVM download failed' }
             $log = "$env:RUNNER_TEMP\llvm-msi.log"
             $p = Start-Process msiexec.exe -ArgumentList @(
               '/i', "`"$msi`"", '/qn', '/norestart', 'ALLUSERS=1',
@@ -189,14 +159,16 @@ jobs:
             ) -Wait -PassThru
             if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
               Get-Content $log -Tail 40 | ForEach-Object { Write-Host $_ }
-              throw "LLVM msi install failed with exit code $($p.ExitCode)"
+              throw "LLVM install failed with exit code $($p.ExitCode)"
             }
-            Write-Host "Installed LLVM $tag (msiexec exit $($p.ExitCode))"
           }
-
-          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
-          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          clang-cl --version
+          if (-not (Test-Path $probe)) { throw 'Pinned clang-cl missing' }
+          $actual = (& $probe --version | Out-String)
+          if ($actual -notmatch "clang version $([regex]::Escape($ver))\b") {
+            throw "Unexpected LLVM version: $actual"
+          }
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host $actual
 
       - name: Discover Windows SDK and tools
         shell: pwsh
@@ -393,6 +365,24 @@ jobs:
           "RUNTIME_DLL_DIR=$rtDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Get-ChildItem -LiteralPath $rtDir | ForEach-Object { Write-Host ("  runtime dll: {0}  {1} bytes" -f $_.Name, $_.Length) }
 
+      # Public-repository artifacts are available to repository readers, not
+      # just the owner. Fail closed rather than upload a full build there.
+      - name: Enforce private storage for full recomp
+        uses: actions/github-script@v7
+        env:
+          RECOMP_MODE: ${{ inputs.recomp_mode || 'auto' }}
+          HAS_ARCHIVE: ${{ secrets.RECOMP_ARCHIVE_URL != '' }}
+          HAS_EBOOT: ${{ secrets.RECOMP_EBOOT_URL != '' }}
+        with:
+          script: |
+            const trusted = ['push', 'workflow_dispatch'].includes(context.eventName);
+            const requested = process.env.RECOMP_MODE !== 'stub' && trusted &&
+              (process.env.HAS_ARCHIVE === 'true' || process.env.HAS_EBOOT === 'true');
+            if (requested) {
+              const info = await github.rest.repos.get(context.repo);
+              if (!info.data.private) core.setFailed('Full recomp requires a private repository: public Actions artifacts are not owner-only.');
+            }
+
       - name: Select public stub or private full recomp sources
         id: recomp
         shell: pwsh
@@ -428,8 +418,9 @@ jobs:
             '-DCMAKE_PREFIX_PATH=C:/Program Files (x86)/Windows Kits/10',
             "-DPS3RECOMP_DIR=$PWD/ps3recomp",
             "-DRECOMP_DIR=$env:RECOMP_DIR",
-            "-DSPU_DIR=$PWD/project/spu",
-            '-DPORT_ENABLE_SPU=OFF',
+            "-DSPU_DIR=$env:SPU_DIR",
+            "-DPORT_ENABLE_SPU=$env:PORT_ENABLE_SPU",
+            '-DDS_AVX2=ON',
             # Store CRT lib dir, searched before the desktop one (see project/CMakeLists.txt).
             "-DPS3RECOMP_VC_STORE_LIBDIR=$env:VC_STORE_LIB",
             # UWP umbrella instead of the desktop kernel32/user32/... defaults.
@@ -438,7 +429,12 @@ jobs:
             "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT",
             '-DCMAKE_BUILD_TYPE=Release'
           )
-          & cmake @cmakeArgs
+          if ($env:RECOMP_BUILD_KIND -eq 'hardware-dry-run') {
+            & cmake @cmakeArgs
+          } else {
+            # CMake diagnostics may include generated guest identifiers.
+            & cmake @cmakeArgs *> (Join-Path $env:RUNNER_TEMP 'recomp-configure-private.log')
+          }
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
 
       - name: Build (compile + link)
@@ -448,7 +444,7 @@ jobs:
           # -k 0 (keep going) surfaces EVERY failing translation unit in one
           # run. Without it Ninja stops at the first error and each CI round
           # reveals one more file, which is how a 40-error port costs 40 runs.
-          if [ "$RECOMP_BUILD_KIND" = "full" ]; then
+          if [ "$RECOMP_BUILD_KIND" != "hardware-dry-run" ]; then
             # Generated code/compiler diagnostics can embed private guest data.
             rc=0
             cmake --build build --config Release -- -k 0 > build-output.log 2>&1 || rc=$?
@@ -776,13 +772,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: uwp-release
+          retention-days: 14
           path: |
             DemonSoulsXbox.msix
             xbox/signing/DemonSoulsXbox.cer
           if-no-files-found: ignore
 
       - name: Upload diagnostics (exe, logs, imports, audit)
-        if: always() && env.RECOMP_BUILD_KIND != 'full'
+        if: always() && env.RECOMP_BUILD_KIND == 'hardware-dry-run'
         uses: actions/upload-artifact@v4
         with:
           name: uwp-diagnostics
@@ -800,7 +797,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
-        if: failure() && env.RECOMP_BUILD_KIND != 'full'
+        if: failure() && env.RECOMP_BUILD_KIND == 'hardware-dry-run'
         uses: actions/github-script@v7
         with:
           script: |
@@ -896,6 +893,11 @@ jobs:
             const fs = require('fs');
             const tag = process.env.ROLLING_TAG;
             const { owner, repo } = context.repo;
+            const repoInfo = await github.rest.repos.get({ owner, repo });
+            if (!repoInfo.data.private && process.env.RECOMP_KIND !== 'hardware-dry-run') {
+              core.notice('Public repository: full recomp is not published to a release. Actions artifact access follows repository permissions.');
+              return;
+            }
             const ref = `tags/${tag}`;
             const assets = [
               { path: 'release-assets/DemonSoulsXbox.msix', name: 'DemonSoulsXbox.msix' },
@@ -923,7 +925,7 @@ jobs:
               '',
               `Commit: ${context.sha}`,
               `Execution mode: ${process.env.RECOMP_KIND}`,
-              process.env.RECOMP_KIND === 'full-static-ppu'
+              process.env.RECOMP_KIND !== 'hardware-dry-run'
                 ? 'Static PPU build. Requires the matching user-supplied ELF; gameplay is not verified.'
                 : 'Diagnostic package: lifted_functions=0. Hardware Dry-Run only; no guest PPU execution.',
               `Workflow run: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,

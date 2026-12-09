@@ -146,6 +146,8 @@ private:
     winrt::event_token      m_resumingToken{};
     winrt::event_token      m_backRequestedToken{};
     HANDLE                  m_bootThread = nullptr;
+    HANDLE                  m_telemetryStop = nullptr;
+    HANDLE                  m_telemetryThread = nullptr;
     std::string             m_bootPath;
     std::atomic<bool>       m_bootDone{ false };
     std::atomic<bool>       m_quit{ false };

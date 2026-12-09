@@ -97,6 +97,21 @@ def validate_sources(root):
     return valid[0]
 
 
+def validate_spu(root):
+    """Accept one complete SPU tree, reject ambiguous or partial trees."""
+    registries = list(root.rglob('spu_workloads.c')) if root.exists() else []
+    images = list(root.rglob('spu_recomp.c')) if root.exists() else []
+    if not registries and not images:
+        return None
+    if len(registries) != 1:
+        raise ValueError('Expected exactly one SPU registry')
+    directory = registries[0].parent
+    if not list(directory.glob('*/spu_recomp.c')) or any(
+            image.parent.parent != directory for image in images):
+        raise ValueError('Incomplete or ambiguous lifted SPU directory')
+    return directory
+
+
 def main():
     repo = Path(__file__).resolve().parents[1]
     mode = os.environ.get('RECOMP_MODE', 'auto') or 'auto'
@@ -110,6 +125,7 @@ def main():
     if mode == 'full' and not private:
         raise ValueError('Full mode requires a private input secret on a trusted event')
     selected = repo / 'xbox/ci_stub_recomp'
+    spu = None
     if private:
         work = Path(os.environ['RUNNER_TEMP']) / 'ds-private-recomp'
         work.mkdir(parents=True, exist_ok=False)
@@ -140,16 +156,36 @@ def main():
                                     '--hle-stubs', str(analysis / 'input.imports.json'),
                                     '--output', str(output), '--jobs', '2'],
                                    check=True, stdout=log, stderr=subprocess.STDOUT)
+                    spu_output = work / 'spu'
+                    subprocess.run([sys.executable, str(tools / 'build_spu_workloads.py'),
+                                    '--input', str(payload), '--lifted', str(spu_output),
+                                    '--out', str(spu_output / 'spu_workloads.c'),
+                                    '--constructor', '--merge-chunks'],
+                                   check=True, stdout=log, stderr=subprocess.STDOUT)
             selected = validate_sources(output)
+            if not archive_url:
+                inventory = json.loads((work / 'spu/inventory.json').read_text())
+                if not inventory.get('complete'):
+                    raise ValueError('Incomplete SPU inventory')
+                if not inventory.get('programs'):
+                    (work / 'spu/spu_workloads.c').unlink(missing_ok=True)
+            spu = validate_spu(output if archive_url else work / 'spu')
         finally:
             payload.unlink(missing_ok=True)
+    kind = ('full-static-ppu-spu' if spu else 'full-static-ppu') if private else 'hardware-dry-run'
+    variables = {'RECOMP_DIR': selected.as_posix(),
+                 'SPU_DIR': (spu or repo / 'project/spu').as_posix(),
+                 'PORT_ENABLE_SPU': 'ON' if spu else 'OFF',
+                 'RECOMP_BUILD_KIND': kind}
     with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
-        env.write(f'RECOMP_DIR={selected.as_posix()}\n')
-        env.write(f'RECOMP_BUILD_KIND={"full" if private else "hardware-dry-run"}\n')
+        for key, value in variables.items():
+            env.write(f'{key}={value}\n')
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
-            out.write(f'kind={"full-static-ppu" if private else "hardware-dry-run"}\n')
-    print('Selected: real lifted PPU sources' if private else 'Selected: public hardware dry-run stub')
+            for key, value in variables.items():
+                out.write(f'{key}={value}\n')
+            out.write(f'kind={kind}\n')
+    print('Selected: ' + kind)
 
 
 if __name__ == '__main__':

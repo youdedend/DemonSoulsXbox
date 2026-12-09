@@ -282,12 +282,18 @@ void bootlog(char const* fmt, ...) {
 /* C entry point for the D3D12 backend (rsx_d3d12_backend.c, UWP build), so its
  * step-by-step init log lands in ds_boot.log instead of a stdout copy. */
 static std::atomic<bool> g_runtimeLogReady{false};
+// Written only when an existing milestone is logged; telemetry never polls UI.
+static std::atomic<unsigned> g_bootMilestones{0};
 extern "C" void ds_boot_log_c(char const* fmt, ...) {
     char text[1024];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+    if (strstr(text, "[boot] PPU entry dispatch")) g_bootMilestones.fetch_or(1);
+    if (strstr(text, "[ppu] first RSX command buffer")) g_bootMilestones.fetch_or(2);
+    if (strstr(text, "[boot] first RSX flip")) g_bootMilestones.fetch_or(4);
+    if (strstr(text, "[boot] first lifted SPU workload dispatch")) g_bootMilestones.fetch_or(8);
     size_t n = strlen(text);
     while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = '\0';
     bootlog("%s", text);
@@ -1496,6 +1502,49 @@ DWORD WINAPI XboxShell::guest_thread_entry(void* self) {
     }
 }
 
+/* This worker owns no XboxShell pointer: teardown may time out without leaving
+ * it dereferencing a destroyed view. MemoryManager can block, so never invoke
+ * it from the CoreWindow/present thread. No affinity API is assumed available
+ * in AppContainer; the OS schedules this below-normal worker. */
+static DWORD WINAPI memory_telemetry_thread(void* stop_handle) {
+    HANDLE stop = static_cast<HANDLE>(stop_handle);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(apartment)) {
+        bootlog("[telemetry] MTA init failed hr=0x%08X", static_cast<unsigned>(apartment));
+        return 1;
+    }
+    unsigned samples = 0, threshold = 0;
+    uint64_t peak = 0;
+    for (;;) {
+        try {
+            uint64_t usage = winrt::Windows::System::MemoryManager::AppMemoryUsage();
+            uint64_t limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
+            if (usage > peak) peak = usage;
+            unsigned level = peak >= 4608ull * 1024 * 1024 ? 2 :
+                             peak >= 4096ull * 1024 * 1024 ? 1 : 0;
+            if (samples++ % 5 == 0 || level > threshold) {
+                bootlog("[telemetry] commit=%llu MiB peak=%llu MiB limit=%llu MiB SeriesS_ceiling=5120 MiB milestones=0x%X lifted_functions=%llu",
+                        static_cast<unsigned long long>(usage / (1024 * 1024)),
+                        static_cast<unsigned long long>(peak / (1024 * 1024)),
+                        static_cast<unsigned long long>(limit / (1024 * 1024)),
+                        g_bootMilestones.load(),
+                        static_cast<unsigned long long>(ds_boot_lifted_function_count()));
+                threshold = level;
+            }
+        } catch (winrt::hresult_error const& e) {
+            bootlog("[telemetry] memory query failed hr=0x%08X", static_cast<unsigned>(e.code().value));
+            break;
+        } catch (...) {
+            bootlog("[telemetry] memory query failed");
+            break;
+        }
+        if (WaitForSingleObject(stop, 2000) != WAIT_TIMEOUT) break;
+    }
+    CoUninitialize();
+    return 0;
+}
+
 void XboxShell::Run() {
     bootlog("ds_boot: Run");
     m_ui.SetDryRunMode(ds_boot_lifted_function_count() == 0);
@@ -1578,6 +1627,12 @@ void XboxShell::Run() {
                 }
                 m_firstFramePresented = true;
                 bootlog("ds_boot: Frame 1 presented; now loading preferences and scanning EBOOT roots");
+                m_telemetryStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (m_telemetryStop) {
+                    m_telemetryThread = CreateThread(nullptr, 0, memory_telemetry_thread, m_telemetryStop, 0, nullptr);
+                    if (!m_telemetryThread) { CloseHandle(m_telemetryStop); m_telemetryStop = nullptr; }
+                }
+                if (!m_telemetryThread) bootlog("[telemetry] worker start failed win32=%lu", (unsigned long)GetLastError());
                 load_persisted_preferences();
                 refresh_scan();
                 m_input.Reset(read_input(m_window));
@@ -1702,6 +1757,18 @@ void XboxShell::zero_rumble() {
 
 void XboxShell::Uninitialize() {
     bootlog("ds_boot: Uninitialize");
+    if (m_telemetryThread) {
+        SetEvent(m_telemetryStop);
+        if (WaitForSingleObject(m_telemetryThread, 2000) == WAIT_OBJECT_0) {
+            CloseHandle(m_telemetryStop);
+        } else {
+            // Keep the stop event alive for a worker blocked inside WinRT.
+            bootlog("[telemetry] worker still blocked during teardown");
+        }
+        CloseHandle(m_telemetryThread);
+        m_telemetryThread = nullptr;
+        m_telemetryStop = nullptr;
+    }
 
     uncache_gamepads();
     /* Revoke lifecycle callbacks before device teardown: a late Suspending
@@ -1818,6 +1885,7 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
         if (!mkdirs(d)) bootlog("ds_boot: could not create %s", d);
     }
 
+    def("DES_FPS", "30");
     def("PS3_TITLE", "Demon's Souls (ps3recomp)");
     def("GCM_NO_TITLE_RECYCLE", "1");
     def("PS3_NP_STRICT_OFFLINE", "1");

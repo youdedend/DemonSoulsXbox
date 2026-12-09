@@ -34,6 +34,17 @@ static int s_log_hot[5];   /* per-site caps (ps3_log_hot, NOTES fix 130) */
 #include "ps3emu/thread_name.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: a busy span per async SPU task */
 
+#ifdef PS3RECOMP_UWP
+/* Report the first actual registered dispatch, not just registration. */
+static void spu_report_first_lifted_dispatch(void) {
+    static volatile LONG logged = 0;
+    if (InterlockedCompareExchange(&logged, 1, 0) == 0)
+        ds_boot_log_c("[boot] first lifted SPU workload dispatch");
+}
+#else
+#define spu_report_first_lifted_dispatch() ((void)0)
+#endif
+
 static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t size,
                                      uint32_t owner_ea);   /* below */
 
@@ -340,6 +351,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
         "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
         (unsigned long long)fp, entry, args_ea, image_id);
 
+    spu_report_first_lifted_dispatch();
     spu_run_lifted_job_img(fn, ls, args_ea, image_id);
 
     free(ls);
@@ -1342,6 +1354,11 @@ static spu_async_job* spu_pool_park(spu_pool_worker* w)
 }
 static DWORD WINAPI spu_async_thread(LPVOID p) {
     ps3_thread_name("spu job");
+#ifdef PS3RECOMP_UWP
+    /* Keep pooled SPU workers below the UI and audio mixer. Applies to every
+     * job handed to this host thread, including reused pool threads. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
      * instead of killing the process silently with 0x80000001. */
@@ -1580,6 +1597,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      * lock, and it starved the guest threads competing for that lock badly
      * enough to change what the title does (see ps3_log.h). Milestones stay;
      * the per-job pair is verbose-only. */
+    spu_report_first_lifted_dispatch();
     int verbose = ps3_log_hot(&s_log_hot[3]);   /* fix 130: the pair, capped */
     if (verbose) {
         fprintf(stderr, "[spurs-job] dispatch HIT fp=0x%016llX image=%d job=0x%08X\n",
@@ -2116,6 +2134,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
         return 0;
     }
 
+    spu_report_first_lifted_dispatch();
     spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
     if (!j) { ds_boot_log_c("[boot] ERROR SPU async-job allocation failed"); return 0; }
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;

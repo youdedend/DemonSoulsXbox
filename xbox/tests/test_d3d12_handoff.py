@@ -37,6 +37,7 @@ constexpr unsigned FRAME_COUNT=2, WAIT_OBJECT_0=0, WAIT_TIMEOUT=258;
 #define HRESULT_FROM_WIN32(x) (-(HRESULT)(x))
 #define PS3RECOMP_UWP 1
 static HRESULT removal=0;
+static long InterlockedCompareExchange(volatile long* p,long exchange,long compare) { long old=*p; if(old==compare)*p=exchange; return old; }
 '''
 backend_mock = prefix + r'''
 static unsigned actual_index=0, presents=0, queries=0, shutdowns=0, inits=0, refs=1;
@@ -51,8 +52,8 @@ static UINT current(Swap*) { ++queries; return actual_index; }
 static void add(IUnknown*) { ++refs; } static void release(IUnknown*) { --refs; }
 static DV dv{reason}; static SV sv{current}; static WV wv{add,release};
 static Device device{&dv}; static Swap swap{&sv}; static IUnknown window{&wv};
-static struct { Device* device; Swap* swap_chain; UINT frame_index; UINT width,height; IUnknown* core_window; }
-    s_d3d{&device,&swap,0,1920,1080,&window};
+static struct { Device* device; Swap* swap_chain; UINT frame_index; UINT width,height; IUnknown* core_window; volatile long fence_device_lost; }
+    s_d3d{&device,&swap,0,1920,1080,&window,0};
 static void D3D_LOG(const char*,...) {}
 static void rsx_d3d12_backend_shutdown() { ++shutdowns; s_d3d.device=nullptr; s_d3d.core_window=nullptr; --refs; }
 static void rsx_d3d12_backend_set_core_window(IUnknown* w) { s_d3d.core_window=w; ++refs; }

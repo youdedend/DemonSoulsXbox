@@ -110,6 +110,12 @@ endif()
 # background thread. The desktop import libs (dbghelp/user32/gdi32/winmm) are
 # dropped; WindowsApp/xinputuap/xaudio2 come in through ps3recomp_runtime.
 option(PS3RECOMP_UWP "Build for UWP / Xbox Dev Mode (AppContainer shell)" OFF)
+if(PS3RECOMP_UWP)
+    set(_ds_net_extras_default OFF)
+else()
+    set(_ds_net_extras_default ON)
+endif()
+option(DS_ENABLE_NET_EXTRAS "Include desktop co-op and boss-rush extensions" ${_ds_net_extras_default})
 # MSVC Store CRT import libs (VC\Tools\MSVC\<ver>\lib\x64\store). Required for a
 # UWP build that must load on Xbox; see the PS3RECOMP_UWP link block below.
 set(PS3RECOMP_VC_STORE_LIBDIR "" CACHE PATH "MSVC Store CRT lib dir (lib/x64/store)")
@@ -241,16 +247,17 @@ set(DS_SOURCES
     ${DS_RUNNER}
     stubs.cpp
     ds_guest_setjmp.cpp   # fix 101: guest setjmp/longjmp through host setjmp/longjmp
-    ds_boss_rush.cpp   # boss rush mode: timer, splits, starting souls (DES_BOSS_RUSH)
-    ds_coop.cpp   # co-op step 1: summon between two copies through a key file (DES_COOP)
-    ds_coop_server.cpp   # co-op Host / Join: the host's built-in server, the guest's line to it
-    ds_upnp.cpp   # co-op Host / Join: ask the host's router to forward the co-op ports (UPnP IGD / NAT-PMP)
-    ds_joincode.cpp   # co-op join codes: the host's address as four words
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+if(DS_ENABLE_NET_EXTRAS)
+    list(APPEND DS_SOURCES ds_boss_rush.cpp ds_coop.cpp ds_coop_server.cpp ds_upnp.cpp ds_joincode.cpp)
+else()
+    # Some externally supplied PC lifts contain calls to these optional hooks.
+    list(APPEND DS_SOURCES ds_net_extras_stubs.cpp)
+endif()
 if(ANDROID)
     add_library(${PROJECT_NAME} SHARED "${CMAKE_CURRENT_SOURCE_DIR}/../android/android_main.cpp" ${DS_SOURCES})
     set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME main)

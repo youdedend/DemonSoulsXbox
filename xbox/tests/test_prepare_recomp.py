@@ -46,6 +46,39 @@ class PrepareTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     p.validate_sources(root / 'out')
 
+    def test_spu_detection_and_partial_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(p.validate_spu(root))
+            (root / 'spu').mkdir()
+            (root / 'spu/spu_workloads.c').write_text('registry')
+            with self.assertRaises(ValueError):
+                p.validate_spu(root)
+            (root / 'spu/image').mkdir()
+            (root / 'spu/image/spu_recomp.c').write_text('lifted')
+            self.assertEqual(p.validate_spu(root), root / 'spu')
+            (root / 'other/image').mkdir(parents=True)
+            (root / 'other/image/spu_recomp.c').write_text('lifted')
+            with self.assertRaises(ValueError):
+                p.validate_spu(root)
+
+    def test_private_archive_spu_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            envfile, out = Path(tmp) / 'env', Path(tmp) / 'output'
+            def download(url, dest):
+                with zipfile.ZipFile(dest, 'w') as z:
+                    z.writestr('ppu/ppu_recomp.h', 'header')
+                    z.writestr('ppu/table.c', 'const uint64_t function_table_count = 3;')
+                    z.writestr('spu/spu_workloads.c', 'registry')
+                    z.writestr('spu/image/spu_recomp.c', 'source')
+            with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'RECOMP_MODE': 'full',
+                    'RECOMP_ARCHIVE_URL': 'https://private', 'RUNNER_TEMP': tmp,
+                    'GITHUB_ENV': str(envfile), 'GITHUB_OUTPUT': str(out)}, clear=True), patch.object(p, 'download', download):
+                p.main()
+            self.assertIn('RECOMP_BUILD_KIND=full-static-ppu-spu', envfile.read_text())
+            self.assertIn('PORT_ENABLE_SPU=ON', envfile.read_text())
+            self.assertIn('kind=full-static-ppu-spu', out.read_text())
+
     def test_reject_links_and_oversize(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -88,7 +121,10 @@ class PrepareTests(unittest.TestCase):
             self.assertIn('RECOMP_BUILD_KIND=full', envfile.read_text())
             self.assertFalse((Path(tmp) / 'ds-private-recomp/input').exists())
 
-    def test_eboot_runs_real_lifter(self):
+    def test_eboot_with_spu_runs_both_pipelines(self):
+        self.test_eboot_runs_real_lifter(with_spu=True)
+
+    def test_eboot_runs_real_lifter(self, with_spu=False):
         # Synthetic PPC64 prologue/epilogue only, no copyrighted game data.
         with tempfile.TemporaryDirectory() as tmp:
             envfile = Path(tmp) / 'env'
@@ -111,12 +147,19 @@ class PrepareTests(unittest.TestCase):
                 elf[0x2150:0x2157] = b'cellFs\0'
                 struct.pack_into('>I', elf, 0x2170, 0x12345678)
                 struct.pack_into('>I', elf, 0x2180, 0x10020)
+                if with_spu:
+                    fixture_path = Path(__file__).resolve().parents[2] / 'ps3recomp/tools/test_spu_program_pipeline.py'
+                    fixture_spec = importlib.util.spec_from_file_location('spu_fixture', fixture_path)
+                    fixture = importlib.util.module_from_spec(fixture_spec)
+                    fixture_spec.loader.exec_module(fixture)
+                    elf.extend(fixture.elf())
                 dest.write_bytes(elf)
             with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'RECOMP_MODE': 'full',
                     'RECOMP_ARCHIVE_URL': '', 'RECOMP_EBOOT_URL': 'https://private',
                     'RUNNER_TEMP': tmp, 'GITHUB_ENV': str(envfile)}, clear=False), patch.object(p, 'download', download):
                 p.main()
-            self.assertIn('RECOMP_BUILD_KIND=full', envfile.read_text())
+            self.assertIn('RECOMP_BUILD_KIND=' + ('full-static-ppu-spu' if with_spu else 'full-static-ppu'), envfile.read_text())
+            self.assertIn('PORT_ENABLE_SPU=' + ('ON' if with_spu else 'OFF'), envfile.read_text())
             self.assertFalse((Path(tmp) / 'ds-private-recomp/input').exists())
             # Execute the real lifter output through its generated function table.
             # Synthetic fixture only: this is NOT evidence of a retail game boot.
