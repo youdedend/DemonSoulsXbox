@@ -504,7 +504,12 @@ jobs:
             # Generated code/compiler diagnostics can embed private guest data.
             rc=0
             cmake --build build --config Release -- -k 0 > build-output.log 2>&1 || rc=$?
-            if [ "$rc" -ne 0 ]; then echo '::error::Private full-recomp compilation failed (source diagnostics suppressed)'; fi
+            if [ "$rc" -ne 0 ]; then
+              # Publish only fixed numeric categories; never copy a diagnostic,
+              # path, symbol, guest string, or raw log into Actions annotations.
+              python xbox/summarize_private_build.py build-output.log
+              echo '::error::Private full-recomp compilation failed (source diagnostics suppressed)'
+            fi
             exit "$rc"
           else
             cmake --build build --config Release -- -k 0 2>&1 | tee build-output.log

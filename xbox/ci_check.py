@@ -635,7 +635,13 @@ _prepare = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_prepar
 print(_prepare.stdout, end="")
 if _prepare.returncode: print(_prepare.stderr)
 check(_prepare.returncode == 0, "private recomp input selection/archive safety tests pass")
+_summary_test = subprocess.run([sys.executable, os.path.join(XBOX, "tests/test_private_build_summary.py")],
+                               capture_output=True, text=True)
+if _summary_test.returncode: print(_summary_test.stderr)
+check(_summary_test.returncode == 0, "private build summary publishes fixed counts only")
 _workflow = read(os.path.join(ROOT, ".github", "workflows", "uwp-port.yml"))
+check("python xbox/summarize_private_build.py build-output.log" in _workflow,
+      "private build failures use redacted summary")
 check("scripts/check_xaudio2_import.py --symbols" in _workflow and
       "cellAudio.c.obj" in _workflow and "--imports $importFile" in _workflow,
       "Windows audit proves direct XAudio2Create COFF reference and final SDK PE import")
