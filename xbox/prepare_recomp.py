@@ -6,6 +6,7 @@ credentials). Private inputs live under RUNNER_TEMP, never the package tree.
 """
 import os
 import json
+import hashlib
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -18,6 +19,54 @@ import zipfile
 MAX_DOWNLOAD = 2 * 1024**3
 MAX_EXTRACT = 8 * 1024**3
 STAGE = "selection"
+
+# Exact public PC-port identities and offsets, from timboat/demons-souls-recomp
+# setup/region.py at 50e2e9afcb0e0219146a7e19fd2d0c149b75bd45.
+# Never apply a regional offset to an ELF that does not match byte-for-byte.
+PC_REGIONS = {
+    '90eaa5e9e48b4874292badc311ccea253e6a622ff188bfbdbe76e6f6821269d8':
+        (0x16bb5e4, [(0x176b480, 384, 'B1463A6F2DF960AC'), (0x176b600, 2064, 'BD46853E5ADE5098')]),
+    'ad67e0b852faa2b459a2344f80dbae21ce3c92263ebea67c643231c653e30ed3':
+        (0x16bd05c, [(0x176d580, 384, 'B1463A6F2DF960AC'), (0x176d700, 2064, 'BD46853E5ADE5098')]),
+    '9307f0c5b8e2079bfd9ae49a7f67ad95bebcc489f0326e663cb37d0bde6e4b43':
+        (0x16f4534, [(0x17a5d00, 384, 'B1463A6F2DF960AC'), (0x17a5e80, 2064, 'DE217DB1989C21EA')]),
+    '20ccff53aeb79d1ebc81e8cd9d42f6d23984619d4319702eb132437126ae2dc7':
+        (0x16f0a8c, [(0x17a1a80, 384, 'B1463A6F2DF960AC'), (0x17a1c00, 2064, 'DE217DB1989C21EA')]),
+    'f230f7d806b7f429e99eba80f3a323382e6515fcaf5a996d4bd0e72c8717be41':
+        (0x16bca1c, [(0x176ca00, 384, 'B1463A6F2DF960AC'), (0x176cb80, 2064, 'BD46853E5ADE5098')]),
+    'bb0f6b39b7e40d52de7ba95c8fedf82d81c3808906fc87b8e774234918f22146':
+        (0x16bc9a4, [(0x176c980, 384, 'B1463A6F2DF960AC'), (0x176cb00, 2064, 'BD46853E5ADE5098')]),
+}
+
+
+def pc_recipe(payload):
+    digest = hashlib.sha256()
+    with payload.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return PC_REGIONS.get(digest.hexdigest())
+
+
+def write_raw_spu_jobs(payload, jobs, output):
+    """Extract only reviewed, bounded jobs; verify every fingerprint first."""
+    staged = []
+    size = payload.stat().st_size
+    with payload.open('rb') as source:
+        for offset, length, expected in jobs:
+            if offset < 0 or length <= 0 or length > 256 * 1024 or offset + length > size:
+                raise ValueError('Reviewed SPURS job is outside input')
+            source.seek(offset)
+            raw = source.read(length)
+            fp = 1469598103934665603
+            for byte in raw:
+                fp = ((fp ^ byte) * 1099511628211) & 0xffffffffffffffff
+            if f'{fp:016X}' != expected:
+                raise ValueError('Reviewed SPURS job fingerprint mismatch')
+            staged.append((expected, raw))
+    output.mkdir(parents=True, exist_ok=False)
+    for fp, raw in staged:
+        (output / f'spujob_{fp}_{len(raw)}.bin').write_bytes(raw)
+
 
 
 def safe_name(name):
@@ -187,6 +236,13 @@ def main():
                     h = header.read(20)
                 if len(h) != 20 or h[:6] != b'\x7fELF\x02\x02' or h[18:20] != b'\x00\x15':
                     raise ValueError('EBOOT must be decrypted ELF64 BE PPC64')
+                # Match the PC port's text boundary only on a known exact ELF.
+                recipe = pc_recipe(payload)
+                lift_args = ['--code-end', hex(recipe[0]), '--chunks', '128'] if recipe else []
+                if recipe:
+                    print('Recognized tested PC-port ELF; using its text boundary and raw SPURS jobs')
+                else:
+                    print('Unknown ELF revision; no revision-specific PC offsets applied')
                 # Both analysis and lifting may contain guest strings: private log only.
                 analysis = work / 'analysis'
                 tools = repo / 'ps3recomp/tools'
@@ -202,7 +258,7 @@ def main():
                     subprocess.run([sys.executable, str(tools / 'ppu_lifter.py'),
                                     str(payload), '--functions', str(functions),
                                     '--hle-stubs', str(analysis / 'input.imports.json'),
-                                    '--output', str(output), '--jobs', '2'],
+                                    '--output', str(output), '--jobs', '2', *lift_args],
                                    check=True, stdout=log, stderr=subprocess.STDOUT)
                     spu_output = work / 'spu'
                     STAGE = 'SPU discovery and lifting'
@@ -211,6 +267,13 @@ def main():
                                     '--out', str(spu_output / 'spu_workloads.c'),
                                     '--constructor', '--merge-chunks'],
                                    check=True, stdout=log, stderr=subprocess.STDOUT)
+                    if recipe:
+                        STAGE = 'reviewed raw SPURS job lifting'
+                        jobs_dir = work / 'raw_spu_jobs'
+                        write_raw_spu_jobs(payload, recipe[1], jobs_dir)
+                        subprocess.run([sys.executable, str(repo / 'tools/lift_spurs_jobs.py'),
+                                        str(repo / 'ps3recomp'), str(jobs_dir), str(spu_output)],
+                                       check=True, stdout=log, stderr=subprocess.STDOUT)
             STAGE = "generated source validation"
             selected = validate_sources(output)
             if not archive_url:

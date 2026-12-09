@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """No-network tests for source selection and private archive safety."""
 import importlib.util
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -78,6 +79,16 @@ class PrepareTests(unittest.TestCase):
             self.assertIn('RECOMP_BUILD_KIND=full-static-ppu-spu', envfile.read_text())
             self.assertIn('PORT_ENABLE_SPU=ON', envfile.read_text())
             self.assertIn('kind=full-static-ppu-spu', out.read_text())
+
+    def test_raw_spu_job_validation_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = root / 'input'
+            payload.write_bytes(b'12345678')
+            for jobs in [[(0, 8, '0000000000000000')], [(4, 8, '0000000000000000')]]:
+                with self.subTest(jobs=jobs), self.assertRaises(ValueError):
+                    p.write_raw_spu_jobs(payload, jobs, root / 'out')
+                self.assertFalse((root / 'out').exists())
 
     def test_reject_links_and_oversize(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,7 +169,10 @@ class PrepareTests(unittest.TestCase):
     def test_eboot_with_spu_runs_both_pipelines(self):
         self.test_eboot_runs_real_lifter(with_spu=True)
 
-    def test_eboot_runs_real_lifter(self, with_spu=False):
+    def test_pc_recipe_lifts_reviewed_raw_jobs(self):
+        self.test_eboot_runs_real_lifter(with_spu=True, with_recipe=True)
+
+    def test_eboot_runs_real_lifter(self, with_spu=False, with_recipe=False):
         # Synthetic PPC64 prologue/epilogue only, no copyrighted game data.
         with tempfile.TemporaryDirectory() as tmp:
             envfile = Path(tmp) / 'env'
@@ -187,6 +201,17 @@ class PrepareTests(unittest.TestCase):
                     fixture = importlib.util.module_from_spec(fixture_spec)
                     fixture_spec.loader.exec_module(fixture)
                     elf.extend(fixture.elf())
+                if with_recipe:
+                    # Synthetic SPU il r3,7; bi r0, not a game asset.
+                    job = bytes.fromhex('40800383 35000000')
+                    offset = len(elf)
+                    elf.extend(job)
+                    fingerprint = 1469598103934665603
+                    for byte in job:
+                        fingerprint = ((fingerprint ^ byte) * 1099511628211) & 0xffffffffffffffff
+                    digest = hashlib.sha256(elf).hexdigest()
+                    p.PC_REGIONS[digest] = (0x10040, [(offset, len(job), f'{fingerprint:016X}')])
+                    self.addCleanup(p.PC_REGIONS.pop, digest, None)
                 dest.write_bytes(elf)
             with patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'RECOMP_MODE': 'full',
                     'RECOMP_ARCHIVE_URL': '', 'RECOMP_EBOOT_URL': 'https://private',
@@ -195,10 +220,13 @@ class PrepareTests(unittest.TestCase):
             self.assertIn('RECOMP_BUILD_KIND=' + ('full-static-ppu-spu' if with_spu else 'full-static-ppu'), envfile.read_text())
             self.assertIn('PORT_ENABLE_SPU=' + ('ON' if with_spu else 'OFF'), envfile.read_text())
             self.assertFalse((Path(tmp) / 'ds-private-recomp/input').exists())
+            if with_recipe:
+                self.assertTrue((Path(tmp) / 'ds-private-recomp/spu/jobmods_register.c').exists())
+                self.assertTrue(list((Path(tmp) / 'ds-private-recomp/spu').glob('job_*/spu_recomp.c')))
             # Execute the real lifter output through its generated function table.
             # Synthetic fixture only: this is NOT evidence of a retail game boot.
             compiler = shutil.which('c++')
-            if compiler:
+            if compiler and not with_recipe:
                 sources = Path(tmp) / 'ds-private-recomp/sources'
                 harness = sources / 'harness.cpp'
                 harness.write_text('''#include "ppu_recomp.h"
