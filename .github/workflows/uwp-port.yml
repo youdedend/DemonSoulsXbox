@@ -49,8 +49,25 @@ jobs:
           python3 ps3recomp/tools/test_loaded_image_memory.py
           python3 ps3recomp/tools/test_loader_memory_domain.py
           python3 ps3recomp/tools/test_user_memory_domain.py
+          cc -std=gnu17 -D_GNU_SOURCE -Werror=implicit-function-declaration -Ips3recomp/include -c ps3recomp/libs/video/rsx_live_draw.c -o /tmp/rsx-live-draw-posix.o
           python3 ps3recomp/tools/test_spu_program_pipeline.py
           git diff --check
+
+  host-boot-smoke:
+    if: "!startsWith(github.event.head_commit.message, 'DEBUG: build-log')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host audio and input dependency
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev ninja-build
+      - name: Build and run synthetic boot on the headless host
+        run: |
+          cmake -S ps3recomp -B build-smoke -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-smoke --target ps3recomp_boot_smoke --parallel 2
+          env -u GCM_BEGIN_AT_IO SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 90s ./build-smoke/ps3recomp_boot_smoke ./build-smoke/smoke/smoke.elf
 
   uwp-build:
     outputs:
@@ -62,7 +79,9 @@ jobs:
     if: "!startsWith(github.event.head_commit.message, 'DEBUG: build-log')"
 
     runs-on: windows-latest
-    timeout-minutes: 60
+    # A real full lift has substantially more C++ to compile than the stub;
+    # the previous 60-minute limit cancelled it before link/diagnostics.
+    timeout-minutes: 150
     permissions:
       contents: write
       issues: write
@@ -905,8 +924,8 @@ jobs:
   # release is a single rolling Pre-release, not a new version per commit.
   publish-rolling-prerelease:
     name: Publish rolling Xbox Pre-release
-    needs: [uwp-build, host-regressions]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.uwp-build.result == 'success' && needs.host-regressions.result == 'success'
+    needs: [uwp-build, host-regressions, host-boot-smoke]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.uwp-build.result == 'success' && needs.host-regressions.result == 'success' && needs.host-boot-smoke.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

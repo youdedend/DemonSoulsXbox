@@ -71,6 +71,22 @@ int main(int argc,char** argv) {
     uint32_t opd=ppu_load_elf(argv[1]);
     if(!opd)return 2;
     ppu_recomp_register();
+    // Exercise the real loader's scalar VM accessors on deliberately unaligned
+    // addresses, comparing raw bytes as well as round trips. This tests host
+    // implementation behavior, not whether a guest instruction permits it.
+    const uint32_t mem=0x30001;
+    vm_write16(mem, 0x1234);
+    check(vm_base[mem]==0x12 && vm_base[mem+1]==0x34 && vm_read16(mem)==0x1234,
+          "unaligned 16-bit big-endian access");
+    vm_write32(mem, 0x12345678);
+    check(vm_base[mem]==0x12 && vm_base[mem+1]==0x34 && vm_base[mem+2]==0x56 &&
+          vm_base[mem+3]==0x78 && vm_read32(mem)==0x12345678,
+          "unaligned 32-bit big-endian access");
+    vm_write64(mem, UINT64_C(0x0123456789ABCDEF));
+    const uint8_t expected_bytes[]={0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF};
+    check(!std::memcmp(vm_base+mem, expected_bytes, sizeof(expected_bytes)) &&
+          vm_read64(mem)==UINT64_C(0x0123456789ABCDEF),
+          "unaligned 64-bit big-endian access");
     vm_write32(0x40000000,0x61626364);
     vm_write32(0xD0100000,0x71727374);
     bool reject=std::strcmp(argv[2],"run")!=0;

@@ -113,6 +113,8 @@ void ps3_overlay_image(const void* rgba, int w, int h, float cx, float bottom, f
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#else
+#  include <time.h>
 #endif
 unsigned long long ps3_thread_cpu_us(void)
 {

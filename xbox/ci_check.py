@@ -739,7 +739,8 @@ check("--dumpbin $imports" in _wf,
       "workflow runs the dumpbin import gate (xbox_preflight_audit.py)")
 check("name: uwp-release" in _wf and "name: uwp-diagnostics" in _wf,
       "release artifact split from diagnostics")
-check("publish-rolling-prerelease:" in _wf and "needs: [uwp-build, host-regressions]" in _wf
+check("publish-rolling-prerelease:" in _wf and "needs: [uwp-build, host-regressions, host-boot-smoke]" in _wf
+      and "needs.host-boot-smoke.result == 'success'" in _wf
       and "if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch')" in _wf,
       "successful push builds publish through a dependent rolling-release job")
 check("ROLLING_TAG: xbox-rolling" in _wf and "prerelease: true" in _wf

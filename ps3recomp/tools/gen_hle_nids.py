@@ -32,11 +32,20 @@ DEF_RE = re.compile(
     re.M)
 
 
+# Host-only helpers are not PS3 firmware exports. The scanner cannot infer
+# preprocessor conditions, so including one would create a bogus guest NID and
+# an unresolved reference on platforms where the helper is not compiled.
+HOST_ONLY_HELPERS = {'cellAudioHardwareDryRun'}
+
+
 def scan(c_path):
-    txt = open(c_path, encoding="latin1").read()
+    with open(c_path, encoding="latin1") as source:
+        txt = source.read()
     out = []
     for m in DEF_RE.finditer(txt):
         name = m.group(1)
+        if name in HOST_ONLY_HELPERS:
+            continue
         out.append((compute_nid(name), name))
     return out
 

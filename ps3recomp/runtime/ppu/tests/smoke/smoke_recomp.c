@@ -124,6 +124,7 @@ extern unsigned int cellGcm_flip_request_count(void);
 
 /* cellGcm bring-up, the same numbers runtime/host/host_posix.c uses. */
 #define SMOKE_IO_ADDR       0x00100000u
+#define SMOKE_FIFO_OFFSET   0x00001000u /* libgcm reserves the first 4 KiB */
 #define SMOKE_IO_SIZE       0x00200000u
 #define SMOKE_CMD_SIZE      0x00010000u
 #define SMOKE_CLEAR_ARGB    0xFF204060u
@@ -265,9 +266,9 @@ static uint32_t g_fifo_len;
 
 static void smoke_emit(uint32_t method, uint32_t data)
 {
-    vm_write32(SMOKE_IO_ADDR + g_fifo_len, (1u << 18) | (((method >> 2) & 0x7FFu) << 2));
+    vm_write32(SMOKE_IO_ADDR + SMOKE_FIFO_OFFSET + g_fifo_len, (1u << 18) | (((method >> 2) & 0x7FFu) << 2));
     g_fifo_len += 4;
-    vm_write32(SMOKE_IO_ADDR + g_fifo_len, data);
+    vm_write32(SMOKE_IO_ADDR + SMOKE_FIFO_OFFSET + g_fifo_len, data);
     g_fifo_len += 4;
 }
 
@@ -486,8 +487,8 @@ void func_00010000(ppu_context* ctx)
     smoke_check((int32_t)ctx->gpr[3] == 0, "_cellGcmInitBody returned an error");
     gcm_ctx = vm_read32(SMOKE_SC_GCMCTX);
     smoke_check(gcm_ctx != 0, "_cellGcmInitBody left the context pointer null");
-    smoke_check(vm_read32(gcm_ctx + 0) == SMOKE_IO_ADDR,
-                "the GCM context does not begin at the IO address");
+    smoke_check(vm_read32(gcm_ctx + 0) == SMOKE_IO_ADDR + SMOKE_FIFO_OFFSET,
+                "the GCM context does not begin after the reserved IO page");
     smoke_mark(ctx, SMOKE_STEP_HLE);
 
     /* A guest thread. The entry is an OPD address, which the runtime's thread
@@ -547,7 +548,7 @@ void func_00010000(ppu_context* ctx)
 
         smoke_emit(NV4097_SET_COLOR_CLEAR_VALUE, SMOKE_CLEAR_ARGB);
         smoke_emit(NV4097_CLEAR_SURFACE,         0xF0u);
-        vm_write32(ctrl + 0, g_fifo_len);        /* put: the RSX chases this */
+        vm_write32(ctrl + 0, SMOKE_FIFO_OFFSET + g_fifo_len); /* put is an IO offset */
 
         ctx->gpr[3] = 0;                         /* buffer id */
         func_00010500(ctx); DRAIN_TRAMPOLINE(ctx);
@@ -571,10 +572,10 @@ void func_00010000(ppu_context* ctx)
     {
         int waited;
         for (waited = 0; waited < 2000; waited++) {
-            if (vm_read32(ctrl + 4) == g_fifo_len) break;
+            if (vm_read32(ctrl + 4) == SMOKE_FIFO_OFFSET + g_fifo_len) break;
             smoke_usleep(ctx, 1000);
         }
-        smoke_check(vm_read32(ctrl + 4) == g_fifo_len,
+        smoke_check(vm_read32(ctrl + 4) == SMOKE_FIFO_OFFSET + g_fifo_len,
                     "the RSX never drained the guest's command stream (get != put)");
     }
 
