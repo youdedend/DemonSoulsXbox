@@ -141,8 +141,10 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dst -Force
           Remove-Item $zip -Force
           if (-not (Test-Path "$dst\build\native\cppwinrt.exe")) {
-            Write-Host "unpacked top level:"; Get-ChildItem $dst | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.Name)" }
-            throw "cppwinrt.exe not found after unpack"
+            $exe = Get-ChildItem $dst -Recurse -File -Filter cppwinrt.exe | Select-Object -First 1
+            if (-not $exe) { throw 'cppwinrt.exe not found in pinned NuGet package' }
+            New-Item -ItemType Directory -Path "$dst\build\native" -Force | Out-Null
+            Copy-Item $exe.FullName "$dst\build\native\cppwinrt.exe" -Force
           }
           Write-Host "cppwinrt: $dst\build\native\cppwinrt.exe"
           echo "CPPWINRT_ROOT=$dst" >> $env:GITHUB_ENV
