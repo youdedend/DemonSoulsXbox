@@ -42,6 +42,13 @@ jobs:
           python3 scripts/xbox_preflight_audit.py --root . --manifest xbox/Package.appxmanifest --scorecard
           python3 xbox/ci_check.py
           python3 -m unittest discover -s xbox/tests -p "test_*.py"
+          python3 ps3recomp/tools/test_ppu_lift.py
+          python3 ps3recomp/tools/test_ppu_branches.py
+          python3 ps3recomp/tools/test_ppu_vmx_lanes.py
+          python3 ps3recomp/tools/test_ppu_entry_arguments.py
+          python3 ps3recomp/tools/test_loaded_image_memory.py
+          python3 ps3recomp/tools/test_loader_memory_domain.py
+          python3 ps3recomp/tools/test_user_memory_domain.py
           python3 ps3recomp/tools/test_spu_program_pipeline.py
           git diff --check
 

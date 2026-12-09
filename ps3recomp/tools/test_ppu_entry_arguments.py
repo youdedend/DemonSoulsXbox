@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def image(overlap_stack=False):
     # Entry OPD + a PT_LOAD sentinel exactly where the old argv scratch lived.
-    loads = [(0x10000, struct.pack('>II', 0x10000, 0x10000), 0x1000),
+    loads = [(0x10000, struct.pack('>II', 0x10000, 0x12340), 0x1000),
              (0xB00000, b'QRST' * 64, 0x1000)]
     if overlap_stack:
         # A sparse image with a BSS-only segment covering the entry stack top.

@@ -11,6 +11,9 @@ uint8_t* vm_base;
 // Any attempt to use those subsystems is a test failure, not a success stub.
 uint32_t ppu_hle_inject_base=0x20000000;
 int spu_coh_is_reserved(uint32_t) { return 0; }
+// PPU writes notify SPU coherency even in this SPU-free fixture. There are no
+// reservations to invalidate, so the notification is deliberately a no-op.
+void spu_coh_notify_write_ppu(uint32_t) {}
 void spu_coh_notify_write(uint32_t) { std::abort(); }
 void spu_lockline_lock(void) { std::abort(); }
 void spu_lockline_unlock(void) { std::abort(); }
@@ -36,6 +39,7 @@ static void check(bool ok, const char* what) {
 }
 static void entry(ppu_context* ctx) {
     ++called;
+    check(ctx->gpr[2]==0x12340, "entry TOC from OPD was not placed in r2");
     check(vm_read32(0x00B00000)==0x51525354,"entry arguments overwrote PT_LOAD sentinel at old scratch address");
     uint32_t argc=ctx->gpr[3],argv=ctx->gpr[4],envp=ctx->gpr[5];
     check(argv >= ctx->gpr[1]+0x80 && argv < 0xD0100000u,
