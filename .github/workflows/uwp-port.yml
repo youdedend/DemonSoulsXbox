@@ -396,7 +396,7 @@ jobs:
       - name: Enforce private storage for full recomp
         uses: actions/github-script@v7
         env:
-          RECOMP_MODE: ${{ inputs.recomp_mode || 'auto' }}
+          RECOMP_MODE: ${{ (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: private full build')) && 'full' || inputs.recomp_mode || 'auto' }}
           HAS_ARCHIVE: ${{ secrets.RECOMP_ARCHIVE_URL != '' }}
           HAS_EBOOT: ${{ secrets.RECOMP_EBOOT_URL != '' }}
           RECOMP_SOURCE: ${{ inputs.recomp_source || 'url' }}
@@ -415,10 +415,10 @@ jobs:
         id: recomp
         shell: pwsh
         env:
-          RECOMP_MODE: ${{ inputs.recomp_mode || 'auto' }}
+          RECOMP_MODE: ${{ (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: private full build')) && 'full' || inputs.recomp_mode || 'auto' }}
           RECOMP_ARCHIVE_URL: ${{ secrets.RECOMP_ARCHIVE_URL }}
           RECOMP_EBOOT_URL: ${{ secrets.RECOMP_EBOOT_URL }}
-          RECOMP_PRIVATE_RELEASE: ${{ inputs.recomp_source == 'private-release' && '1' || '0' }}
+          RECOMP_PRIVATE_RELEASE: ${{ ((github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: private full build')) || inputs.recomp_source == 'private-release') && '1' || '0' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python xbox/prepare_recomp.py

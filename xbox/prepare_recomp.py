@@ -17,6 +17,7 @@ import zipfile
 
 MAX_DOWNLOAD = 2 * 1024**3
 MAX_EXTRACT = 8 * 1024**3
+STAGE = "selection"
 
 
 def safe_name(name):
@@ -147,6 +148,7 @@ def validate_spu(root):
 
 
 def main():
+    global STAGE
     repo = Path(__file__).resolve().parents[1]
     mode = os.environ.get('RECOMP_MODE', 'auto') or 'auto'
     if mode not in ('auto', 'stub', 'full'):
@@ -171,10 +173,12 @@ def main():
         output = work / 'sources'
         payload = work / 'input'
         try:
+            STAGE = "private input download"
             if release_input:
                 download_private_release(payload, work)
             else:
                 download(archive_url or eboot_url, payload)
+            STAGE = "input validation"
             if archive_url:
                 unpack(payload, output)
             else:
@@ -187,23 +191,27 @@ def main():
                 analysis = work / 'analysis'
                 tools = repo / 'ps3recomp/tools'
                 with (work / 'lifter-private.log').open('wb') as log:
+                    STAGE = 'PPU analysis'
                     subprocess.run([sys.executable, str(tools / 'ppu_loader.py'),
                                     str(payload), '--output', str(analysis)],
                                    check=True, stdout=log, stderr=subprocess.STDOUT)
                     functions = analysis / 'input.functions.json'
                     if not json.loads(functions.read_text()):
                         raise ValueError('No OPD function analysis; supply a validated lifted archive instead')
+                    STAGE = 'PPU lifting'
                     subprocess.run([sys.executable, str(tools / 'ppu_lifter.py'),
                                     str(payload), '--functions', str(functions),
                                     '--hle-stubs', str(analysis / 'input.imports.json'),
                                     '--output', str(output), '--jobs', '2'],
                                    check=True, stdout=log, stderr=subprocess.STDOUT)
                     spu_output = work / 'spu'
+                    STAGE = 'SPU discovery and lifting'
                     subprocess.run([sys.executable, str(tools / 'build_spu_workloads.py'),
                                     '--input', str(payload), '--lifted', str(spu_output),
                                     '--out', str(spu_output / 'spu_workloads.c'),
                                     '--constructor', '--merge-chunks'],
                                    check=True, stdout=log, stderr=subprocess.STDOUT)
+            STAGE = "generated source validation"
             selected = validate_sources(output)
             if not archive_url:
                 inventory = json.loads((work / 'spu/inventory.json').read_text())
@@ -234,5 +242,5 @@ if __name__ == '__main__':
     try:
         main()
     except Exception:
-        print('::error::Recomp input preparation failed. Check secret, format and nonempty PPU output; private details suppressed.')
+        print(f'::error::Recomp input preparation failed at {STAGE}; private details suppressed.')
         sys.exit(1)
