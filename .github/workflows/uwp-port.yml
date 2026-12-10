@@ -457,14 +457,32 @@ jobs:
       - name: Install sccache (direct download, rule 23)
         shell: pwsh
         run: |
-          $ver = '0.21.0'
-          $zip = Join-Path $env:RUNNER_TEMP 'sccache.zip'
-          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v$ver/sccache-v$ver-x86_64-pc-windows-msvc.zip" -OutFile $zip
-          $bin = Join-Path $env:RUNNER_TEMP 'sccache-bin'
-          Expand-Archive $zip -DestinationPath $bin -Force
-          Add-Content -Path $env:GITHUB_PATH -Value $bin
-          Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=$(Join-Path $env:RUNNER_TEMP 'sccache-cache')"
-          & (Join-Path $bin 'sccache.exe') --version
+          $ErrorActionPreference = 'Stop'
+          try {
+            $ver = '0.21.0'
+            $url = "https://github.com/mozilla/sccache/releases/download/v$ver/sccache-v$ver-x86_64-pc-windows-msvc.zip"
+            $zip = "$env:RUNNER_TEMP\sccache.zip"
+            # curl.exe is this workflow's proven downloader (LLVM step). The
+            # IWR-based variant failed inside its step in run 48582571015 with
+            # no recoverable detail, so use the proven path + staged try/catch
+            # so any residual failure reports its exact stage as an annotation.
+            & curl.exe -fsSL --retry 3 --retry-delay 5 -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "download failed (curl exit $LASTEXITCODE)" }
+            $bin = "$env:RUNNER_TEMP\sccache-bin"
+            Expand-Archive -LiteralPath $zip -DestinationPath $bin -Force
+            $exe = Join-Path $bin 'sccache.exe'
+            if (-not (Test-Path -LiteralPath $exe)) { throw "sccache.exe missing after extract" }
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw "sccache --version failed (exit $LASTEXITCODE)" }
+            Add-Content -Path $env:GITHUB_PATH -Value $bin
+            $cacheDir = "$env:RUNNER_TEMP\sccache-cache"
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=$cacheDir"
+            Write-Host "sccache ready; SCCACHE_DIR=$cacheDir"
+          } catch {
+            Write-Host "::error::sccache install failed: $($_.Exception.Message)"
+            exit 1
+          }
+          exit 0
 
       - name: Restore sccache compiler cache (rule 23)
         uses: actions/cache@v4
