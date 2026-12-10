@@ -264,6 +264,10 @@ traceable:
 - **Gates:** gen_hle_nids emits both `ps3_hle_register(0x73E06F91u, …)` and
   `(0x039D70B7u, …)` (83 handlers); gcc `-fsyntax-only` OK (no new warnings);
   `xbox/ci_check.py` OK; preflight 0 issues; pytest 30+16 green.
+- **CI green:** run `48632514177` (commit `a437d1c`) all 4 jobs success,
+  uwp-build 20 m 22 s (warm sccache again); `DemonSoulsXbox.msix`
+  **94,556,367 B** (release body: Commit `a437d1c`, run 48632514177) —
+  install this package.
 
 ## 6. Hardware Test Log
 
