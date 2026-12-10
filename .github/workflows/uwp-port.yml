@@ -861,7 +861,11 @@ jobs:
           if-no-files-found: ignore
 
       - name: Surface build errors (if failed)
-        if: failure() && (env.RECOMP_BUILD_KIND == 'hardware-dry-run' || env.RECOMP_BUILD_KIND == '')
+        # Full builds included by owner decision (2026-12-10): the repo is
+        # private and "Enforce private storage for full recomp" guarantees
+        # owner-only runs, so the auto-issue may quote the raw failing lines
+        # for full recomp too. The counts-only annotations are unchanged.
+        if: failure()
         uses: actions/github-script@v7
         with:
           script: |
