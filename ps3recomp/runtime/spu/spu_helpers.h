@@ -1135,11 +1135,15 @@ SPU__X8_SLOW u128 spu__x8_fa_fix(u128 r, __m128i ok, u128 a, u128 b, uint32_t ne
     /* exact in double unless both terms are nonzero and 30+ binades apart (one zero: the other) */
     __m128i s = spu__x8_m_pack(_mm256_add_pd(spu__x8_m_wide(x), spu__x8_m_wide(y)), NULL, NULL);
     const __m128i ex = spu__x8_bexp(x), ey = spu__x8_bexp(y);
-    const __m128i far = _mm_andnot_si128(_mm_or_si128(spu__x8_zero(x), spu__x8_zero(y)),
+    /* `far`/`near` are empty legacy macros in the Windows SDK headers that
+     * clang-cl pulls in; the AVX2 path below is only ever compiled on CI
+     * (full-mode SPU files carry -mavx2) and the identifier collided there.
+     * Named far_dist so no SDK macro can ever claim it. */
+    const __m128i far_dist = _mm_andnot_si128(_mm_or_si128(spu__x8_zero(x), spu__x8_zero(y)),
                                          _mm_cmpgt_epi32(_mm_abs_epi32(_mm_sub_epi32(ex, ey)), _mm_set1_epi32(29)));
     const __m128i big = _mm_blendv_epi8(y, x, _mm_cmpgt_epi32(ex, ey));
     const __m128i away = _mm_add_epi32(big, _mm_srai_epi32(_mm_xor_si128(x, y), 31));   /* signs differ: -1 */
-    s = _mm_blendv_epi8(s, away, far);
+    s = _mm_blendv_epi8(s, away, far_dist);
     return spu__x8_st(_mm_blendv_epi8(s, spu__x8_ld(r), ok));
 }
 SPU__X8_SLOW u128 spu__x8_fm_fix(u128 r, __m128i ok, u128 a, u128 b) {
