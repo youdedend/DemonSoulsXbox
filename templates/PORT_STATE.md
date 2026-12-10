@@ -165,6 +165,39 @@ traceable:
   (desktop-side paths; console swapchain desc shows `flags=0x0`). Not suppressed — revisit if
   the UWP present path ever sets tearing.
 
+### 5.4 First full-game boot (2026-12-10): PPU dispatch live; one missing HLE NID
+
+- Installed `xbox-rolling` msix (93,022,362 B rebuild) on the Series S with the EBOOT
+  already at `D:\DevelopmentFiles\apps\Demon's Souls (USA)\PS3_GAME\USRDIR`:
+  `static PPU execution selected lifted_functions=94017` → ELF loaded (2 PT_LOAD,
+  entry 0x01916138) → HLE init → `[ppu] executing entry OPD=0x01916138` → real
+  syscalls, cellSysmodule/cellGcm/SPURS tasksets + threads running. The full static
+  recomp path works end to end.
+- **Stop (the reported "crash"):** `[ppu] FATAL unimplemented NID=0xA121A224
+  lr=0x00A314C4 tid=4; stopping (exit 4)` — fail-closed HLE dispatch, not a native
+  crash. NID = `cellSpursTaskAttributeSetExitCodeContainer` (compute_nid verified
+  = 0xA121A224), called right after `_TaskAttributeInitialize` on the HighGraphics
+  thread (runtime log).
+- **Fix:** setter added in `libs/spurs/cellSpurs.c` (+ header decl): 2-arg
+  (attr, 128-byte container); validation order null 0x80410911 → alignment
+  0x80410910 → backing 0x8041090D → revision≠1 0x80410902; stores container EA
+  as guest BE64 at attr+0x40. Semantics adopted from upstream ps3recomp exit-code
+  work (sp00nznet/ps3recomp#283 lineage, tekulvw draft PR #3). gen_hle_nids emits
+  `ps3_hle_register(0xA121A224u, …)` (verified locally); gcc -fsyntax-only,
+  ci_check, preflight 19/19, pytest 30/30 green.
+- **Known-next (deliberately NOT stubbed — fail-closed stays the oracle):**
+  `cellSpursTaskExitCodeGet` (0x13AE18F3) / `TryGet` (0xE717AC73) and container
+  binding inside `CreateTaskWithAttribute` (upstream draft PR #3 — needs
+  ppu_ldarx/ppu_stdcx helpers this vendor lacks). If the game imports them next,
+  the FATAL line names them; adopt upstream then.
+- **Build speed (skill CI rule 23):** sccache 0.21.0 installed by direct download,
+  `SCCACHE_DIR` persisted via `actions/cache@v4` (cross-branch restore key),
+  `CMAKE_*_COMPILER_LAUNCHER=sccache`, `/Z7` (never `/Zi`) + linker `/DEBUG`
+  (rule 26 — PDBs for .dmp symbolication, task 3a). Expectation: the run carrying
+  this change still pays ~1 h (cold cache); every later full build should collapse
+  to unchanged-TU cache hits + link/pack. A `sccache --show-stats` step records
+  hit-rate evidence each run.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`
@@ -313,10 +346,14 @@ can extract the faulting stack offline); the contents of `ds_boot.log` and
    (CI `48472256954`, head `d9694fb`; deploy attempted from the sandbox and blocked
    — evidence in §8's execution-status note); waiting on a console-side run.**
 2. **Run the intake:** `python3 scripts/xbox_port_intake.py` → paste checklist into §1.
-3. **Install the full-static-ppu package on the console:** the package EXISTS (CI
-   `48492075468`, head `7ea3bef`; `xbox-rolling` → `DemonSoulsXbox.msix` 93,022,353 B +
-   `.cer`) — download it from the rolling release, install with the matching ELF
-   (`google_drive/EBOOT.elf`, sha256 `90eaa5e9…` = `PC_REGIONS[0]`), verify
-   `[boot] PPU entry dispatch OPD=…` milestones on console (§3 B3/B4 then become testable).
+3. **Re-install the fixed full package and push past the first stop:** the first
+   install (93,022,362 B) proved the full path — `lifted_functions=94017`, PPU
+   dispatch `OPD=0x01916138`, cellGcm + SPURS tasksets live — then stopped
+   fail-closed at missing NID `0xA121A224`
+   (`cellSpursTaskAttributeSetExitCodeContainer`, §5.4), now fixed in
+   `libs/spurs/cellSpurs.c`. Once the `ci-private-full-build:` run is green:
+   download the new `xbox-rolling` msix, install over the old one (EBOOT already
+   in place on console), and re-test. Capture `ds_boot.log` + `ds_runtime.log`
+   again — the next FATAL (if any) names the following missing NID.
 4. **Clear the ALLOW_TEARING advisories** with `// xbox-audit-ignore` (desktop-only justification)
    or guards, once the UWP present path is confirmed tearing-free on hardware.

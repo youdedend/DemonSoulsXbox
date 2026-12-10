@@ -450,6 +450,30 @@ jobs:
           python xbox/prepare_recomp.py
           if ($LASTEXITCODE -ne 0) { throw 'Recomp input preparation failed' }
 
+      # Skill rule 23 (build-iteration / CI playbook): direct sccache download
+      # (third-party cache actions are org-blocked), SCCACHE_DIR persisted via
+      # actions/cache@v4 with a cross-branch restore key, so a full recomp run
+      # reuses every unchanged TU instead of re-paying the ~1 h compile.
+      - name: Install sccache (direct download, rule 23)
+        shell: pwsh
+        run: |
+          $ver = '0.21.0'
+          $zip = Join-Path $env:RUNNER_TEMP 'sccache.zip'
+          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v$ver/sccache-v$ver-x86_64-pc-windows-msvc.zip" -OutFile $zip
+          $bin = Join-Path $env:RUNNER_TEMP 'sccache-bin'
+          Expand-Archive $zip -DestinationPath $bin -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=$(Join-Path $env:RUNNER_TEMP 'sccache-cache')"
+          & (Join-Path $bin 'sccache.exe') --version
+
+      - name: Restore sccache compiler cache (rule 23)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache-cache
+          key: sccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ runner.os }}-
+
       - name: Configure CMake (WindowsStore / clang-cl)
         shell: pwsh
         run: |
@@ -483,7 +507,15 @@ jobs:
             '-DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib',
             '-DCMAKE_CXX_STANDARD_LIBRARIES=WindowsApp.lib',
             "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT",
-            '-DCMAKE_BUILD_TYPE=Release'
+            '-DCMAKE_BUILD_TYPE=Release',
+            # Skill rule 23/26: sccache launchers + /Z7 (NEVER /Zi -- /Zi makes
+            # sccache miss every TU) and linker /DEBUG, which keeps Release
+            # optimization while emitting PDBs for .dmp symbolication (task 3a).
+            '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /Z7',
+            '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /DNDEBUG /Z7',
+            '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=/DEBUG'
           )
           if ($env:RECOMP_BUILD_KIND -eq 'hardware-dry-run') {
             & cmake @cmakeArgs
@@ -518,6 +550,10 @@ jobs:
             cmake --build build --config Release -- -k 0 2>&1 | tee build-output.log
             exit ${PIPESTATUS[0]}
           fi
+
+      - name: Show sccache stats (hit-rate evidence for the timing discipline)
+        shell: bash
+        run: sccache --show-stats || true
 
       - name: Verify executable
         shell: pwsh

@@ -1421,6 +1421,30 @@ s32 cellSpursTaskExitCodeInitialize(CellSpursTaskExitCode* exitCode)
     return CELL_OK;
 }
 
+/* NID 0xA121A224. Called by the guest immediately after the task-attribute
+ * initializer (Demon's Souls HighGraphics thread, lr=0x00A314C4 -- the FATAL
+ * that stopped the first full boot). Keep the legacy initializer's host
+ * revision/context representation coherent; only the reserved exit-container
+ * field at +0x40 is guest BE64, consumed the same way by
+ * CreateTaskWithAttribute. Semantics adopted from the upstream ps3recomp
+ * exit-code work (sp00nznet/ps3recomp#283 lineage, tekulvw draft PR #3):
+ * null -> 0x80410911, alignment (attr 8, container 128) -> 0x80410910,
+ * backing -> 0x8041090D, revision != 1 -> 0x80410902, in that order. */
+s32 cellSpursTaskAttributeSetExitCodeContainer(CellSpursTaskAttribute* attr,
+                                               CellSpursTaskExitCode* exitCode)
+{
+    u32 attr_ea = (u32)(uintptr_t)attr;
+    u32 container_ea = (u32)(uintptr_t)exitCode;
+    if (!attr_ea || !container_ea) return (s32)0x80410911u;
+    if ((attr_ea & 7u) || (container_ea & 127u)) return (s32)0x80410910u;
+    if (!spurs_guest_range_valid(attr_ea, sizeof(*attr))) return (s32)0x8041090Du;
+    const CellSpursTaskAttribute* attr_h = GUEST_PTR(attr, const CellSpursTaskAttribute*);
+    if (attr_h->revision != 1u) return (s32)0x80410902u;
+    if (!spurs_guest_range_valid(container_ea, 128u)) return (s32)0x8041090Du;
+    vm_write64(attr_ea + 0x40u, (u64)container_ea);
+    return CELL_OK;
+}
+
 /* =========================================================================
  * Workload
  * =====================================================================*/
