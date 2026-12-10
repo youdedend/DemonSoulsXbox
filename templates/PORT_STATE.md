@@ -228,9 +228,11 @@ installs occur inside `wWinMain` before `int rc = 0;`; `xbox/ci_check.py` PASS
 >   (6,396,387 B) was created `2026-12-10T04:36:49Z` inside the *docs* run
 >   `48472233535` publish window (04:36:40–04:36:53), i.e. from `3eb6aef` —
 >   **without** the handler fix; the fix build's own publish had run earlier
->   (04:34:14–04:34:32). The release asset is refreshed by the next push's
->   publish job (every push to this branch re-publishes `xbox-rolling`), which
->   supersedes it with a tree containing `d9694fb`.
+>   (04:34:14–04:34:32). **Resolved:** run `48475196942` (head `48b5a7d`,
+>   `d9694fb` is an ancestor; tree contains `boot_terminate_handler`) published
+>   04:58:03–04:58:14 → asset refreshed to `DemonSoulsXbox.msix` 6,396,463 B
+>   (`created_at 04:58:11`, inside that window). Every push to this branch
+>   re-publishes `xbox-rolling` the same way.
 
 
 The app's own log cannot settle whether the process also crashed (user, 2026-12-10).
