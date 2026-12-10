@@ -53,11 +53,11 @@
 | A7 stable .pfx + auto-version | ☑ | audit PASS (committed pfx + run_number) |
 | B1 leaf-first CreateDirectories | ☑ | audit PASS (`make_dirs_leaf_first`) |
 | B2 W^X helper (WAIVED: no JIT) | ☑ | static recomp — no executable guest pages; scorecard PASS |
-| B3 5,120 MiB clamp (WAIVED for dry-run; NEEDED for full build) | ☐ | guest RAM is 512 MiB class — clamp not yet exercised; verify when full build runs |
+| B3 5,120 MiB clamp (WAIVED for dry-run; NEEDED for full build) | ☐ | guest RAM is 512 MiB class — clamp not yet exercised; the full build now exists (`48492075468`) so the console exercise is finally possible |
 | B4 renderer guard set (D3D12 G-guard) | ☐ | console shows no `GetCachedBlob`/`CreatePipelineLibrary`/reserved-resource use, but only dry-run frames have run; full-game GPU load unverified |
 | B5 zero I/O under mutexes | ☑ | audit + bootlog flushes under `g_log_mutex` are bounded writes |
 | B6 D:\DevelopmentFiles + USB scan | ☑ | console log: scan found EBOOT.elf under `D:\DevelopmentFiles\...` (244 folders) |
-| C1–C4 CI first-try-green items | ☐ | **CI red**: private full-build jobs failing (issues #40–#42, latest run 48261412971) |
+| C1–C4 CI first-try-green items | ☑ | full build GREEN 2026-12-10: run `48492075468` (head `7ea3bef`) — dry-run green since `48466791810`, private full recomp green after the `far`-macro fix (issues #40–#43 still open: the sandbox token lacks issues-write — close them manually or reconnect GitHub) |
 
 Full machine scorecard: `python3 scripts/xbox_preflight_audit.py --root . --scorecard` →
 **19/19 PASS, 0 issues** (2026-12-10, playbook `9f7ecff` synced).
@@ -136,11 +136,24 @@ traceable:
 - **CI run `48466791810` on this branch: success (8m49s)** — the fix compiles and
   packages green (the #40–42 red runs are the separate private full-build jobs).
 
-### 5.2 CI private full build is red — no gameplay package exists yet
+### 5.2 CI private full build: GREEN since 2026-12-10 (root cause = `far` macro)
 
-- Issues #40–#42 open; latest run `48261412971` (8eacb2d) failure after 1 h 10 m.
-- Until a `full-static-ppu` package is green and installed **with the matching ELF**,
-  the console can only ever dry-run (see 5.1.1). Track in §7 step 3.
+- **History:** runs `48253939748`/`48261412971`/`48482644068` failed at `Build (compile + link)`
+  with 14 FAILED commands = every SPU `spu_recomp.c` (issues #40–#43; raw lines in #43).
+- **Root cause:** `spu_helpers.h`'s AVX2-gated `spu__x8_fa_fix` used a local named `far`;
+  full-mode SPU files carry `-mavx2` (project/CMakeLists `DS_SPU_OPTS`) so that region
+  parses, and `far` is an empty legacy macro in the Windows SDK headers clang-cl uses
+  (errors landed exactly at the `far` tokens: `expected identifier or '('` @1138:23,
+  `expected expression` @1142:37). Dry-run never parses it — the runtime target carries
+  only `-msse4.1`.
+- **Fix:** `7ea3bef` renamed the local to `far_dist` (two tokens, no behavior change).
+- **Verified:** run `48492075468` (head `7ea3bef`) — all 4 jobs green including Build,
+  Package, Sign, gates, and Publish. Issues #40–#43 remain open — the sandbox `GH_TOKEN`
+  can read but not write issues (`Resource not accessible by integration`); close them
+  manually or reconnect GitHub with issues scope.
+- **Artifact:** `xbox-rolling` release → `DemonSoulsXbox.msix` **93,022,353 B** + `.cer`
+  (first full-static package ever produced). Console install **with the matching ELF** still
+  pending — that is §9 step 3 and unlocks §3 B3/B4.
 
 ### 5.3 Advisory audit warnings (accepted for now)
 
@@ -294,8 +307,10 @@ can extract the faulting stack offline); the contents of `ds_boot.log` and
    (CI `48472256954`, head `d9694fb`; deploy attempted from the sandbox and blocked
    — evidence in §8's execution-status note); waiting on a console-side run.**
 2. **Run the intake:** `python3 scripts/xbox_port_intake.py` → paste checklist into §1.
-3. **Get a full-static-ppu package:** fix issues #40–#42 (CI private full build), run
-   `recomp_mode: full` with the private EBOOT input, install the MSIX **with the same ELF**,
-   verify `[boot] PPU entry dispatch OPD=…` milestones on console (§3 B3/B4 then become testable).
+3. **Install the full-static-ppu package on the console:** the package EXISTS (CI
+   `48492075468`, head `7ea3bef`; `xbox-rolling` → `DemonSoulsXbox.msix` 93,022,353 B +
+   `.cer`) — download it from the rolling release, install with the matching ELF
+   (`google_drive/EBOOT.elf`, sha256 `90eaa5e9…` = `PC_REGIONS[0]`), verify
+   `[boot] PPU entry dispatch OPD=…` milestones on console (§3 B3/B4 then become testable).
 4. **Clear the ALLOW_TEARING advisories** with `// xbox-audit-ignore` (desktop-only justification)
    or guards, once the UWP present path is confirmed tearing-free on hardware.
