@@ -2,11 +2,12 @@
 """
 xbox_preflight_audit.py — Automated Xbox Series X|S Dev Mode (UWP) Pre-Flight Guardrail Checker.
 Zero external dependencies (Python 3.8+ stdlib only).
-Enforces Gates A, B, C and the 55 Verified Live Xbox Hardware Landmines before code ever reaches Xbox.
+Enforces Gates A, B, C and the 70 Verified Live Xbox Hardware Landmines before code ever reaches Xbox.
 Source: https://github.com/youdedend/xbox-uwp-playbook
 """
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -262,6 +263,13 @@ def compute_scorecard(root: Path) -> None:
     for (cat, label, _), ok in zip(checks, found):
         mark = "PASS" if ok else "MISS"
         print(f"  [{mark}] [{cat:6s}] {label}")
+    return {
+        "score": score,
+        "passed": sum(found),
+        "total": len(checks),
+        "items": [{"category": cat, "label": label, "found": ok}
+                  for (cat, label, _), ok in zip(checks, found)],
+    }
 
 
 def main() -> int:
@@ -272,6 +280,8 @@ def main() -> int:
     parser.add_argument("--dumpbin", type=Path, help="Path to dumpbin /DEPENDENTS /IMPORTS output file")
     parser.add_argument("--scorecard", action="store_true", help="Print 0-100%% Xbox Port Readiness Scorecard for root")
     parser.add_argument("--strict", action="store_true", help="Treat Xbox UWP warnings (ALLOW_TEARING, FolderPicker, MessageDialog) as hard errors")
+    parser.add_argument("--json", dest="json_out", metavar="PATH",
+                        help="also write a machine-readable JSON report (use '-' for stdout)")
     args = parser.parse_args()
 
     scan_root = args.root or args.root_pos
@@ -286,8 +296,7 @@ def main() -> int:
     if args.dumpbin:
         all_errors.extend(audit_dumpbin(args.dumpbin))
 
-    if args.scorecard and scan_root:
-        compute_scorecard(scan_root)
+    scorecard = compute_scorecard(scan_root) if (args.scorecard and scan_root) else None
 
     if all_warnings:
         print(f"XBOX PRE-FLIGHT WARNINGS ({len(all_warnings)} advisory item(s)):", file=sys.stderr)
@@ -300,10 +309,30 @@ def main() -> int:
         print(f"XBOX PRE-FLIGHT AUDIT FAILED ({len(all_errors)} issue(s)):", file=sys.stderr)
         for err in all_errors:
             print(f"  - {err}", file=sys.stderr)
-        return 1
+        passed = False
+    else:
+        passed = True
+        print("XBOX PRE-FLIGHT AUDIT PASSED (0 issues).")
 
-    print("XBOX PRE-FLIGHT AUDIT PASSED (0 issues).")
-    return 0
+    if args.json_out:
+        report = {
+            "tool": "xbox_preflight_audit.py",
+            "root": str(scan_root) if scan_root else None,
+            "manifest": str(args.manifest) if args.manifest else None,
+            "dumpbin": str(args.dumpbin) if args.dumpbin else None,
+            "strict": args.strict,
+            "passed": passed,
+            "errors": all_errors,
+            "warnings": all_warnings,
+            "scorecard": scorecard,
+        }
+        payload = json.dumps(report, indent=2) + "\n"
+        if args.json_out == "-":
+            sys.stdout.write(payload)
+        else:
+            Path(args.json_out).write_text(payload, encoding="utf-8")
+
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

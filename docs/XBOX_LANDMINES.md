@@ -1,38 +1,39 @@
-# Xbox Series X|S Dev Mode (UWP) — Mandatory Pre-Flight Gates & 63 Verified Hardware Landmines
+# Xbox Series X|S Dev Mode (UWP) — Mandatory Pre-Flight Gates & 70 Verified Hardware Landmines
 
-> **MANDATORY FOR ALL CONTRIBUTORS & AI AGENTS:** Read this entire checklist before writing or shipping any Xbox UWP code. Every rule below was verified on real **Xbox Series S / Series X Developer Mode** hardware.
+> **MANDATORY FOR ALL CONTRIBUTORS & AI AGENTS:** Read this entire checklist before writing or shipping any Xbox UWP code. Every rule below was verified on real **Xbox Series S / Series X Developer Mode** hardware. **Not every rule applies to every port class** — run the intake (`references/port-intake.md`, `scripts/xbox_port_intake.py`) and use `references/port-class-matrix.md` to slice the applicable subset (e.g. W^X rules only matter for JIT/dynarec ports; the D3D12 list only for native D3D12/Dozen/dawn lanes). The Gate A/B/C text below is mirrored from `SKILL.md` §0 (canonical) — edit it there and run `python3 scripts/sync_gates.py --write`.
 
 ---
 
 ## Zero-Crash v1 & First-Launch Pre-Flight Gates
 
 ### Gate A — App Startup Survival (Zero Crash Before Frame 1)
-1. **Line-1 write-through boot log:** Open append-only `LocalState\<app>_boot.log` (`CreateFile2FromAppW` + `WriteFile` + `FlushFileBuffers`) on line 1 of `WinMain`/`wWinMain`, wrapped in SEH + `winrt::hresult_error`/`Platform::Exception^` + `std::exception` handlers, BEFORE SDL/D3D12/window init.
-2. **Safe WinRT entry + heap allocation:** Always `winrt::make<T>()` (never stack-allocated `winrt::implements`) or `[Platform::MTAThread]` in C++/CX; heap-allocate large `App`/emulator structs (`std::make_unique`) to avoid overflowing the 1 MiB UWP main-thread stack.
+1. **Line-1 write-through boot log:** Open append-only `LocalState\<app>_boot.log` (`CreateFile2FromAppW` + `WriteFile` + `FlushFileBuffers`) on line 1 of `WinMain`/`wWinMain`, wrapped in SEH + `winrt::hresult_error`/`Platform::Exception^` + `std::exception` handlers, BEFORE SDL/D3D12/window init. **Full logging contract from build #1** (`references/logging-and-diagnostics.md`): `XLOG_HR` no-silent-failure discipline, crash handlers, Device Portal crash dumps ON.
+2. **Safe WinRT entry + heap allocation:** Always `winrt::make<T>()` (never stack-allocated `winrt::implements`) or `[Platform::MTAThread]` in C++/CX; heap-allocate `App`/emulator state (`std::make_unique`) to avoid overflowing the 1 MiB UWP main-thread stack.
 3. **Present Frame 1 first:** Activate `CoreWindow` and present Frame 1 **before** any USB scan, asset loading, or shader warming (beats Xbox's ~250 ms PLM activation watchdog).
 4. **Compile-time D3D12 wiring `#error`:** Add `#if defined(<UWP_MACRO>) && !defined(<D3D12_MACRO>) #error ... #endif` so D3D12 factories can never silently compile out.
-5. **Startup D3D12 self-test:** Verify FL 11.0 / SM 6.4, non-null `pAdapter` passed to `D3D12MA::CreateAllocator` (with `ALLOCATOR_FLAG_NONE` fallback), and a 1-dispatch compute + fence round-trip before touching guest code.
+5. **Startup D3D12 self-test:** On init, verify FL 11.0 / SM 6.4, non-null `pAdapter` passed to `D3D12MA::CreateAllocator` (with `ALLOCATOR_FLAG_NONE` fallback), and a 1-dispatch compute + fence round-trip before touching guest code.
 6. **Automated CI binary/import audit:** Fail CI if any packaged `.exe`/`.dll` imports desktop `VCRUNTIME140.dll` (must be `VCRUNTIME140_APP.dll` / `/MD`), forbidden desktop DLLs, or misses required packaged DLLs (`dxil.dll`, `SDL3.dll`, VCLibs).
 7. **In-place upgrade signing from Build #1:** Commit ONE stable Dev Mode test `.pfx` (preferring GitHub Secrets if set) + auto-increment `Package.appxmanifest` `Version` via `0.1.${{ github.run_number }}.0`.
 
-### Gate B — First-Game-Launch Survival (Zero Crash Entering Guest Code)
+### Gate B — First-Content-Launch Survival (Zero Crash Entering the App's Primary Content)
+*(Class-conditional: items 2–3 apply when the port runs guest code / JIT or manages large guest memory; item 4 applies to the native D3D12 / Dozen / dawn lanes — for D3D11/ANGLE/engine lanes substitute the D3D11 guard set. Slice rules per port class via `references/port-class-matrix.md`.)*
 1. **Leaf-first `CreateDirectories`:** Create leaf first; recurse to parent ONLY on `ERROR_PATH_NOT_FOUND` (never walk from drive root `Q:\Users\...`).
-2. **Unit-tested central W^X helper:** Every post-seal hook, detour, relocation, or patcher goes through `VirtualProtectFromApp(PAGE_READWRITE)` → write → `FlushInstructionCache` → `VirtualProtectFromApp(PAGE_EXECUTE_READ)`. Zero `PAGE_EXECUTE_READWRITE` anywhere; verify with a host unit test + CI grep gate.
+2. **Unit-tested central W^X helper:** Every post-seal hook, detour, relocation, or patcher goes through `VirtualProtectFromApp(PAGE_READWRITE)` → write → `FlushInstructionCache` → `VirtualProtectFromApp(PAGE_EXECUTE_READ)`. Zero `PAGE_EXECUTE_READWRITE` anywhere; verify with a host unit test + grep gate in CI.
 3. **Unit-tested 5,120 MiB memory clamp:** Clamp guest memory cleanly to Xbox's 5,120 MiB pool AND test BOTH `new_size < old_size` and `new_size == old_size` (equal-ceiling no-shrink) in host unit tests.
 4. **Hardwired Xbox D3D12 (`SraKmd_arden`) guards:** Zero `CreateReservedResource`/`UpdateTileMappings` on buffers (use 32 MiB slabs), zero `GetCachedBlob()`, zero `CreatePipelineLibrary()`, `bSupportsLogicOp = false`, no 96-bit RGB32 textures, no constant-alpha blend factors, swapchain ≤ `3840×2160`, compute LDS ≤ 32 KiB, bounded 1.5–2s GPU fence waits.
 5. **Zero I/O under mutexes & zero cross-thread GPU/copy deadlocks:** Snapshot under mutex, write/rename unlocked; present thread never runs guest copies; copy threads never wait on GPU thread.
 6. **Auto-scan `D:\DevelopmentFiles` + USB** and validate folder writability before saving caches.
 
 ### Gate C — First-Try-Green GitHub Actions UWP CI Gate (Zero Wasted Runs)
-*(Full 15-item catalog in `references/ci-uwp-failure-playbook.md`)*
+*(Full 36-item catalog in `references/ci-uwp-failure-playbook.md` — includes lessons from `KytyPS5`, `gow3_xbox`, `XBSX2`, `dusklight-uwp`, `xbsx2-windows-dependencies`)*
 1. Stage manifest strictly as **`AppxManifest.xml`** (strict XML order: `Identity`→`Properties`→`Dependencies`→`Resources`→`Applications`→`Capabilities`, `<rescap:Capability>` last).
-2. Explicitly select **`...\x64\{makeappx,signtool}.exe`** (never blind `-Recurse`), find `dumpbin` via `vswhere`, never pass `signtool /td` without `/tr`, and never let PowerShell pipes swallow `$LASTEXITCODE`.
+2. Explicitly select **`...\x64\{makeappx,signtool}.exe`** (never blind `-Recurse`), find VS/`dumpbin` via `vswhere`, never pass `signtool /td` without `/tr`, and never let PowerShell pipes swallow `$LASTEXITCODE`.
 3. Compile `/ZW` files as **C++17** (never C++20), define **`NOMINMAX`** + **`_CRT_SECURE_NO_WARNINGS`**, build Lua 5.1 with **`-DLUA_ANSI`**, guard ImGui `ShowWindow` + SDL3 HIDAPI `LoadLibraryA`, and use HLSL **`mad()`** (not `fma()`).
-4. Run Ninja with **`-k 0`** in CI (shows all compile errors in 1 run) + run local syntax/`dxc`/unit-test precheck BEFORE pushing.
+4. Pin standard actions (`@v4`), never spawn detached build shells in CI, strip duplicate PDBs/`.lib`s before `makeappx`, keep every release `.zip` strictly minimal (**ONLY** `.msix`/`.appx` + required `Dependencies` + `.cer` when needed; keep logs/PDBs in separate artifacts), `sleep` between release delete/create, and run Ninja with **`-k 0`** + local precheck BEFORE pushing.
 
 ---
 
-## 63 Verified Live Xbox Series S/X Hardware Landmines
+## 70 Verified Live Xbox Series S/X Hardware Landmines
 
 1. **C++/WinRT `CoreApplication::Run` stack fastfail:** Never pass a stack-allocated `winrt::implements` (`GameViewSource{}`) — always `winrt::make<T>()`. In C++/CX (`/ZW`), always annotate `WinMain` with `[Platform::MTAThread]`.
 2. **D3D12MA v3 `pAdapter` & `SetResource(nullptr)` bugs:** `D3D12MA::CreateAllocator` requires non-null `pAdapter` (`IDXGIAdapter*`) or returns `E_INVALIDARG`. Never call `allocation->SetResource(nullptr)` when `ppvResource == nullptr`; use the two-reference pattern (`IID_PPV_ARGS(&raw)`). Fall back from `ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED` to `ALLOCATOR_FLAG_NONE`.
@@ -107,7 +108,6 @@
 61. **Native XAudio2 2.9 Static Link + `CoInitializeEx(COINIT_MULTITHREADED)` on Worker Threads (live `P.T.Xbox` & `DemonSoulsXbox`):** Never dynamically `LoadLibrary("xaudio2_9.dll")` on Xbox UWP (fails silently in AppContainer). Link directly against Windows SDK `xaudio2.lib`, call `CoInitializeEx(nullptr, COINIT_MULTITHREADED)` on any background thread before `XAudio2Create`, and call `StopEngine()`/`StartEngine()` on PLM Suspend/Resume.
 62. **Never Call `ExecuteCommandLists()` Per 4-Byte / 8-Byte Upload Write (`SraKmd_arden` WDDM Storm, live `BloodborneXbox`):** Calling `ExecuteCommandLists()` + `Signal()` for every 4-byte/8-byte GPU label/memory write floods the DIRECT queue with thousands of `DxgkDdiSubmitCommand` IOCTLs/sec, forcing GPU pipeline drains and per-submission `COMMON` state decay and causing 200+ ms `Present()` spikes. Coalesce micro-writes into the open command list and return `SubmittedValue()` (so waiters wait on `SubmittedValue() + 1` and flush only on `FenceWait`, `Dispatch`, `Draw`, `Present`, or batch cap).
 63. **Async Ring-Buffered USB Logging & Event-Cached `Gamepad::Gamepads` on Xbox UWP ASTA (live `BloodborneXbox` + Microsoft Learn):** Never call synchronous `FlushFileBuffers()` to a USB stick (`E:\`) on every runtime log line while the game streams assets from the same USB stick, and never poll `Gamepad::Gamepads()` or `MemoryManager::AppMemoryUsage()` every frame on the `CoreWindow` ASTA thread. Drain runtime logs asynchronously on a low-priority background thread (flushing immediately on errors/crashes), cache `Gamepad` instances via `GamepadAdded`/`GamepadRemoved`, pin all `std::thread` workers off OS/UI cores `0–1`, and track lock-free `ui_loop_phase` around every UI loop step.
-
 64. **64 KiB VEH Demand-Commit for >4 GiB PS4/PS5 Direct Memory + `ProtectHost` & Base-Address Traps (live `GR2TOXBOX` `48fd0ae`/`d7ab318`/`e21a7ae`):** When a PS4/PS5 title allocates `>4 GiB` direct memory (e.g., Gravity Rush 2's `4,454 MiB`) inside Xbox Series S's `5,120 MiB` cap, keep the base virtual layout (`5,056 MiB`) as `MEM_RESERVE`, eagerly commit only small ranges (`≤ 4 MiB`), and demand-commit larger ranges on first touch in **64 KiB chunks** via an allocation-free `DemandCommitTable` inside a Vectored Exception Handler (`VirtualAllocFromApp`). Resolve `AddVectoredExceptionHandler` from `KernelBase.dll` using official `WindowsApp.lib` APIs ONLY (`VirtualQuery(&VirtualQuery, &mbi, sizeof(mbi))` → `mbi.AllocationBase` + `GetProcAddress` via `api-ms-win-core-libraryloader-l1-2-0.dll`) so desktop `kernel32.dll` is never imported. **Two live traps caught on Series S:** (a) calling `VirtualProtectFromApp` (`ProtectHost`) on an uncommitted ELF/PRX segment (e.g., `eboot.bin` `.data`) fails with `ERROR_INVALID_ADDRESS` unless `ProtectHost` commits or updates the demand-commit table first; (b) using a 64 GiB `USER_MIN` (`0x1000000000ULL`) as the demand-commit lower bound silently excludes PS4 pools at `0x200000000..0x500000000` (causing eager commit + OOM) — use the actual early guest base (`0x100000000ULL`).
 65. **D3D11On12 Overlay First-Frame `PRESENT → RENDER_TARGET` Barrier & Text-Free Frame 1 (live `DemonSoulsXbox` `19fc65d`):** Wrapping a D3D12 swapchain backbuffer for D3D11On12/D2D/DWrite with `InState = PRESENT` and `OutState = PRESENT` triggers silent draw failure or device loss on Xbox Series S. Explicitly transition `PRESENT → RENDER_TARGET` before D3D11On12 acquisition (returning to `PRESENT` on release), protect allocator reuse and Overlay→Game handoff with per-buffer fences, resync `GetCurrentBackBufferIndex()` after overlay teardown and at each frame start, render **Frame 1 text-free** (beating the activation watchdog), disable system-font fallback, and load packaged `.ttf` fonts via `FromApp`-backed DirectWrite memory streams and scan USB/drives only *after* Frame 1 succeeds.
 66. **Emergency Crash / GPU-Hang USB Mirror Blindspot & Per-Process Log Rotation (live `BloodborneXbox` `8e86447` & `DemonSoulsXbox` `465f99b`):** Even with an async 256 KiB ring-buffered logger (#63), if `EmergencyExitOnGpuHang` drains only to `LocalState` without writing to the USB mirror (`LogEmergencyWriteMirror`), or if `LastChanceFilter` resolves helpers from `kernel32.dll` instead of `KernelBase.dll`, a hard freeze/TDR leaves the USB log abruptly truncated on the last line with zero diagnosis. Always drain the async ring to BOTH `LocalState` and a bounded emergency USB mirror write on GPU hang/crash, resolve `KernelBase.dll` via `VirtualQuery(&VirtualQuery, ...)`, and rotate startup logs (`boot.log → boot_prev.log`, `runtime.log → runtime_prev.log`) once at process startup via `FromApp` APIs (never on resume or export).
@@ -118,7 +118,7 @@
 
 ## Repository-specific startup regression guard
 
-Synced with `xbox-uwp-playbook` main at `07469d5939cbaa8f6c5974dfb9976604f2ae5c7c`.
+Synced with `xbox-uwp-playbook` main at `9f7ecff7ec13db15fe1e291d3ebbc28a88de6088`.
 The local audit also retains the stricter fail-closed PE import checks.
 
 - Preserve the shell's CoreWindow across the D3D12 backend state reset; activate
