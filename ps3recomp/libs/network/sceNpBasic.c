@@ -258,6 +258,18 @@ s32 sceNpBasicGetPlayersHistoryEntryCount(u32 options, u32* count)
     return CELL_OK;
 }
 
+/* The matching-invitation list count: the boot stop at lr=0x00E491C4 (NID
+ * 0xAF505DEF, right after sceNpManagerGetStatus -> OFFLINE). Same offline
+ * truth as the sibling counts above -- no invitations exist, no sceNpBasicInit
+ * needed. The DemonSoulsNX port fakes CELL_OK here and reaches the title
+ * screen; RPCS3's Demon's Souls log shows the same call sequence. */
+s32 sceNpBasicGetMatchingInvitationEntryCount(u32* count)
+{
+    if (!count) return (s32)SCE_NP_BASIC_ERROR_INVALID_ARGUMENT;
+    vm_write32((u32)(uintptr_t)count, 0);
+    return CELL_OK;
+}
+
 s32 sceNpBasicAddPlayersHistoryAsync(const void* npids, u32 count, const void* description, u32* reqId)
 {
     (void)npids; (void)count; (void)description;

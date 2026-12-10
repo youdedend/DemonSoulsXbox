@@ -115,6 +115,9 @@ s32 sceNpBasicRecvInGameInvitation(void* data, u32 dataMaxSize,
 s32 sceNpBasicGetBlockListEntryCount(u32* count);
 s32 sceNpBasicAddBlockListEntry(const SceNpOnlineId* onlineId);
 
+/* Matching invitations */
+s32 sceNpBasicGetMatchingInvitationEntryCount(u32* count);
+
 #ifdef __cplusplus
 }
 #endif

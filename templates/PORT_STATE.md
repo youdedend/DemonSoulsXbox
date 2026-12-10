@@ -207,6 +207,28 @@ traceable:
   attempts died inside the new install step itself (IWR variant `48582571015`,
   non-flat zip `48586354851`) — fixed via the workflow's curl pattern +  recursive exe locate.
 
+### 5.5 Second boot stop (2026-12-10): NP invitation-count NID — fix green locally
+
+- **Evidence (user console run, package `48588599445`):** much deeper boot — first
+  lifted SPU workload dispatch, **first RSX flip → present**, `milestones=0xF`,
+  `ds_boot: healthy for 15 s` (crash guard disarmed), cellPadInit, cellAudio
+  XAudio2 master+source voices started (hr=0), flashATRAC.pic ENOENT (expected),
+  cellNetCtl init offline, cellSysmodule SYSUTIL_NP22, sceNp Init, matching2
+  offline, ManagerRegisterCallback, `ManagerGetStatus() -> OFFLINE` — then
+  `FATAL unimplemented NID=0xAF505DEF lr=0x00E491C4 tid=1` (≈40,790 s uptime).
+- **ID:** `sceNpBasicGetMatchingInvitationEntryCount` — two independent public NID
+  tables agree (`clienthax/Ps3GhidraScripts` data/nids.txt, `zecoxao/sce_symbols`);
+  our `compute_nid` reproduces the NID exactly; the DemonSoulsNX port doc cites
+  the same call site (0x00E491C4) and fakes CELL_OK for it + 0x36D0C2C5 — "the
+  game goes on to its title screen past both".
+- **Fix:** sibling list-count pattern (null → `SCE_NP_BASIC_ERROR_INVALID_ARGUMENT`;
+  offline → write 0, `CELL_OK`; no sceNpBasicInit required) in
+  `ps3recomp/libs/network/sceNpBasic.c` + decl in `sceNpBasic.h`. The rest of
+  that RPCS3 call sequence (`GetNpId`, `GetOnlineName`, `GetAvatarUrl`) already
+  exists in this vendor — verified, untouched.
+- **Gates:** gen_hle_nids emits `ps3_hle_register(0xAF505DEFu, …)`; gcc
+  `-fsyntax-only` OK; `xbox/ci_check.py` OK; preflight 0 issues; pytest 30+16 green.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`
