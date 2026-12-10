@@ -237,6 +237,34 @@ traceable:
   workflow run 48625207713) — install this package; boot should now pass NP
   init (the rest of that RPCS3 call sequence was verified already present).
 
+### 5.6 Third boot stop (2026-12-10): SPURS queue detaches — fix green locally
+
+- **Evidence (user console run, package `4c38aa1`):** the `0xAF505DEF` fix held —
+  boot passed NP init, `healthy for 15 s` (guard disarmed), `milestones=0xF`,
+  first RSX flip → present, XAudio2 up; the game then loaded assets (DCX magic
+  reads, hdd1 cache opens) and stopped at
+  `FATAL unimplemented NID=0x73E06F91 lr=0x00C98A9C tid=6` — tid=6 is the
+  game's **`Core.Res.Decompressor`** thread.
+- **ID:** `cellSpursLFQueueDetachLv2EventQueue` — three sources agree
+  (`n-delic/decompdecomp` nids.json, `JonathanDC64/Soulbrandt` docs, the
+  `Grey0ne-dev/demons-souls-switch` boot plan); `compute_nid` reproduces both
+  NIDs exactly. All eight queue functions this title imports are now present
+  (Soulbrandt's LLE-only list `011EE38B,1656D49F,8A85674D,73E06F91,082BFB09,
+  E5443BE7,039D70B7,91066667` maps onto this vendor one-for-one).
+- **Fix:** both family detaches added in `cellSpurs.c` + decls in `cellSpurs.h` —
+  `cellSpursLFQueueDetachLv2EventQueue` (0x73E06F91) and, pre-emptively,
+  `cellSpursQueueDetachLv2EventQueue` (0x039D70B7, the same list's eighth,
+  certain to be imported next). Contract mirrors this file's Attach stubs:
+  the attach binds no lv2 queue, so detach unbinds nothing, never writes the
+  line (+0x20 stays as the SPU side owns it) and answers `CELL_OK` — the path
+  hardware gives after a successful attach (libsre trace on this title: 202
+  init/attach pairs, 201 detaches). Oracle: Soulbrandt PR #249 `spurs_lfq_
+  detach` (their attach does create the lv2 events; ours does not, so their
+  port-clear has nothing to clear here).
+- **Gates:** gen_hle_nids emits both `ps3_hle_register(0x73E06F91u, …)` and
+  `(0x039D70B7u, …)` (83 handlers); gcc `-fsyntax-only` OK (no new warnings);
+  `xbox/ci_check.py` OK; preflight 0 issues; pytest 30+16 green.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`

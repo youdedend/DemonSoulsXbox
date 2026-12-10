@@ -3524,6 +3524,16 @@ s32 cellSpursQueueAttachLv2EventQueue(u64 queue_ea)
     return CELL_OK;
 }
 
+/* The attach's pair (NID 0x039D70B7 -- the eighth of the queue functions this
+ * title imports): same contract as the LFQueue detach below; the attach bound
+ * nothing, so teardown keeps moving on CELL_OK. */
+s32 cellSpursQueueDetachLv2EventQueue(u64 queue_ea)
+{
+    static int _n = 0;
+    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] QueueDetachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
+    return CELL_OK;
+}
+
 /* _cellSpursLFQueueInitialize(void* pTasksetOrSpurs, CellSpursLFQueue* pQueue,
  *      const void* buffer, u32 size, u32 depth, u32 direction)
  *
@@ -3618,6 +3628,19 @@ s32 cellSpursLFQueueAttachLv2EventQueue(u64 queue_ea)
 {
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] LFQueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
+    return CELL_OK;
+}
+
+/* The attach's pair (stop: NID 0x73E06F91 lr=0x00C98A9C, the game's
+ * Core.Res.Decompressor): the attach above binds no lv2 queue, so there is
+ * nothing to unbind -- the line's +0x20 keeps whatever the SPU side owns
+ * (libsre's detach clears only the port its own attach created). This title
+ * detaches after every attach (libsre trace on the game: 202 init/attach
+ * pairs, 201 detaches); hardware answers CELL_OK on that path, and so do we. */
+s32 cellSpursLFQueueDetachLv2EventQueue(u64 queue_ea)
+{
+    static int _n = 0;
+    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] LFQueueDetachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
 
