@@ -154,6 +154,10 @@ traceable:
 - **Artifact:** `xbox-rolling` release → `DemonSoulsXbox.msix` **93,022,353 B** + `.cer`
   (first full-static package ever produced). Console install **with the matching ELF** still
   pending — that is §9 step 3 and unlocks §3 B3/B4.
+- **Release channels (fixed after incident):** full builds publish to `xbox-rolling`,
+  hardware-dry-run builds to `xbox-dryrun` — a dry-run push can no longer overwrite the
+  gameplay package. Incident: run `48504024215` (docs push `b24db13`) re-published the
+  6,396,475 B stub over the 93 MB msix; restored by the next `ci-private-full-build:` run.
 
 ### 5.3 Advisory audit warnings (accepted for now)
 
@@ -245,7 +249,9 @@ installs occur inside `wWinMain` before `int rc = 0;`; `xbox/ci_check.py` PASS
 >   `d9694fb` is an ancestor; tree contains `boot_terminate_handler`) published
 >   04:58:03–04:58:14 → asset refreshed to `DemonSoulsXbox.msix` 6,396,463 B
 >   (`created_at 04:58:11`, inside that window). Every push to this branch
->   re-publishes `xbox-rolling` the same way.
+>   re-publishes its mode's channel (`xbox-dryrun` for hardware-dry-run builds,
+>   `xbox-rolling` for `ci-private-full-build:` builds — separated after the
+>   `48504024215` clobber).
 
 
 The app's own log cannot settle whether the process also crashed (user, 2026-12-10).

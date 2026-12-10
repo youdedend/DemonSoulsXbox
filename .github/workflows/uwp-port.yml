@@ -933,7 +933,11 @@ jobs:
             core.info('Issue created with build errors');
 
   # The stable tag is intentionally shared across successful branch builds: the
-  # release is a single rolling Pre-release, not a new version per commit.
+  # Each mode publishes to its own rolling Pre-release, never a version per
+  # commit: xbox-rolling = full static recomp (the gameplay package),
+  # xbox-dryrun = hardware dry-run diagnostics. Separate tags so a dry-run
+  # push can never replace the full package (clobber incident: run
+  # 48504024215's 6 MB stub overwrote 48492075468's 93 msix).
   publish-rolling-prerelease:
     name: Publish rolling Xbox Pre-release
     needs: [uwp-build, host-regressions, host-boot-smoke]
@@ -959,7 +963,12 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const tag = process.env.ROLLING_TAG;
+            // Separate channel per mode: a hardware-dry-run publish must
+            // never replace the full gameplay package on xbox-rolling.
+            const tag = process.env.RECOMP_KIND === 'hardware-dry-run'
+              ? 'xbox-dryrun' : process.env.ROLLING_TAG;
+            const releaseName = tag === 'xbox-rolling'
+              ? 'Xbox Dev Mode (rolling)' : 'Xbox Dev Mode (dry-run)';
             const { owner, repo } = context.repo;
             const repoInfo = await github.rest.repos.get({ owner, repo });
             if (!repoInfo.data.private && process.env.RECOMP_KIND !== 'hardware-dry-run') {
@@ -989,7 +998,7 @@ jobs:
             }
 
             const body = [
-              'Rolling Xbox Dev Mode package (rebuilt on each successful push).',
+              'Xbox Dev Mode package (rebuilt on each successful push).',
               '',
               `Commit: ${context.sha}`,
               `Execution mode: ${process.env.RECOMP_KIND}`,
@@ -1007,7 +1016,7 @@ jobs:
               release = (await github.rest.repos.getReleaseByTag({ owner, repo, tag })).data;
               release = (await github.rest.repos.updateRelease({
                 owner, repo, release_id: release.id,
-                name: 'Xbox Dev Mode (rolling)',
+                name: releaseName,
                 body,
                 draft: false,
                 prerelease: true,
@@ -1019,7 +1028,7 @@ jobs:
                 owner, repo,
                 tag_name: tag,
                 target_commitish: context.sha,
-                name: 'Xbox Dev Mode (rolling)',
+                name: releaseName,
                 body,
                 draft: false,
                 prerelease: true,
@@ -1050,4 +1059,4 @@ jobs:
               core.info(`Published ${asset.name} (${data.length} bytes)`);
             }
 
-            core.info(`Rolling Pre-release: ${release.html_url}`);
+            core.info(`${releaseName}: ${release.html_url}`);
