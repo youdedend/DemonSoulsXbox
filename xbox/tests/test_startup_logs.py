@@ -60,4 +60,16 @@ assert shell.index('if (m_dryRunAttempted)') < shell.index('if (setup_filesystem
 _guard = shell[shell.index('if (m_dryRunAttempted)'):shell.index('_putenv_s("PS3_HARDWARE_DRY_RUN"')]
 assert 'bootlog(' in _guard, 'repeat-launch rejection must write an outcome line to the boot log'
 assert 'return;' in _guard
+# Sink 2 (crash handlers) must be armed in wWinMain itself: SEH faults, abort,
+# std::terminate, and the CRT fail-fast defaults before the first Launch press
+# are process deaths too, and installing at begin_launch/run_boot_thread alone
+# leaves that whole window silent.
+_w = shell[shell.index('int WINAPI wWinMain'):shell.index('int rc = 0;')]
+for _h in ('SetUnhandledExceptionFilter(boot_seh_filter)',
+           'signal(SIGABRT, boot_abort_signal)',
+           'std::set_terminate(boot_terminate_handler)',
+           '_set_purecall_handler(boot_purecall_handler)',
+           '_set_invalid_parameter_handler(boot_invalid_parameter_handler)'):
+    assert _h in _w, f'wWinMain must install {_h} before anything can fault'
 print('startup once-only rotation and pre-setup repeat-launch guard PASS')
+print('wWinMain installs the full crash-handler set before the first fault window PASS')

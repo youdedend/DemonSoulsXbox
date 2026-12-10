@@ -39,6 +39,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <exception>    /* std::set_terminate */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -405,6 +406,32 @@ static LONG boot_seh_filter(EXCEPTION_POINTERS* ep) {
         /* A fault in the logger must not recurse or erase the existing log. */
     }
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+/* std::terminate and the CRT fail-fast defaults are deaths the SEH filter
+ * never sees: terminate only from a throw no one catches, a bad CRT parameter
+ * or pure virtual call fail-fasts (0xC0000409) past any SEH filter. Each logs
+ * through bootlog (sink 2 of the playbook logging contract) and then abort()s,
+ * which runs the SIGABRT path above. Installed in wWinMain -- not at the first
+ * Launch press -- so the window before it is not silent. */
+static void boot_terminate_handler() {
+    bootlog("ds_boot: FATAL std::terminate (uncaught C++ exception)");
+    abort();
+}
+
+static void boot_purecall_handler() {
+    bootlog("ds_boot: FATAL CRT purecall (pure virtual function call)");
+    abort();
+}
+
+static void boot_invalid_parameter_handler(
+    const wchar_t* /*expression*/, const wchar_t* function,
+    const wchar_t* file, unsigned int line, uintptr_t /*reserved*/) {
+    if (file && function)
+        bootlog("ds_boot: FATAL CRT invalid parameter %ls:%u in %ls", file, line, function);
+    else
+        bootlog("ds_boot: FATAL CRT invalid parameter (no location)");
+    abort();
 }
 
 /* Bootstrap GUI FILE objects against NUL, NEVER against the runtime path:
@@ -1929,6 +1956,16 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     bootlog_open();
     bootlog("ds_boot: wWinMain");
+
+    /* Sink 2 from the first statement. Until now these installed only at the
+     * first Launch press (begin_launch / run_boot_thread): any SEH fault,
+     * abort, or CRT fail-fast before that press ended the process with zero
+     * boot-log lines, which then reads as an unexplained crash. */
+    SetUnhandledExceptionFilter(boot_seh_filter);
+    signal(SIGABRT, boot_abort_signal);
+    std::set_terminate(boot_terminate_handler);
+    _set_purecall_handler(boot_purecall_handler);
+    _set_invalid_parameter_handler(boot_invalid_parameter_handler);
 
     int rc = 0;
     try {
