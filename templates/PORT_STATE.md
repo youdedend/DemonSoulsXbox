@@ -185,6 +185,9 @@ traceable:
   work (sp00nznet/ps3recomp#283 lineage, tekulvw draft PR #3). gen_hle_nids emits
   `ps3_hle_register(0xA121A224u, …)` (verified locally); gcc -fsyntax-only,
   ci_check, preflight 19/19, pytest 30/30 green.
+  **Verified: run `48588599445` (head `6102da3`) all 4 jobs green** — new package
+  `xbox-rolling` → `DemonSoulsXbox.msix` **94,557,119 B** (mode full-static-ppu-spu;
+  grew ~1.5 MB with `/Z7`+`/DEBUG`).
 - **Known-next (deliberately NOT stubbed — fail-closed stays the oracle):**
   `cellSpursTaskExitCodeGet` (0x13AE18F3) / `TryGet` (0xE717AC73) and container
   binding inside `CreateTaskWithAttribute` (upstream draft PR #3 — needs
@@ -196,7 +199,13 @@ traceable:
   (rule 26 — PDBs for .dmp symbolication, task 3a). Expectation: the run carrying
   this change still pays ~1 h (cold cache); every later full build should collapse
   to unchanged-TU cache hits + link/pack. A `sccache --show-stats` step records
-  hit-rate evidence each run.
+  hit-rate evidence each run. **Measured:** the sccache-carrying run
+  `48588599445` took **1 h 37 m** total (16:06:50→17:43:32Z) — cold cache + first
+  `/Z7` build + cache upload; the cache is now saved, so subsequent full builds
+  should be link/pack-dominated (expect ~15–25 min — verify against the next
+  run's `sccache --show-stats` HIT counts before trusting this). Two earlier
+  attempts died inside the new install step itself (IWR variant `48582571015`,
+  non-flat zip `48586354851`) — fixed via the workflow's curl pattern +  recursive exe locate.
 
 ## 6. Hardware Test Log
 
@@ -351,9 +360,10 @@ can extract the faulting stack offline); the contents of `ds_boot.log` and
    dispatch `OPD=0x01916138`, cellGcm + SPURS tasksets live — then stopped
    fail-closed at missing NID `0xA121A224`
    (`cellSpursTaskAttributeSetExitCodeContainer`, §5.4), now fixed in
-   `libs/spurs/cellSpurs.c`. Once the `ci-private-full-build:` run is green:
-   download the new `xbox-rolling` msix, install over the old one (EBOOT already
-   in place on console), and re-test. Capture `ds_boot.log` + `ds_runtime.log`
-   again — the next FATAL (if any) names the following missing NID.
+   `libs/spurs/cellSpurs.c` and **verified green: run `48588599445`,
+   `xbox-rolling` msix 94,557,119 B (commit `6102da3`)**. Download it from the
+   rolling release, install over the old one (EBOOT already in place on
+   console), and re-test. Capture `ds_boot.log` + `ds_runtime.log` again — the
+   next FATAL (if any) names the following missing NID.
 4. **Clear the ALLOW_TEARING advisories** with `// xbox-audit-ignore` (desktop-only justification)
    or guards, once the UWP present path is confirmed tearing-free on hardware.
