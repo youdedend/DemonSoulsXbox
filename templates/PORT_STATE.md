@@ -150,6 +150,11 @@ traceable:
 
 ## 6. Hardware Test Log
 
+- **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`
+  green on CI `48472256954` (all four jobs); agent-side deploy + §8 procedure blocked
+  in the sandbox (egress/no-address evidence in §8's execution-status note) — console
+  run still pending.
+
 - **2026-12-10 · Series S · build bracketed ∈ {1652197, 465f99b}** (log lacks `[telemetry]` lines
   that ≥660c62f must emit; has guard-before-setup that <1652197 lacks) · dry-run Launch #1 PASS
   end-to-end; Launch #2 blocked silently at the one-shot guard (log ends at `launch requested`).
@@ -195,6 +200,38 @@ installs occur inside `wWinMain` before `int rc = 0;`; `xbox/ci_check.py` PASS
 (incl. 42/42 crash-stdio); preflight scorecard 19/19 PASS; `git diff --check` clean.
 
 ## 8. Crash-vs-No-Crash Settlement Procedure (task 1) — run on the console
+
+> **Execution status 2026-12-10 (attempted from the agent sandbox — BLOCKED):**
+> - **Build: DONE.** CI run `48472256954` (head `d9694fb`, the crash-handler fix)
+>   `conclusion=success` (5m40s); jobs `host-boot-smoke`/`host-regressions`/
+>   `uwp-build`/`Publish rolling Xbox Pre-release` all success; run artifacts
+>   `uwp-release` (6,389,732 B) + `uwp-diagnostics` (2,732,402 B) exist per the
+>   Actions API.
+> - **Deploy + procedure: NOT RUNNABLE from this sandbox** (three independent
+>   evidences): (1) no console address or portal credential exists anywhere in
+>   the workspace or environment (grep for `11443`/`XBOX_IP`/portal config → only
+>   this file; `env` → nothing); (2) network egress is restricted —
+>   `curl https://example.com` → `SSL_ERROR_SYSCALL` (blocked), and any
+>   `:11443` endpoint times out (`curl https://192.168.0.1:11443` → exit 28),
+>   so a LAN Device Portal is unreachable by construction; (3) even GitHub's
+>   own artifact bytes cannot be pulled in — `gh run download` → EOF on
+>   `productionresultssa1.blob.core.windows.net`, `gh release download` → EOF on
+>   `release-assets.githubusercontent.com` (both non-whitelisted hosts).
+>   Rerun paths also refused: `gh run rerun` → "cannot be rerun",
+>   `gh workflow run` → HTTP 403 (integration lacks workflow scope).
+> - **Therefore the three alive/gone answers, the Crash data pane result, any
+>   `.dmp`, and the five LocalState pulls are UNAVAILABLE from here and were
+>   NOT fabricated (§0b).** §8 below is the ready-to-run procedure; execute it
+>   on a machine that can reach the console (steps 1-7), or paste the results
+>   back and the next session continues at §9 step 1.
+> - **Provenance note:** the rolling release asset `DemonSoulsXbox.msix`
+>   (6,396,387 B) was created `2026-12-10T04:36:49Z` inside the *docs* run
+>   `48472233535` publish window (04:36:40–04:36:53), i.e. from `3eb6aef` —
+>   **without** the handler fix; the fix build's own publish had run earlier
+>   (04:34:14–04:34:32). The release asset is refreshed by the next push's
+>   publish job (every push to this branch re-publishes `xbox-rolling`), which
+>   supersedes it with a tree containing `d9694fb`.
+
 
 The app's own log cannot settle whether the process also crashed (user, 2026-12-10).
 The independent source is the **OS-written crash dump**: Device Portal crash-dump
@@ -251,7 +288,9 @@ can extract the faulting stack offline); the contents of `ds_boot.log` and
 1. **Run §8 on the console and paste the results back** — settles task 1 and selects
    task 3a (crash diagnosis) or 3b (continue the port). While there, also confirm the
    §5.1 guard line `ds_boot: launch blocked -- one-shot dry-run already attempted …`
-   appears after `launch requested` (the fix build, CI run 48466791810).
+   appears after `launch requested`. **Status 2026-12-10: build for this is green
+   (CI `48472256954`, head `d9694fb`; deploy attempted from the sandbox and blocked
+   — evidence in §8's execution-status note); waiting on a console-side run.**
 2. **Run the intake:** `python3 scripts/xbox_port_intake.py` → paste checklist into §1.
 3. **Get a full-static-ppu package:** fix issues #40–#42 (CI private full build), run
    `recomp_mode: full` with the private EBOOT input, install the MSIX **with the same ELF**,
