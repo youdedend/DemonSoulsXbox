@@ -470,14 +470,23 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "download failed (curl exit $LASTEXITCODE)" }
             $bin = "$env:RUNNER_TEMP\sccache-bin"
             Expand-Archive -LiteralPath $zip -DestinationPath $bin -Force
-            $exe = Join-Path $bin 'sccache.exe'
-            if (-not (Test-Path -LiteralPath $exe)) { throw "sccache.exe missing after extract" }
+            # Zip layout is not guaranteed flat (run 48586354851: exe was not at
+            # the extract root) -- locate it recursively and PATH its real dir.
+            $exeItem = Get-ChildItem -LiteralPath $bin -Filter 'sccache.exe' -Recurse -File |
+                Select-Object -First 1
+            if (-not $exeItem) {
+              $tree = (Get-ChildItem -LiteralPath $bin -Recurse -File |
+                  Select-Object -ExpandProperty FullName) -join ' | '
+              throw "sccache.exe missing after extract; contents: $tree"
+            }
+            $exe = $exeItem.FullName
+            $bin = $exeItem.DirectoryName
             & $exe --version
             if ($LASTEXITCODE -ne 0) { throw "sccache --version failed (exit $LASTEXITCODE)" }
             Add-Content -Path $env:GITHUB_PATH -Value $bin
             $cacheDir = "$env:RUNNER_TEMP\sccache-cache"
             Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=$cacheDir"
-            Write-Host "sccache ready; SCCACHE_DIR=$cacheDir"
+            Write-Host "sccache ready at $exe; SCCACHE_DIR=$cacheDir"
           } catch {
             Write-Host "::error::sccache install failed: $($_.Exception.Message)"
             exit 1
