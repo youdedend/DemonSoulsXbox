@@ -55,4 +55,9 @@ assert shell.index('xbox::logs::RotateStartupLogs(local, errors)') < shell.index
 assert 'RotateStartupLogs' not in shell[shell.index('void XboxShell::begin_launch'):]
 assert 'if (m_dryRunAttempted)' in shell
 assert shell.index('if (m_dryRunAttempted)') < shell.index('if (setup_filesystem_and_env(eboot) != 0)')
+# The rejected repeat launch must log its outcome: bootlog is write-through, so
+# a silent guard makes the log end at "launch requested" and read as a crash.
+_guard = shell[shell.index('if (m_dryRunAttempted)'):shell.index('_putenv_s("PS3_HARDWARE_DRY_RUN"')]
+assert 'bootlog(' in _guard, 'repeat-launch rejection must write an outcome line to the boot log'
+assert 'return;' in _guard
 print('startup once-only rotation and pre-setup repeat-launch guard PASS')

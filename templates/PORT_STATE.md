@@ -1,0 +1,171 @@
+# PORT_STATE — Living Ledger for This Xbox UWP Port
+
+> Keep this file at the repo root (or `docs/`). Every agent/human session that touches the port
+> READS this first and UPDATES it last. It is the continuity contract between sessions
+> (see `references/port-state-and-resume.md` in the `xbox-uwp-playbook` skill).
+> Last updated: **2026-12-10** (session `arena/8063d55e-demonsoulsxbox`).
+
+## 1. Identity
+
+- **Project / upstream:** `youdedend/DemonSoulsXbox` — PS3 static recomp port of Demon's Souls
+  (BLUS-30443) built on the vendored `ps3recomp` tree, wrapped in a UWP Xbox Dev Mode shell.
+  This session branch fast-forwarded from `main` (`5b8edde`) to `8eacb2d` (= tip of
+  `arena/7cd065a3-demonsoulsxbox`, the newest branch) because `main` carries only the README —
+  the code lives on the `arena/*` lines (landmine #10: always work from the latest verified line).
+- **Port class:** emulator/recomp (static PPU/SPU recompilation — **zero JIT**, no W^X lane).
+- **Target consoles:** Xbox Series S (floor, the dev unit on hand), Series X.
+- **Intake answers:** not yet run through `scripts/xbox_port_intake.py` (next session should run
+  it and paste the resulting `PORT_CHECKLIST.md` here; class = emulator/recomp).
+
+## 2. Stack Decisions (decided once; change only with a note here)
+
+- **Renderer lane:** native D3D12 (`rsx_d3d12_backend.c`) → `SraKmd_arden` FL 11.0 / SM 6.4
+  (full G-guard set applies) + **D3D11On12 / Direct2D / DirectWrite** UI overlay
+  (`xbox/ui/ui_d3d12.cpp`, landmine #65 flow: text-free Frame 1, PRESENT→RT barrier, per-buffer fences).
+- **Audio:** native XAudio2 2.9 static link (`xaudio2.lib`, `__imp_XAudio2Create` import audit),
+  `CoInitializeEx(MTA)` on every worker (landmines #17/#61).
+- **UI:** custom 10-foot D2D overlay per `DESIGN.md` (not XAML/ImGui); input via cached
+  `Windows.Gaming.Input.Gamepad` + keyboard (landmine #63: no per-frame `Gamepad::Gamepads()` poll).
+- **Entry point:** C++/WinRT shell — `xbox/XboxShell.cpp` `wWinMain` → `IFrameworkView`-style
+  `CreateView/Initialize/SetWindow/Load/Run`; boot worker thread runs `ds_boot_main`
+  (8 MiB reserved stack, `STACK_SIZE_PARAM_IS_A_RESERVATION`).
+- **Signing:** ONE committed Dev Mode test cert `xbox/signing/dev-signing.pfx` + `.cer`
+  (CI prefers GitHub Secrets when set); version auto-increments via `github.run_number`.
+- **Big storage:** auto-scan `D:\DevelopmentFiles` (3 levels) + USB `E:\` + `LocalState` fallback;
+  all access through `*FromApp` APIs (`xbox/uwp_fs.c`), never WinRT `StorageFolder`.
+- **Port base decision:** this repo IS the port base (original ps3recomp, vendored + local patch
+  `patches/ps3recomp-local.patch`). No community base swap. **Gameplay requires a private
+  full-static-ppu build** (`Actions → UWP Build → recomp_mode: full` with private EBOOT input);
+  public builds are hardware-dry-run-only by construction (`xbox/prepare_recomp.py:288`).
+- **Build timings + caches:** CI-only for the packaged MSIX (GitHub `UWP Build & Package CI`);
+  host gates are Python (`xbox/ci_check.py` ≈ 10 s, preflight ≈ 1 s). No local MSVC in this sandbox.
+
+## 3. Gate Status (tick when implemented AND verified — not when "coded")
+
+| Gate | Status | Evidence (CI run / hardware test / commit) |
+|---|---|---|
+| A1 boot log line-1 + logging-contract smoke test | ☑ | write-through proven: `write_locked` = WriteFile+FlushFileBuffers per line (`XboxShell.cpp:130-136`), `FILE_FLAG_WRITE_THROUGH` open; `ci_check.py` crash-stdio test (42/42) |
+| A2 safe WinRT entry / heap App | ☑ | audit PASS (`winrt::make`/`MTAThread` check) |
+| A3 Frame 1 before heavy init | ☑ | boot log: Frame 1 Present S_OK at +1.4 s from `wWinMain`, before scan |
+| A4 compile-time D3D12 #error | ☑ | audit PASS |
+| A5 startup D3D12 self-test | ☑ | audit PASS; console log shows FL 11_0 adapter + init complete |
+| A6 CI import audit | ☑ | `ci_check` "workflow runs the dumpbin import gate" + local fail-closed checks retained in `scripts/xbox_preflight_audit.py` |
+| A7 stable .pfx + auto-version | ☑ | audit PASS (committed pfx + run_number) |
+| B1 leaf-first CreateDirectories | ☑ | audit PASS (`make_dirs_leaf_first`) |
+| B2 W^X helper (WAIVED: no JIT) | ☑ | static recomp — no executable guest pages; scorecard PASS |
+| B3 5,120 MiB clamp (WAIVED for dry-run; NEEDED for full build) | ☐ | guest RAM is 512 MiB class — clamp not yet exercised; verify when full build runs |
+| B4 renderer guard set (D3D12 G-guard) | ☐ | console shows no `GetCachedBlob`/`CreatePipelineLibrary`/reserved-resource use, but only dry-run frames have run; full-game GPU load unverified |
+| B5 zero I/O under mutexes | ☑ | audit + bootlog flushes under `g_log_mutex` are bounded writes |
+| B6 D:\DevelopmentFiles + USB scan | ☑ | console log: scan found EBOOT.elf under `D:\DevelopmentFiles\...` (244 folders) |
+| C1–C4 CI first-try-green items | ☐ | **CI red**: private full-build jobs failing (issues #40–#42, latest run 48261412971) |
+
+Full machine scorecard: `python3 scripts/xbox_preflight_audit.py --root . --scorecard` →
+**19/19 PASS, 0 issues** (2026-12-10, playbook `9f7ecff` synced).
+
+## 4. Landmine Mitigations Applied
+
+- **#16 tearing:** swapchain created `flags=0x0` on console (boot log), `D3D12_VSYNC=1` forced in
+  `persist_preferences()`; audit still files 5 advisory warnings on desktop-side `ALLOW_TEARING`
+  sites in `rsx_d3d12_backend.c`/`rsx_live_draw.c` (not taken on the UWP path).
+- **#20 Device Portal live log downloads:** share-all handles + flush per line (see A1).
+- **#28 B-button exit:** `SystemNavigationManager BackRequested` registered at startup (boot log).
+- **#59 VEH unavailable on UWP:** explicit `MEM_COMMIT` boot regions, no VEH registration (boot log).
+- **#60 shared stdout/stderr runtime log:** one `CreateFile2FromAppW` handle + `_dup2` (boot log).
+- **#61 XAudio2 static link + MTA on workers:** `[cellAudio] XAudio2Create [SDK import]` (boot log).
+- **#65 D3D11On12 overlay first-frame contract:** text-free Frame 1, packaged font memory streams
+  (boot log), fence/teardown fixes at `19fc65d`/`084f40a`.
+- **#66 startup log rotation:** `xbox/log_rotation.h` `RotateStartupLogs`, once at first LocalState
+  access; never on resume/export/launch (`test_startup_logs.py`).
+- **Playbook sync:** `.xbox_playbook_sha` = `9f7ecff7ec13db15fe1e291d3ebbc28a88de6088`;
+  `docs/XBOX_LANDMINES.md` refreshed to the 70-rule catalog (repo-specific section preserved),
+  `scripts/xbox_preflight_audit.py` re-merged (upstream `--json`/scorecard + local fail-closed
+  PE import checks).
+
+## 5. Open Problems
+
+### 5.1 "App crashes when I launch the game" (2026-12-10 report) — DIAGNOSED: silent launch rejection, not a logged crash
+
+Uploaded evidence: `ds_boot.log.txt` + `ds_runtime.log.txt` (Series S). Every claim below is
+traceable:
+
+1. **The installed package cannot execute game code — "launch" runs the hardware dry-run only.**
+   - Log: `[boot] ds_boot_main entry argc=2 lifted_functions=0` and
+     `[dry-run] BEGIN real ELF / VFS / RSX / XAudio2 / XInput; NO PPU dispatch`.
+   - Code: `project/main.cpp:497` (`dry_run = function_table_count == 0 || …`);
+     dry-run packages link `xbox/ci_stub_recomp/ci_stub_recomp.c:22` (`function_table_count = 0`);
+     `xbox/prepare_recomp.py:288` selects kind `hardware-dry-run` without private input.
+2. **Launch #1 succeeded completely — no crash in either log.**
+   - `ds_runtime.log.txt`: all dry-run stages PASS → `Hardware Dry-Run PASSED` → Scope line.
+   - `ds_boot.log.txt`: `ds_boot_main returned 0`, log export, overlay restored
+     (`UI overlay up`, `Frame 1 Present S_OK`, fonts loaded). Every HRESULT `0x00000000`.
+   - `python3 …/xbox_log_triage.py` on both logs → "No known Xbox landmine signatures matched".
+3. **Launch #2 — the last flushed line — is a silent early-return, which is why the log ends
+   exactly at `launch requested` (the crash signature in the report).**
+   - Log tail: `[12961109 ms] ds_boot: launch requested -> …EBOOT.elf` and nothing after.
+   - Logging is strictly write-through (`XboxShell.cpp:130-136` `write_locked` = WriteFile +
+     `FlushFileBuffers`, file opened `FILE_FLAG_WRITE_THROUGH`) — no later line can be "lost".
+   - Code path after that line: `XboxShell.cpp:1401` logs → `:1404-1413` one-shot guard
+     `if (m_dryRunAttempted) { …bootlog…; SetLaunchError(…); return; }` (pre-fix: **no log line**).
+     The flag is set exactly once (`:1456`, `if (m_dryRun)` — true, per
+     `Full Hardware Dry-Run selected`) and never reset (grep: 1 set / 1 check / member init).
+   - **No crash records exist:** no `[crash] SEH …` (filter installed at `:1436` during Launch #1,
+     writes through the same log) and no `[crash] CRT abort …` (`boot_abort_signal`), no
+     `overlay frame failed`, no `dispatcher threw`, no `Run leaving`, no `Suspending`.
+     An SEH fault or CRT abort after Launch #1 would have left a flushed line.
+4. **The silence is new relative to the last hardware-verified build.** At `19fc65d`
+   (`PPU_MILESTONE_RESULTS.md`) the guard sat *after* `setup_filesystem_and_env`, so a blocked
+   repeat launch logged `LocalFolder = …` / `launch cancelled …`. Commit `1652197` moved the guard
+   directly under `launch requested`, ahead of all setup logging → blocked launches emit one line
+   then silence.
+5. **What the logs cannot show:** whether the process also terminated after the guard (the reached
+   path — `ds_boot_lifted_function_count()` → guard → `SetLaunchError` (string assign,
+   `ui_model.h:555`) → return → `DrawFrame`, which was succeeding continuously — contains no call
+   that can fault; both exit sites in the shell log first). A repeat of the scenario with the
+   fixed build (below) is the deciding experiment.
+
+**Fix applied this session (smallest change on the evidenced path):**
+- `xbox/XboxShell.cpp` guard now writes an outcome line before returning
+  (`ds_boot: launch blocked -- one-shot dry-run already attempted (lifted_functions=…)`),
+  so the write-through log can no longer end at `launch requested` for a deliberate block.
+- `xbox/tests/test_startup_logs.py` now fails if the guard block lacks a `bootlog(` call
+  (rule: every check enforced by a script).
+- Gates re-run green: `test_startup_logs.py` PASS, `xbox/ci_check.py` PASS,
+  preflight scorecard 19/19 PASS, `git diff --check` clean (2026-12-10).
+
+### 5.2 CI private full build is red — no gameplay package exists yet
+
+- Issues #40–#42 open; latest run `48261412971` (8eacb2d) failure after 1 h 10 m.
+- Until a `full-static-ppu` package is green and installed **with the matching ELF**,
+  the console can only ever dry-run (see 5.1.1). Track in §7 step 3.
+
+### 5.3 Advisory audit warnings (accepted for now)
+
+- 5 × ALLOW_TEARING warnings in `rsx_d3d12_backend.c:978,6119` and `rsx_live_draw.c`
+  (desktop-side paths; console swapchain desc shows `flags=0x0`). Not suppressed — revisit if
+  the UWP present path ever sets tearing.
+
+## 6. Hardware Test Log
+
+- **2026-12-10 · Series S · build bracketed ∈ {1652197, 465f99b}** (log lacks `[telemetry]` lines
+  that ≥660c62f must emit; has guard-before-setup that <1652197 lacks) · dry-run Launch #1 PASS
+  end-to-end; Launch #2 blocked silently at the one-shot guard (log ends at `launch requested`).
+  Diagnosis + fix in §5.1 — **fix not yet re-verified on console.**
+- **2026-12-08 · Series S · `19fc65d`** · complete hardware dry-run PASS, overlay recreated,
+  no device removal (`xbox/tests/PPU_MILESTONE_RESULTS.md`).
+- **2026-12-08 · Series S · `df9ab29`** · XAudio2 init hardening verified
+  (`xbox/tests/XAUDIO2_FIX_RESULTS.md`).
+
+## 7. Next Steps
+
+1. **Re-verify the §5.1 fix on hardware:** build + deploy this branch's MSIX, launch, press A
+   twice; via Device Portal live log confirm the new line
+   `ds_boot: launch blocked -- one-shot dry-run already attempted (lifted_functions=0); …`
+   appears immediately after `launch requested`. If the app still terminates after that line,
+   pull `ds_boot_prev.log` + enable Device Portal crash dumps (landmines #39/#66) — that log
+   is the next session's decisive evidence.
+2. **Run the intake:** `python3 scripts/xbox_port_intake.py` → paste checklist into §1.
+3. **Get a full-static-ppu package:** fix issues #40–#42 (CI private full build), run
+   `recomp_mode: full` with the private EBOOT input, install the MSIX **with the same ELF**,
+   verify `[boot] PPU entry dispatch OPD=…` milestones on console (§3 B3/B4 then become testable).
+4. **Clear the ALLOW_TEARING advisories** with `// xbox-audit-ignore` (desktop-only justification)
+   or guards, once the UWP present path is confirmed tearing-free on hardware.

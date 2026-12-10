@@ -1402,6 +1402,13 @@ void XboxShell::begin_launch(std::string const& eboot, bool diagnostic) {
 
     m_dryRun = diagnostic || ds_boot_lifted_function_count() == 0;
     if (m_dryRunAttempted) {
+        /* bootlog is write-through (FlushFileBuffers per line): without this
+         * line a deliberately blocked repeat launch leaves the log ending at
+         * "launch requested" -- byte-for-byte the signature of a crash at
+         * launch (Series S session 2026-12-10 ended on exactly that line). */
+        bootlog("ds_boot: launch blocked -- one-shot dry-run already attempted "
+                "(lifted_functions=%llu); restart the app to test again",
+                (unsigned long long)ds_boot_lifted_function_count());
         m_ui.SetLaunchError("Dry-run already attempted. Restart the app before another launch.");
         return;
     }
