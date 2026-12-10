@@ -121,7 +121,9 @@ traceable:
    path — `ds_boot_lifted_function_count()` → guard → `SetLaunchError` (string assign,
    `ui_model.h:555`) → return → `DrawFrame`, which was succeeding continuously — contains no call
    that can fault; both exit sites in the shell log first). A repeat of the scenario with the
-   fixed build (below) is the deciding experiment.
+   fixed build is the deciding experiment — and because the app's own log cannot settle a
+   crash that beat the handlers (user, 2026-12-10), settlement runs from OS-side sources
+   independent of app logging: **§8**.
 
 **Fix applied this session (smallest change on the evidenced path):**
 - `xbox/XboxShell.cpp` guard now writes an outcome line before returning
@@ -131,6 +133,8 @@ traceable:
   (rule: every check enforced by a script).
 - Gates re-run green: `test_startup_logs.py` PASS, `xbox/ci_check.py` PASS,
   preflight scorecard 19/19 PASS, `git diff --check` clean (2026-12-10).
+- **CI run `48466791810` on this branch: success (8m49s)** — the fix compiles and
+  packages green (the #40–42 red runs are the separate private full-build jobs).
 
 ### 5.2 CI private full build is red — no gameplay package exists yet
 
@@ -155,14 +159,99 @@ traceable:
 - **2026-12-08 · Series S · `df9ab29`** · XAudio2 init hardening verified
   (`xbox/tests/XAUDIO2_FIX_RESULTS.md`).
 
-## 7. Next Steps
+## 7. Termination-Path Audit — every way this process can die (task 2)
 
-1. **Re-verify the §5.1 fix on hardware:** build + deploy this branch's MSIX, launch, press A
-   twice; via Device Portal live log confirm the new line
-   `ds_boot: launch blocked -- one-shot dry-run already attempted (lifted_functions=0); …`
-   appears immediately after `launch requested`. If the app still terminates after that line,
-   pull `ds_boot_prev.log` + enable Device Portal crash dumps (landmines #39/#66) — that log
-   is the next session's decisive evidence.
+Question answered: which paths kill the process **without writing a boot-log line**?
+(Playbook `logging-and-diagnostics.md` §1: no silent failures.)
+
+| Death path | Was it silent? | Disposition |
+|---|---|---|
+| SEH fault before the first Launch press | **YES** — `SetUnhandledExceptionFilter` installed only in `begin_launch` (now `XboxShell.cpp:1463`) | **FIXED**: installed in `wWinMain` `:1964` |
+| `abort()`/SIGABRT before the boot worker starts | **YES** — `signal(SIGABRT,…)` only in `run_boot_thread` (now `:1493`) | **FIXED**: installed in `wWinMain` `:1965` |
+| CRT invalid parameter → `0xC0000409` fail-fast (bypasses any SEH filter) | **YES** — default `_invoke_watson` (the exact code `AGENTS.md` records from an earlier session) | **FIXED**: logging handler `:427`, installed `:1968` |
+| CRT purecall → fail-fast | **YES** | **FIXED**: logging handler `:422`, installed `:1967` |
+| `std::terminate` (uncaught C++ exception on a thread with no catch) | default → abort; pre-launch silent | **FIXED**: logging handler `:417`, installed `:1966` |
+| `new` OOM → `bad_alloc` | no — `wWinMain`/`Run`/boot-thread `catch`es log it; the new terminate handler backstops threads without one | covered; no new handler (smallest change) |
+| guest `exit()` — `ppu_loader.cpp` :3056/:3086/:3605, `ppu_hle.cpp` :788, `cellSysutil.c` :798/:825, `sysPrxForUser.c` :175→:201, `cellGameExec.c` :61→:68 | no — each logs before `exit()` (`ds_boot_log_c`/`printf`) | verified, no change |
+| `abort()` at `spu_coherency.c` :156/:158/:339, `spu_workload.c` :387/:542/:1350/:1352/:1478, `cellFiber.c` :228/:229/:286 | the site itself writes no line, but the SIGABRT handler (now armed from `wWinMain`) writes `[crash] CRT abort/SIGABRT requested` | covered; per-site context is a residual, documented |
+| shell `TerminateProcess` `:1488` (boot-thread FATAL) and `:1534` (after SEH filter) | no — log first | verified |
+| `rsx_null_backend.c:42` `TerminateProcess(0)` 3 s after window close | desktop-only: under `PS3RECOMP_UWP` the D3D12 `d3d12_wndproc` (which arms it on `WM_CLOSE`/`WM_DESTROY`) is not compiled — the UWP branch of the `#ifdef` (`rsx_d3d12_backend.c:680-750`) has no HWND/wndproc | out of scope for UWP |
+| OS kills: PLM suspend/kill, OOM/quotas, watchdog | **inherently app-log-blind** — no in-process code runs | sink 3: Device Portal crash dumps (§8) |
+| `__fastfail` from heap corruption / other UCRT internals | uncatchable by design | sink 3 (§8) |
+
+**Fix (smallest change, same discipline as the §5.1 guard fix):** three handlers
+added right after `boot_seh_filter` (`xbox/XboxShell.cpp:411-434` — terminate /
+purecall / invalid-parameter; each writes a `bootlog` FATAL then `abort()`s, which
+runs the SIGABRT path), and the full five-piece set installed in `wWinMain`
+immediately after `bootlog("ds_boot: wWinMain")` (`:1964-1968`) — before the first
+statement that can fault. The pre-existing installs in `begin_launch`/`run_boot_thread`
+stay (idempotent, same function pointers). `ps3_stdio_init`'s later install chains to
+them via `s_prev_filter`/`s_prev_abort` (`ps3recomp/runtime/platform/ps3_stdio.c:78-91`,
+:144-145) — and on UWP it never gets there anyway (`PS3_STDIO_UNBUFFERED=1` early
+return, `:113-118`). `<exception>` include added for `std::set_terminate`.
+
+**Gates (2026-12-10):** `test_startup_logs.py` PASS — new block asserts all five
+installs occur inside `wWinMain` before `int rc = 0;`; `xbox/ci_check.py` PASS
+(incl. 42/42 crash-stdio); preflight scorecard 19/19 PASS; `git diff --check` clean.
+
+## 8. Crash-vs-No-Crash Settlement Procedure (task 1) — run on the console
+
+The app's own log cannot settle whether the process also crashed (user, 2026-12-10).
+The independent source is the **OS-written crash dump**: Device Portal crash-dump
+collection is performed by the console's OS, outside the process, so it witnesses a
+death even when the app flushed nothing (playbook `logging-and-diagnostics.md` §1
+sink 3 + §4 retrieval map; `dbghelp`/`MiniDumpWriteDump` cannot load in AppContainer,
+so this is the *only* minidump source — `xbox_boot_log.h:115-116`). Microsoft names
+the exact UI: the **Crash data page** — Crash data pane = "set the type of crash
+dump to collect for the console", Crash dumps pane = "view any collected crash dumps"
+(https://docs.xbox.com/tools/tools-console/wdp/windows-device-portal-on-xbox-crash-data).
+
+**Enable (once):**
+1. Open `https://<xbox-ip>:11443` (self-signed cert → Continue; Basic auth if enabled).
+2. **Crash data** page → **Crash data** pane → set the crash-dump type so the console
+   collects dumps (minidump).
+
+**Reproduce — record alive/gone at each step (the observation is itself evidence):**
+3. Fully quit DemonSoulsXbox from Dev Home (do not leave it suspended); reopen it and
+   sit on the Home screen **without pressing A**; wait ~10 s → alive / gone?
+4. Press **A once** (dry-run #1; the log ends with `Hardware Dry-Run PASSED`) → alive / gone?
+5. Press **A a second time** (the launch the one-shot guard rejects) → alive / gone?
+
+**Pull:**
+6. **Crash data** page → **Crash dumps** pane → download any `.dmp` for the package.
+   An empty pane is a finding too — report it as "no dumps listed".
+7. Logs — Device Portal **File explorer** → the package's `LocalState` → download all
+   five: `ds_boot.log`, `ds_boot_prev.log`, `ds_runtime.log`, `ds_runtime_prev.log`,
+   `ds_boot_export.log`. Or scripted from the playbook:
+   ```bash
+   python3 /tmp/xbox-uwp-playbook/scripts/xbox_deploy.py \
+     --host <xbox-ip> --user <portal-user> --password <portal-pass> --list
+   # prints PackageFullName; then, per file:
+   python3 /tmp/xbox-uwp-playbook/scripts/xbox_deploy.py \
+     --host <xbox-ip> --user <portal-user> --password <portal-pass> \
+     --pull-pfn <PackageFullName> --pull-file ds_boot.log --out ds_boot.log
+   ```
+
+**Paste back:** the three alive/gone answers (steps 3-5); whether any `.dmp` appeared
+(and the dump itself if so — the `minidump` parser is installed in this sandbox and
+can extract the faulting stack offline); the contents of `ds_boot.log` and
+`ds_runtime.log`.
+
+**Decision rules (playbook FAQ retrieval order, adapted):**
+- **`.dmp` present** → it really crashed → task 3a: diagnose from the dump + log tail.
+- **No `.dmp`, app alive after step 5** → no crash; the silent guard rejection was the
+  whole story → task 3b: continue the port per §9.
+- **No `.dmp`, app gone** → OS-side death (PLM/OOM/quota — app-log-blind by nature):
+  check Dev Home → Manage app → memory, and confirm Dev Home settings →
+  **"Treat UWP apps as games by default"** is ON (landmine #33: App Mode 1 GB vs
+  Game 5,120 MiB; an OOM kill leaves no in-app line).
+
+## 9. Next Steps
+
+1. **Run §8 on the console and paste the results back** — settles task 1 and selects
+   task 3a (crash diagnosis) or 3b (continue the port). While there, also confirm the
+   §5.1 guard line `ds_boot: launch blocked -- one-shot dry-run already attempted …`
+   appears after `launch requested` (the fix build, CI run 48466791810).
 2. **Run the intake:** `python3 scripts/xbox_port_intake.py` → paste checklist into §1.
 3. **Get a full-static-ppu package:** fix issues #40–#42 (CI private full build), run
    `recomp_mode: full` with the private EBOOT input, install the MSIX **with the same ELF**,
