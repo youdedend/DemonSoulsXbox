@@ -202,12 +202,16 @@ traceable:
   hit-rate evidence each run. **Measured:** the sccache-carrying run
   `48588599445` took **1 h 37 m** total (16:06:50→17:43:32Z) — cold cache + first
   `/Z7` build + cache upload; the cache is now saved, so subsequent full builds
-  should be link/pack-dominated (expect ~15–25 min — verify against the next
-  run's `sccache --show-stats` HIT counts before trusting this). Two earlier
+  should be link/pack-dominated. **Verified:** the next full build `48625207713`
+  (commit `4c38aa1`) completed the whole run in **19 m 06 s** (19:11:43→19:30:49Z)
+  — uwp-build job 18 m 21 s, Build (compile+link) ≈ **12 m 20 s**, vs ≈97 m cold:
+  warm-cache sccache proven. The `Show sccache stats` step ran; its text needs the
+  job-log channel (EOF-blocked), so step/job timings are the available evidence.
+  Two earlier
   attempts died inside the new install step itself (IWR variant `48582571015`,
   non-flat zip `48586354851`) — fixed via the workflow's curl pattern +  recursive exe locate.
 
-### 5.5 Second boot stop (2026-12-10): NP invitation-count NID — fix green locally
+### 5.5 Second boot stop (2026-12-10): NP invitation-count NID — fix green (run 48625207713)
 
 - **Evidence (user console run, package `48588599445`):** much deeper boot — first
   lifted SPU workload dispatch, **first RSX flip → present**, `milestones=0xF`,
@@ -228,6 +232,10 @@ traceable:
   exists in this vendor — verified, untouched.
 - **Gates:** gen_hle_nids emits `ps3_hle_register(0xAF505DEFu, …)`; gcc
   `-fsyntax-only` OK; `xbox/ci_check.py` OK; preflight 0 issues; pytest 30+16 green.
+- **CI green:** run `48625207713` (commit `4c38aa1`) all 4 jobs success;
+  `DemonSoulsXbox.msix` **94,557,339 B** (release body: Commit `4c38aa1`,
+  workflow run 48625207713) — install this package; boot should now pass NP
+  init (the rest of that RPCS3 call sequence was verified already present).
 
 ## 6. Hardware Test Log
 
