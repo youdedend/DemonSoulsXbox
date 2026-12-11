@@ -2234,7 +2234,15 @@ static int vp_get_vs(const rsx_state* st)
 
     static char hlsl[262144];
     int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
-    if (ni <= 0) return -1;
+    if (ni <= 0) {
+        /* Was silent: a failed decompile made vp_get_vs return -1 and the
+         * draw fell back to the primary (2-instruction) vertex program --
+         * the model then renders with the wrong transform, which looks like
+         * exploded geometry. */
+        fprintf(stderr, "[VP] decompile FAIL (hash=0x%08X vlen=%u ni=%d)%c",
+                hash, vlen, ni, 10);
+        return -1;
+    }
     if (getenv("VP_DUMP")) { static int _d=0; if (PS3_LOG_FIRST(_d, 4)) {
         FILE* f = fopen("vp2_dump.hlsl", _d==1 ? "w" : "a");
         if (f) { fprintf(f, "/* per-draw VS hash pending, %d instrs */%s%s", ni, hlsl, "\n"); fclose(f); } } }
@@ -5875,6 +5883,12 @@ static void render_frame(void)
             g_rsx_hud.miss = s_perf_pso_miss;
             g_rsx_hud.pso_s = s_perf_pso;
             g_rsx_hud.guest_pct = 100.0 * (fr - s_perf_rf) / fr;
+            g_rsx_hud.tex_s = s_perf_tex;
+            g_rsx_hud.rf_s = s_perf_rf;
+            g_rsx_hud.ntex = s_perf_ntex;
+            g_rsx_hud.nverts = s_perf_nverts;
+            g_rsx_hud.pso_calls = s_perf_pso_calls;
+            g_rsx_hud.fp_n = s_d3d.vp_fp_n;
             s_perf_frame = 0.0; s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
             s_perf_gpu = 0.0; s_perf_pre = 0.0; s_perf_srv = 0.0; s_perf_pso = 0.0;
             s_perf_pso_calls = 0; s_perf_pso_miss = 0; s_perf_pso_hashbytes = 0;
@@ -6774,7 +6788,14 @@ void rsx_vtx_pos_dbg(const rsx_state* state, const float* v, u32 n)
 
 static void vp_attrs_dbg(const rsx_state* state)
 {
-    if (!env_on("VP_ATTRS", &s_env_vp_attrs)) return;
+    /* Default ON (the PERF lesson): the console cannot set env vars, and the
+     * vertex layouts the real draws use are the first thing a broken mesh
+     * needs -- the fixed first-five printf at set_vertex_attribs is consumed
+     * by boot-time setup. VP_ATTRS=0 restores the old behaviour. Deduped by
+     * layout signature below, so the cost is a handful of lines per run. */
+    { static int on = -1;
+      if (on < 0) { const char* e = getenv("VP_ATTRS"); on = e ? atoi(e) : 1; }
+      if (!on) return; }
     /* VP_ATTRS_FP=<hex shader_program>: dump only the draws that use one
      * fragment program. Without it the first six draws are whatever the frame
      * happens to start with, which is never the mesh being investigated. */
@@ -6788,9 +6809,14 @@ static void vp_attrs_dbg(const rsx_state* state)
      * register instead -- which is exactly the case worth seeing. */
     { u32 mask = 0;
       for (int i = 0; i < 16; i++) if (state->vertex_attribs[i].enabled) mask |= 1u << i;
-      static u32 seen[16]; static int ns = 0;
+      /* Signature, not just the mask: two meshes can enable the same slots
+       * with different strides/offsets, and a wrong stride is exactly what
+       * explodes a mesh. */
+      mask ^= state->vertex_attribs[0].stride * 0x9E3779B1u;
+      mask ^= (u32)state->vertex_attribs[0].offset << 16;
+      static u32 seen[24]; static int ns = 0;
       for (int i = 0; i < ns; i++) if (seen[i] == mask) return;
-      if (ns >= 16) return;
+      if (ns >= 24) return;
       seen[ns++] = mask; }
     fprintf(stderr, "[VPATTR] --- fp=0x%X ---%c", state->shader_program, 10);
     fprintf(stderr, "[VPATTR] divider_op=0x%08X\n", state->frequency_divider_op);
@@ -7934,6 +7960,10 @@ static void d3d12_set_vertex_attribs(void* ud, const rsx_state* state)
 {
     (void)ud;
     s_d3d.current_rsx_state = state;
+
+    /* Every layout this title draws with, deduped and on by default (see
+     * vp_attrs_dbg) -- called here so indexed/list/strip paths all report. */
+    vp_attrs_dbg(state);
 
     /* Log enabled vertex attributes for debugging. RSX_VTXDBG=<N> raises the
      * cap: the fixed 5 were all consumed by boot-time setup, so the layouts the

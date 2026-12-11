@@ -393,15 +393,23 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
 
     hud_vert* v = (hud_vert*)hud.vb_ptr;
     int n = 0;
-    char l0[48], l1[48], l2[48];
-    if (g_rsx_hud.fps > 0.0) snprintf(l0, sizeof l0, "FPS   %.1f", g_rsx_hud.fps);
-    else                     snprintf(l0, sizeof l0, "FPS   --.-");
-    snprintf(l1, sizeof l1, "PSO   %d miss", g_rsx_hud.miss);
-    snprintf(l2, sizeof l2, "guest %.0f%%   pso %.2fs", g_rsx_hud.guest_pct,
-             g_rsx_hud.pso_s);
+    char l0[64], l1[64], l2[64], l3[64];
+    if (g_rsx_hud.fps > 0.0)
+        snprintf(l0, sizeof l0, "FPS   %.1f   (%.1f ms)", g_rsx_hud.fps,
+                 1000.0 / g_rsx_hud.fps);
+    else
+        snprintf(l0, sizeof l0, "FPS   --.-");
+    snprintf(l1, sizeof l1, "guest %.0f%%   pso %.2fs   miss %d   fp %d",
+             g_rsx_hud.guest_pct, g_rsx_hud.pso_s, g_rsx_hud.miss,
+             g_rsx_hud.fp_n);
+    snprintf(l2, sizeof l2, "tex %d (%.2fs)   draws %d   vtx %.0fk",
+             g_rsx_hud.ntex, g_rsx_hud.tex_s, g_rsx_hud.pso_calls,
+             g_rsx_hud.nverts / 1000.0);
+    snprintf(l3, sizeof l3, "render %.2fs   %ux%u", g_rsx_hud.rf_s, w, h);
     n = hud_line(v, n, l0, HUD_X0, HUD_Y0, (float)w, (float)h, NULL);
     n = hud_line(v, n, l1, HUD_X0, HUD_Y0 + HUD_LINE_H, (float)w, (float)h, NULL);
     n = hud_line(v, n, l2, HUD_X0, HUD_Y0 + 2 * HUD_LINE_H, (float)w, (float)h, NULL);
+    n = hud_line(v, n, l3, HUD_X0, HUD_Y0 + 3 * HUD_LINE_H, (float)w, (float)h, NULL);
     if (n <= 0) return;
     /* The vertex buffer stays persistently mapped (UPLOAD heap): the GPU
      * reads it when the backend executes this command list. */

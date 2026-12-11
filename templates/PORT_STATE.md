@@ -381,6 +381,28 @@ traceable:
   `[PERF]` MISS should collapse to warmup-only (menus already 0). If a
   PSO still fails, the recipe + tex-units line now carry the cause.
 
+### 5.10 Log-8: PSO-fallback cause disproved; HUD detail + VP diagnostics
+
+- **Evidence (log-8, run with `7cd2d50`, 5 screenshots + video):** user
+  verdict — "FPS is good" (menus 40–45, `0 MISS`, `fp=108`), HUD visible
+  but "need more details", fullscreen fine, **character maker still
+  broken and visually unchanged from log-7** → **`[FP] PSO FAIL` = 0 in
+  log-8, so the fallback-as-visual-cause theory is disproved**; the
+  breakage is elsewhere (silent VP decompiler skips and wrong vertex
+  layouts are the open leads; record-time constants, index runs, input
+  ATTR layout and o[]→TEXCOORD mapping were audited and are correct).
+- **Fix/enabler:** HUD now prints FPS+frame ms, guest%/pso/miss/fp,
+  tex calls+time/draws/verts, render ms and resolution (4 lines, new
+  stats fields in `rsx_hud_stats`). Vertex diagnostics default ON:
+  `vp_attrs_dbg` dedupes by layout signature (mask+stride+offset,
+  `VP_ATTRS=0` to disable) and is called from `set_vertex_attribs` so
+  every draw path reports; `vp_get_vs` logs `[VP] decompile FAIL` (was
+  silent → draw fell back to the 2-instruction primary VS = exploded
+  mesh); the decompiler prints skipped op counts and the exact
+  unhandled vec/scalar opcode ids (was `(void)`-discarded).
+- **Gates:** balance deltas vs HEAD 0; ci_check, preflight, pytest
+  30+16, gen_hle_nids 83; gcc -Wall clean for decompiler + guarded TU.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`

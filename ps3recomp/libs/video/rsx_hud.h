@@ -14,7 +14,13 @@ typedef struct rsx_hud_stats {
     double fps;
     double pso_s;
     double guest_pct;
+    double tex_s;       /* texture upload time in the window  */
+    double rf_s;        /* render_frame time in the window    */
     int    miss;
+    int    ntex;        /* texture upload calls               */
+    int    nverts;      /* vertices converted                 */
+    int    pso_calls;   /* guest-FP PSO lookups ~= draw count */
+    int    fp_n;        /* cached fragment pipelines          */
 } rsx_hud_stats;
 
 extern rsx_hud_stats g_rsx_hud;

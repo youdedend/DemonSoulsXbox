@@ -465,6 +465,11 @@ static int rsx_vp_decompile_impl(
                 break;
             default:
                 n_flow_skipped++;
+                { static u32 seen_ops = 0;   /* one line per opcode id */
+                  if (vec_op < 32 && !(seen_ops & (1u << vec_op))) {
+                      seen_ops |= 1u << vec_op;
+                      fprintf(stderr, "[VP] unhandled vec op 0x%02X "
+                              "(emitted as a no-op)%c", vec_op, 10); } }
                 emit(&b, "    /* TODO: unhandled VP vec op */\n");
                 handled = 0;
                 break;
@@ -554,6 +559,11 @@ static int rsx_vp_decompile_impl(
                 break;
             default:
                 n_flow_skipped++;
+                { static u32 seen_ops = 0;   /* one line per opcode id */
+                  if (sca_op < 32 && !(seen_ops & (1u << sca_op))) {
+                      seen_ops |= 1u << sca_op;
+                      fprintf(stderr, "[VP] unhandled scalar op 0x%02X "
+                              "(emitted as a no-op)%c", sca_op, 10); } }
                 emit(&b, "    /* TODO: VP flow-control op skipped */\n");
                 rhs[0]='\0';
                 break;
@@ -696,8 +706,10 @@ static int rsx_vp_decompile_impl(
         "    return Out;\n"
         "}\n");
 
-    (void)n_cond_skipped;
-    (void)n_flow_skipped;
+    if (n_cond_skipped || n_flow_skipped)
+        fprintf(stderr, "[VP] decompile skipped ops: %d cond, %d flow "
+                "(affected paths compute wrong values)%c",
+                n_cond_skipped, n_flow_skipped, 10);
     if (o.overflow) return -1;
     return instrs;
 }
