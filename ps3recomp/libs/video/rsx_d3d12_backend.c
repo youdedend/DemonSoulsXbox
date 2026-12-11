@@ -46,6 +46,7 @@
 #include <dxgi1_4.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include "rsx_hud.h"
 
 /* Link libraries */
 #pragma comment(lib, "d3d12.lib")
@@ -247,6 +248,7 @@ typedef struct {
     int vs_idx;             /* VPVSEntry slot this PSO's VS came from */
     u32 vs_hash;            /* validates the slot hasn't been evicted */
     u32 gen;
+    u32 last;               /* LRU stamp: s_d3d.frame_count at insert/last hit */
     u32 blend;              /* packed guest blend key (enable+factors+eq, PSO key) */
     int nrt;                /* bound colour target count (PSO key)       */
     u32 rtfmt;              /* DXGI format of the colour targets (PSO key) */
@@ -269,7 +271,12 @@ typedef struct {
  * single frame, so the FIFO evicted entries that were needed again immediately
  * and ~17 shaders were recompiled EVERY frame -- about half the frame's CPU
  * time. Entries are small (a PSO pointer plus key fields). */
-#define VP_FP_CACHE 256
+#define VP_FP_CACHE 1024 /* Demon's Souls gameplay log-6: pso 50-63s/20f with
+                          * 1654-2160 MISS per 20 frames (~83 recompiles per
+                          * frame) at 256 -- menus miss nothing, gameplay misses
+                          * constantly: capacity plus FIFO (a working set just
+                          * over the cap recompiles everything every pass).
+                          * LRU eviction + 4x the entries. */
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -2635,8 +2642,10 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             s_d3d.vp_fp[i].rtfmt == (u32)rtfmt && s_d3d.vp_fp[i].ctrl == ctrl &&
             s_d3d.vp_fp[i].ucode_hash == uhash && s_d3d.vp_fp[i].cmask == cmask &&
             s_d3d.vp_fp[i].cull == cull &&
-            s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs)
+            s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs) {
+            s_d3d.vp_fp[i].last = (u32)s_d3d.frame_count;   /* LRU touch */
             return s_d3d.vp_fp[i].pso;
+        }
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
@@ -3018,6 +3027,20 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                    fp_addr, hr, (int)nrt, (unsigned)rtfmt, (unsigned)blend,
                    (unsigned long long)zs, (unsigned)cull, (unsigned)cmask,
                    (unsigned)ctrl, (unsigned)cube_mask, vs_idx, uhash);
+        /* Which texture units the translated program actually SAMPLES (the
+         * source declares all 16 either way, so only the sample sites matter;
+         * rsx_texscale is skipped by the digit/'[' check). The VP root sig
+         * covers t0-s3 only: a mask with bits >=4 is the E_INVALIDARG
+         * signature (the failing character-maker draws, log-6). */
+        { u32 units = 0; const char* s = hlsl;
+          while ((s = strstr(s, "rsx_tex")) != NULL) {
+              const char* p = s + 7; u32 u = 0; int ok = 0;
+              if (*p == '[') p++;
+              if (*p >= '0' && *p <= '9') { u = (u32)strtoul(p, NULL, 10); ok = 1; }
+              if (ok && u < 16) units |= 1u << u;
+              s = (p > s + 7) ? p : s + 7; }
+          fprintf(stderr, "[FP] PSO FAIL tex-units=0x%X%s%c", units,
+                  (units & ~0xFu) ? " (UNIT>=4: root sig covers t0-s3 only)" : "", 10); }
         { static int _fd=0; if (_fd < 8) {
             char p[64];
             snprintf(p, sizeof p, "fp_fail_%02d.hlsl", _fd++);
@@ -3034,16 +3057,22 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     { static int _ok=0; if (PS3_LOG_FIRST(_ok, 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
     rdoc_name((ID3D12Object*)pso, "pso fp 0x%08X ucode %08X vs %d", fp_addr, uhash, vs_idx);
 
-    /* insert (evict oldest when full) */
+    /* insert (evict the least-recently-hit entry when full -- LRU; log-6
+     * gameplay at cap 256 recompiled ~83 pipelines EVERY frame because FIFO
+     * rotated out entries that were still drawing) */
     if (s_d3d.vp_fp_n >= VP_FP_CACHE) {
-        if (s_d3d.vp_fp[0].pso) s_d3d.vp_fp[0].pso->lpVtbl->Release(s_d3d.vp_fp[0].pso);
-        memmove(&s_d3d.vp_fp[0], &s_d3d.vp_fp[1], sizeof(VPFPEntry) * (VP_FP_CACHE - 1));
+        u32 oldest = s_d3d.vp_fp[0].last; int oi = 0;
+        for (int i = 1; i < VP_FP_CACHE; i++)
+            if (s_d3d.vp_fp[i].last < oldest) { oldest = s_d3d.vp_fp[i].last; oi = i; }
+        if (s_d3d.vp_fp[oi].pso) s_d3d.vp_fp[oi].pso->lpVtbl->Release(s_d3d.vp_fp[oi].pso);
+        if (oi) memmove(&s_d3d.vp_fp[0], &s_d3d.vp_fp[1], sizeof(VPFPEntry) * oi);
         s_d3d.vp_fp_n = VP_FP_CACHE - 1;
     }
     s_d3d.vp_fp[s_d3d.vp_fp_n].fp_addr = fp_addr;
     s_d3d.vp_fp[s_d3d.vp_fp_n].vs_idx  = vs_idx;
     s_d3d.vp_fp[s_d3d.vp_fp_n].vs_hash = vs_hash;
     s_d3d.vp_fp[s_d3d.vp_fp_n].gen     = s_d3d.vp_gen;
+    s_d3d.vp_fp[s_d3d.vp_fp_n].last    = (u32)s_d3d.frame_count;
     s_d3d.vp_fp[s_d3d.vp_fp_n].blend   = blend;
     s_d3d.vp_fp[s_d3d.vp_fp_n].nrt     = nrt;
     s_d3d.vp_fp[s_d3d.vp_fp_n].rtfmt   = (u32)rtfmt;
@@ -5820,7 +5849,7 @@ static void render_frame(void)
             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
             fprintf(stderr, "[PERF] %.2f fps | tex %.2fs (%.0f%%, %d calls) | vtx %.2fs"
                             " (%.0f%%, %.0fk verts) | render_frame %.2fs (%.0f%%)"
-                            " | prepass %.2fs (%.0f%%) [srv %.2fs %.0f%% | pso %.2fs %.0f%% %d calls %d MISS %dKB hashed] | guest %.2fs (%.0f%%)%c",
+                            " | prepass %.2fs (%.0f%%) [srv %.2fs %.0f%% | pso %.2fs %.0f%% %d calls %d MISS %dKB hashed] | guest %.2fs (%.0f%%) fp=%d%c",
                     20.0 / fr,
                     s_perf_tex, 100.0 * s_perf_tex / fr, s_perf_ntex,
                     s_perf_vtx, 100.0 * s_perf_vtx / fr,
@@ -5830,7 +5859,14 @@ static void render_frame(void)
                     s_perf_srv, 100.0 * s_perf_srv / fr,
                     s_perf_pso, 100.0 * s_perf_pso / fr,
                     s_perf_pso_calls, s_perf_pso_miss, s_perf_pso_hashbytes / 1024,
-                    fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr, 10);
+                    fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr,
+                    s_d3d.vp_fp_n, 10);
+            /* Mirror the window into the HUD's stats block (rsx_hud.c reads it
+             * at present time; it refreshes with this print, every 20 frames). */
+            g_rsx_hud.fps = 20.0 / fr;
+            g_rsx_hud.miss = s_perf_pso_miss;
+            g_rsx_hud.pso_s = s_perf_pso;
+            g_rsx_hud.guest_pct = 100.0 * (fr - s_perf_rf) / fr;
             s_perf_frame = 0.0; s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
             s_perf_gpu = 0.0; s_perf_pre = 0.0; s_perf_srv = 0.0; s_perf_pso = 0.0;
             s_perf_pso_calls = 0; s_perf_pso_miss = 0; s_perf_pso_hashbytes = 0;
@@ -5952,6 +5988,17 @@ static void render_frame(void)
 skip_dump_consider: ;
     guest_fb_present(fi);
     composite_present(fi);
+    /* In-game performance HUD (rsx_hud.c): drawn here while the target is
+     * still RENDER_TARGET, before the end-of-frame PRESENT barrier. HUD=0
+     * disables it; default is on (user ask: "show performance on screen"). */
+    { static int hud = -1;
+      if (hud < 0) { const char* e = getenv("HUD"); hud = e ? atoi(e) : 1; }
+      if (hud && s_d3d.rtv_heap && s_d3d.cmd_list) {
+          D3D12_CPU_DESCRIPTOR_HANDLE hrtv = {0};
+          s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &hrtv);
+          hrtv.ptr += (unsigned long long)fi * s_d3d.rtv_descriptor_size;
+          rsx_hud_pass(s_d3d.device, s_d3d.cmd_list, hrtv, s_d3d.width, s_d3d.height);
+      } }
     int dumping = (s_d3d.dump_frames_left > 0 && s_d3d.readback_buf
                    && s_d3d.dump_skip_left == 0);
     { static int mind2 = -1;

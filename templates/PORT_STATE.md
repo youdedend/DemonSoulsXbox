@@ -300,6 +300,50 @@ traceable:
   path; then fix whatever the breakdown names as the frame cost; root-cause
   the E_INVALIDARG from the dumped HLSL.
 
+### 5.8 Miss-storm fix + HUD (2026-12-11): log-6 root causes closed
+
+- **Evidence (log-6, `[PERF]` ×247 flowing after `ece7501`):** menus
+  25–29 fps with `guest 98%`; gameplay **0.16–0.21 fps** with
+  `render_frame 96–100%`, **`pso` 50–63 s per 20-frame window** and
+  **1654–2160 PSO MISS per 20 frames (~83 recompiles per frame)**,
+  hashed 4.9–6.4 MB/20f — every gameplay frame re-ran ~83 full
+  decompile+D3DCompile cycles. `[VP] pipeline ready` appears exactly once,
+  so `vp_gen` is stable in steady state; the storm is cache **capacity
+  plus FIFO**: at `VP_FP_CACHE=256` the gameplay working set exceeds the
+  cap and the rotate evicts entries that are still drawing (menus fit and
+  miss nothing — same code path). The `[FP] PSO FAIL` recipe is identical
+  across all 64 (capped) hits (`fp=0x014B4A01 hr=0x80070057 nrt=1
+  rtfmt=28 … uhash=558964F6`): D3DCompile succeeds, so
+  `CreateGraphicsPipelineState` rejects the pair — static analysis points
+  at resource bindings: the decompiled PS declares/samples units from a
+  16-unit field while `vp_root_sig` covers t0–s3 only (a sample at unit
+  ≥4 ⇒ E_INVALIDARG ⇒ no cache insert ⇒ recompile every frame ⇒ the
+  draw falls back to `vpso` = the visible glitch).
+- **Shipped in this build:**
+  1. **PSO cache LRU + 4x size:** `VP_FP_CACHE` 256→1024, `last` LRU stamp
+     on hit/insert, least-recently-hit eviction (releases the evicted PSO);
+     `[PERF]` line gains `fp=<entries>` to watch capacity next run.
+  2. **HUD (issue 1):** new `ps3recomp/libs/video/rsx_hud.c` + `rsx_hud.h`
+     draws FPS / PSO-miss / guest% into the frame at present time (hooked
+     after `guest_fb_present(fi); composite_present(fi);`, still in
+     RENDER_TARGET, before the PRESENT barrier). Own heap/root-sig/PSO/VB,
+     lazy init, `HUD=0` disables (default on). Text comes from
+     `rsx_hud_font.h` — baked offline by `tools/gen_hud_font.c` (gcc +
+     `libs/font/stb_truetype.h` + `Assets/fonts/SourceSans3-VF.ttf`), so
+     the package loads no TTF at runtime.
+  3. **PSO-fail self-diagnosis:** on failure the backend now logs
+     `[FP] PSO FAIL tex-units=0x…` — the mask of texture units the
+     translated program actually samples (source declarations don't count:
+     all16 are declared either way). Bits ≥4 confirm the root-sig theory
+     from the log alone, no console file pull needed.
+- **Gates:** added-line paren/brace balance (net 0 vs HEAD); `ci_check`,
+  preflight, pytest, `gen_hle_nids` as usual; D3D12 C compiles only in CI.
+- **Next:** read the next log's `tex-units` mask — if ≥0x10, widen
+  `vp_root_sig` (SRV table + sampler tables to 16, per-draw window 4→16,
+  defaults for unbound units) and re-test the character maker; re-measure
+  `[PERF]` `fp=`/MISS after the LRU change (target: gameplay misses ≈ 0
+  after warmup). Ask the user to confirm issue 2 (fullscreen) is resolved.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`
