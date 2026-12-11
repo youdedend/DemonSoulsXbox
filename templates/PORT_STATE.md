@@ -419,6 +419,13 @@ traceable:
   updated: public repo proceeds to the release asset checks (still
   requires published release + exactly one `EBOOT.elf`).
 - **Gates:** ci_check, preflight PASSED, pytest 30+16, YAML parses.
+- **Result:** run **48876728747** green **4/4** (uwp-build,
+  host-regressions, host-boot-smoke, **Publish ✓** — the first publish
+  since the repo went public); msix **94,558,926 B** @21:52 UTC replaces
+  the `d15c1e8`-era asset. The `private-eboot` release (28,222,408 B,
+  published) was restored by the owner after the first attempt failed at
+  "Select recomp sources" (release not found). Auto-issues #47/#48 are
+  stale (this token cannot write issues).
 
 ## 6. Hardware Test Log
 
