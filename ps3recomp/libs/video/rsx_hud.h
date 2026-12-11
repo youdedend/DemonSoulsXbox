@@ -3,6 +3,9 @@
 #ifndef RSX_HUD_H
 #define RSX_HUD_H
 
+#ifdef _WIN32 /* the D3D12 types below: host (Linux) builds see an empty
+               * declaration block, matching rsx_d3d12_backend.c's guard */
+
 #include <d3d12.h>
 
 /* Window stats mirrored from the backend's [PERF] print -- the same numbers
@@ -20,5 +23,7 @@ extern rsx_hud_stats g_rsx_hud;
  * RENDER_TARGET state). No-op when HUD=0 or initialization failed. */
 void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
                   D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned w, unsigned h);
+
+#endif /* _WIN32 */
 
 #endif /* RSX_HUD_H */

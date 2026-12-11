@@ -12,6 +12,10 @@
  * SourceSans3-VF.ttf: no TTF loading, no packaging, no runtime IO.
  *
  * Env: HUD=0 disables (default on -- user ask: "show performance on screen"). */
+#ifdef _WIN32 /* whole file: D3D12-only, like rsx_d3d12_backend.c (host builds
+               * compile an empty TU -- the Linux smoke job globs every
+               * libs/video C file) */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -432,3 +436,5 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
     cl->lpVtbl->IASetVertexBuffers(cl, 0, 1, &vbv);
     cl->lpVtbl->DrawInstanced(cl, (UINT)n, 1, 0, 0);
 }
+
+#endif /* _WIN32 */
