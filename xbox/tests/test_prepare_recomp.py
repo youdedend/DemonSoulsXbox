@@ -132,7 +132,7 @@ class PrepareTests(unittest.TestCase):
             self.assertIn('RECOMP_BUILD_KIND=full', envfile.read_text())
             self.assertFalse((Path(tmp) / 'ds-private-recomp/input').exists())
 
-    def test_private_release_download_requires_private_and_exact_asset(self):
+    def test_private_release_download_allows_public_and_requires_exact_asset(self):
         import json
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -150,11 +150,21 @@ class PrepareTests(unittest.TestCase):
             with patch.dict(os.environ, env, clear=True), patch.object(p.subprocess, 'run', fake_run):
                 p.download_private_release(root / 'input', root)
                 self.assertEqual((root / 'input').read_bytes(), b'test')
+            # Owner decision 2026-12-11: a public repository is allowed (the
+            # private Actions minutes quota ran out); the release must still be
+            # published and carry exactly one EBOOT.elf asset of valid size.
+            def fake_public(args, **kwargs):
+                if args[1:3] == ['repo', 'view']:
+                    return subprocess.CompletedProcess(args, 0, stdout=b'{"isPrivate":false}')
+                if args[1:3] == ['release', 'view']:
+                    body = {'isDraft': False, 'assets': [{'name': 'other.bin', 'size': 4}]}
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps(body).encode())
+                self.fail('unexpected download without an EBOOT.elf asset')
             with patch.dict(os.environ, env, clear=True), patch.object(p.subprocess, 'run',
-                    return_value=subprocess.CompletedProcess([], 0, stdout=b'{"isPrivate":false}')) as call:
+                    side_effect=fake_public) as call:
                 with self.assertRaises(ValueError):
                     p.download_private_release(root / 'input', root)
-                self.assertEqual(call.call_count, 1)
+                self.assertEqual(call.call_count, 2)
 
     def test_private_release_not_used_on_pr_or_stub(self):
         for event, mode in [('pull_request', 'auto'), ('workflow_dispatch', 'stub')]:

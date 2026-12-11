@@ -434,7 +434,10 @@ jobs:
                process.env.RECOMP_SOURCE === 'private-release' || process.env.RECOMP_MODE === 'full');
             if (requested) {
               const info = await github.rest.repos.get(context.repo);
-              if (!info.data.private) core.setFailed('Full recomp requires a private repository: public Actions artifacts are not owner-only.');
+              // Owner decision 2026-12-11: full builds stay enabled on this
+              // public repository (the private Actions minutes quota ran out).
+              // Readers can download Actions artifacts; the owner accepted that.
+              if (!info.data.private) core.notice('Public repository: full recomp artifacts are readable by repository readers (owner-authorized).');
             }
 
       - name: Select public stub or private full recomp sources
@@ -1034,9 +1037,11 @@ jobs:
               ? 'Xbox Dev Mode (rolling)' : 'Xbox Dev Mode (dry-run)';
             const { owner, repo } = context.repo;
             const repoInfo = await github.rest.repos.get({ owner, repo });
-            if (!repoInfo.data.private && process.env.RECOMP_KIND !== 'hardware-dry-run') {
-              core.notice('Public repository: full recomp is not published to a release. Actions artifact access follows repository permissions.');
-              return;
+            if (!repoInfo.data.private) {
+              // Owner decision 2026-12-11: publish the rolling release from this
+              // public repository too (private Actions minutes were exhausted;
+              // the repository stays public by the owner's choice).
+              core.notice('Public repository: publishing the rolling release anyway (owner-authorized).');
             }
             const ref = `tags/${tag}`;
             const assets = [

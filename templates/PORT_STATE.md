@@ -403,6 +403,23 @@ traceable:
 - **Gates:** balance deltas vs HEAD 0; ci_check, preflight, pytest
   30+16, gen_hle_nids 83; gcc -Wall clean for decompiler + guarded TU.
 
+### 5.11 Repo public by owner decision; three public-repo gates removed
+
+- **Context:** the private Actions-minutes quota ran out mid-run (runs
+  48822766538+ got no runners:2–5 s instant failures), so the owner
+  flipped `youdedend/DemonSoulsXbox` to **public** (free minutes) and
+  directed: keep it public, start the build. The repo was private for
+  every earlier full build.
+- **Change (owner-authorized, documented inline):** three gates that
+  fail-closed on public repos now proceed with a notice instead —
+  (1) `uwp-port.yml` "Enforce private storage" no longer
+  `core.setFailed`, (2) the publish script no longer returns before
+  uploading the rolling release, (3) `prepare_recomp.py`
+  `download_private_release` no longer raises on a public repo. Test
+  updated: public repo proceeds to the release asset checks (still
+  requires published release + exactly one `EBOOT.elf`).
+- **Gates:** ci_check, preflight PASSED, pytest 30+16, YAML parses.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`

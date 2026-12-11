@@ -148,7 +148,11 @@ def download_private_release(dest, work):
     info = subprocess.run([gh, 'repo', 'view', repo, '--json', 'isPrivate'],
                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if json.loads(info.stdout).get('isPrivate') is not True:
-        raise ValueError('Private release input requires a private repository')
+        # Owner decision 2026-12-11: full builds run on this public repository
+        # (the private Actions minutes quota ran out). This visibility gate was
+        # removed together with the workflow's two other public-repo gates.
+        print('prepare_recomp: public repository, private-release input allowed',
+              file=sys.stderr)
     info = subprocess.run([gh, 'release', 'view', 'private-eboot', '--repo', repo,
                            '--json', 'isDraft,assets'],
                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
