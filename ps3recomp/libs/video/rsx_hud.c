@@ -69,7 +69,7 @@ static const char* hud_ps_src =
     "Texture2D ftex : register(t0);\n"
     "SamplerState smp : register(s0);\n"
     "struct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };\n"
-    "float4 main(PSIn i) { float a = ftex.Sample(smp, i.uv).r; return float4(i.col.rgb, i.col.a * a); }\n";
+    "float4 main(PSIn i) : SV_Target { float a = ftex.Sample(smp, i.uv).r; return float4(i.col.rgb, i.col.a * a); }\n";
 
 static int hud_init(ID3D12Device* dev)
 {

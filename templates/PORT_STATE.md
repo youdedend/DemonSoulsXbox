@@ -344,6 +344,43 @@ traceable:
   `[PERF]` `fp=`/MISS after the LRU change (target: gameplay misses ≈ 0
   after warmup). Ask the user to confirm issue 2 (fullscreen) is resolved.
 
+### 5.9 Log-7: fullscreen confirmed; HUD compile bug + unit-4 root cause
+
+- **Evidence (log-7, run with `0009ed5`):** user confirms **issue 2
+  (fullscreen) solved** — the §5.7 viewport scaling works. Remaining:
+  (1) HUD absent — `[HUD] D3DCompile(ps_5_0) failed ... X3503: 'main':
+  function return value missing semantics` (the HUD pixel shader entry
+  lacked `: SV_Target`, so init failed and the HUD disabled itself);
+  (4) character-maker glitch — **`[FP] PSO FAIL tex-units=0x1B`** =
+  units 0,1,3,**4** sampled,4601 fails/run: the decompiled PS samples
+  t4 but `vp_root_sig` covered t0–s3 only → `CreateGraphicsPipelineState`
+  E_INVALIDARG every attempt → no cache insert (per-draw recompile) →
+  fallback `vpso` (wrong shader = the visible glitch). Issue 3 is only
+  partly better: menus 27–30 fps at **0 MISS / fp=12** (the LRU cache
+  works where the working set fits), but the FAIL storm keeps gameplay
+  windows at 0.14–0.42 fps with 566–1890 MISS (fp=38).
+- **Shipped in this build:**
+  1. **HUD fixed:** `: SV_Target` on `rsx_hud.c`'s PS entry (one line;
+     the init-failure path did its job — logged once, no retry storm).
+  2. **16-unit texture path (the #4 fix):** root signature widened
+     (SRV table t0–t15, sampler tables s0–s15, 19 root params — root
+     cost 19 DWORDs, well under the 64 limit); per-draw SRV window
+     4→16 (`SRV_HEAP_SIZE`, `d*16` fill/bind strides); draw record
+     `tex/tex_rt/tex_ds[16]`, `cur_texs[16]`, capture loops ×3,
+     `SET_TEXTURE` gate `unit<16`, cube-mask/retarget loops, ds-touch /
+     ds-convert / RT-transition loops, sampler bind loop, `samp_bound[16]`
+     — unbound units get the existing null-SRV / default-sampler path.
+     Texture uploads for units 4–15 ride the same `vp_upload_tex_slot`
+     (VP_TEX_SLOTS=192, frame-evicted).
+  3. **Log hygiene:** the now-unconditional `tex-units` line is capped
+     at 16 (`PS3_LOG_FIRST`); the stale "t0-t3" comments updated.
+- **Gates:** net added/removed paren+brace balance 0 vs HEAD; ci_check,
+  preflight, pytest, gen_hle_nids green (D3D12 C compiles only in CI).
+- **Next:** console run — expect `[HUD] initialized` + visible FPS
+  overlay, **zero** `[FP] PSO FAIL`, character maker correct; gameplay
+  `[PERF]` MISS should collapse to warmup-only (menus already 0). If a
+  PSO still fails, the recipe + tex-units line now carry the cause.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`
