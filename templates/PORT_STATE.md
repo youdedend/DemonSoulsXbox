@@ -269,6 +269,37 @@ traceable:
   **94,556,367 B** (release body: Commit `a437d1c`, run 48632514177) —
   install this package.
 
+### 5.7 Optimisation phase opened (2026-12-11): game renders —4 issues triaged
+
+- **Evidence:** user run (logs `ds_boot.log-5` / `ds_runtime.log-5` + two
+  screenshots): the game boots to the Maiden-in-Black intro and the Create
+  Profile screen; saves/edat decrypt; audio at real-time cadence. User
+  reports: (1) no performance display on screen, (2) not full screen,
+  (3) <1 fps, (4) graphics glitches in the character maker.
+- **Diagnosis:**
+  - (2) confirmed from screenshots: 720p content top-left (~2/3 of the
+    screen). Mechanism: the per-draw D3D viewport takes the guest's rect
+    (0,0,1280,720 = its surface clip) on the 1920x1080 swapchain; x/y
+    posscale is identity, so that rect IS the frame's screen placement.
+  - (3) needs measurement — the backend's `[PERF]` buckets (tex / vtx /
+    render_frame / prepass[srv|pso] / guest, PSO MISS counts) existed but
+    were env-gated off, so no run has carried them.
+  - (4) `[FP] PSO FAIL (fp=0x014B4A01, hr=0x80070057 E_INVALIDARG)` during
+    the character-maker phase — that guest fragment program's pipeline state
+    is rejected every attempt; its draws are the visible corruption.
+  - (1) the D2D overlay exists only pre-launch (released when the game
+    starts); the backend has no HUD path yet.
+- **Shipped in this build:** (a) fullscreen — display-target viewports scale
+  by swapchain/surface (1.5x here; both 16:9, no distortion; sub-viewport
+  passes such as reflections scale proportionally; offscreen targets keep
+  guest pixels); (b) PSO-fail diagnostics — full state recipe logged
+  (cap 64) plus the first 8 failing translations dumped as `fp_fail_NN.hlsl`;
+  (c) `PERF` defaults ON so every future log carries `[PERF]` lines
+  (`PERF=0` restores the old behaviour).
+- **Next:** on-screen HUD (fps + the [PERF] buckets) on the backend present
+  path; then fix whatever the breakdown names as the frame cost; root-cause
+  the E_INVALIDARG from the dumped HLSL.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`

@@ -545,7 +545,10 @@ static double perf_now(void)
 static int perf_on(void)
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("PERF"); v = e ? atoi(e) : 0; }
+    /* Default ON: the console runs need the [PERF] breakdown in the log to
+     * find where frames go (the on-screen HUD reads the same counters).
+     * PERF=0 restores the old always-off behaviour. */
+    if (v < 0) { const char* e = getenv("PERF"); v = e ? atoi(e) : 1; }
     return v;
 }
 /* Debug switches read on every draw, quad or bind go through this: getenv
@@ -3005,7 +3008,27 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
     pb->lpVtbl->Release(pb);
     if (FAILED(hr)) {
-        static int _e3=0; if (PS3_LOG_FIRST(_e3, 16)) printf("[FP] PSO FAIL (fp=0x%08X, 0x%08lX)\n", fp_addr, hr);
+        /* The failing recipe, for offline root-cause: which state this
+         * combination of guest keys produced (Demon's Souls' character-maker
+         * glitch draws hit this with E_INVALIDARG). The translated HLSL goes
+         * with it so the shader side can be inspected without a console. */
+        static int _e3=0; if (PS3_LOG_FIRST(_e3, 64))
+            printf("[FP] PSO FAIL (fp=0x%08X hr=0x%08lX) nrt=%d rtfmt=%u blend=0x%X"
+                   " zs=0x%llX cull=%u cmask=%u ctrl=0x%X cube=0x%X vs=%d uhash=%08X\n",
+                   fp_addr, hr, (int)nrt, (unsigned)rtfmt, (unsigned)blend,
+                   (unsigned long long)zs, (unsigned)cull, (unsigned)cmask,
+                   (unsigned)ctrl, (unsigned)cube_mask, vs_idx, uhash);
+        { static int _fd=0; if (_fd < 8) {
+            char p[64];
+            snprintf(p, sizeof p, "fp_fail_%02d.hlsl", _fd++);
+            FILE* f = fopen(p, "w");
+            if (f) { fprintf(f, "/* fp=0x%08X hr=0x%08lX nrt=%d rtfmt=%u blend=0x%X"
+                           " zs=0x%llX cull=%u cmask=%u vs=%d uhash=%08X */\n%s\n",
+                           fp_addr, hr, (int)nrt, (unsigned)rtfmt, (unsigned)blend,
+                           (unsigned long long)zs, (unsigned)cull, (unsigned)cmask,
+                           vs_idx, uhash, hlsl);
+                  fclose(f);
+                  printf("[FP] dumped %s (fp=0x%08X)\n", p, fp_addr); } } }
         return NULL;
     }
     { static int _ok=0; if (PS3_LOG_FIRST(_ok, 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
@@ -5592,6 +5615,30 @@ static void render_frame(void)
                         dvp.TopLeftY = (float)dr->vp_y;
                         dvp.Width    = (float)dr->vp_w;
                         dvp.Height   = (float)dr->vp_h;
+                        /* Fullscreen (display target only): the guest draws its
+                         * display surface at its own surface clip (Demon's
+                         * Souls: 1280x720), so the frame lands in the
+                         * swapchain's top-left corner at two-thirds size.
+                         * Scale the guest rect by swapchain/surface so the
+                         * image fills the screen (both are 16:9 on Xbox -- no
+                         * distortion); a sub-viewport pass (this title's
+                         * reflections) scales proportionally and keeps its
+                         * place. Offscreen targets keep guest pixels: their
+                         * surfaces ARE the guest's size. */
+                        if (cur_rt < 0) {
+                            const rsx_state* gst = s_d3d.current_rsx_state;
+                            float gw = (gst && gst->surface_clip_w)
+                                    ? (float)gst->surface_clip_w : tw;
+                            float gh = (gst && gst->surface_clip_h)
+                                    ? (float)gst->surface_clip_h : th;
+                            if (gw > 0.0f && gh > 0.0f && (gw < tw || gh < th)) {
+                                const float sx = tw / gw, sy = th / gh;
+                                dvp.TopLeftX *= sx;
+                                dvp.TopLeftY *= sy;
+                                dvp.Width    *= sx;
+                                dvp.Height   *= sy;
+                            }
+                        }
                     }
                     D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,
                                       (LONG)(dvp.TopLeftX + dvp.Width),
