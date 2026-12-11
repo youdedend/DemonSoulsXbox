@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <initguid.h>   /* define the IID_* GUIDs this TU references (as the
+                         * backend does at rsx_d3d12_backend.c:41) */
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include "rsx_hud.h"
@@ -43,7 +45,7 @@ static ID3DBlob* hud_compile(const char* src, const char* entry, const char* tar
 {
     ID3DBlob* blob = NULL; ID3DBlob* err = NULL;
     HRESULT hr = D3DCompile(src, strlen(src), "rsx_hud", NULL, NULL,
-                            entry, target, 0, &blob, &err);
+                            entry, target, 0, 0, &blob, &err);
     if (FAILED(hr))
         fprintf(stderr, "[HUD] D3DCompile(%s) failed 0x%08lX: %s\n", target,
                 hr, err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
@@ -130,7 +132,8 @@ static int hud_init(ID3D12Device* dev)
                                             &IID_ID3D12CommandAllocator,
                                             (void**)&alloc);
         ID3D12GraphicsCommandList* cl = NULL;
-        dev->lpVtbl->CreateCommandList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        dev->lpVtbl->CreateCommandList(dev, 0 /* node mask */,
+                                       D3D12_COMMAND_LIST_TYPE_DIRECT,
                                        alloc, NULL,
                                        &IID_ID3D12GraphicsCommandList, (void**)&cl);
         if (!q || !alloc || !cl) { fprintf(stderr, "[HUD] cmd objects fail\n"); return -1; }
@@ -159,17 +162,18 @@ static int hud_init(ID3D12Device* dev)
         cl->lpVtbl->Close(cl);
         { ID3D12CommandList* lists[1]; lists[0] = (ID3D12CommandList*)cl;
           q->lpVtbl->ExecuteCommandLists(q, 1, lists); }
-        /* Wait for completion: a fence on the queue. */
+        /* Wait for completion by polling the fence (no event handle: keeps
+         * the UWP API surface to Sleep, which every UWP build allows). */
         {
             ID3D12Fence* fence = NULL;
             dev->lpVtbl->CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE,
                                      &IID_ID3D12Fence, (void**)&fence);
             if (fence) {
                 q->lpVtbl->Signal(q, fence, 1);
-                HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-                fence->lpVtbl->SetEventOnCompletion(fence, 1, ev);
-                WaitForSingleObject(ev, 5000);
-                CloseHandle(ev);
+                for (int spins = 0;
+                     fence->lpVtbl->GetCompletedValue(fence) < 1 && spins < 5000;
+                     spins++)
+                    Sleep(1);
                 fence->lpVtbl->Release(fence);
             }
         }
@@ -274,7 +278,8 @@ static int hud_init(ID3D12Device* dev)
         pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         pd.RasterizerState.DepthClipEnable = TRUE;
-        pd.RasterizerState.ScissorEnable = TRUE;
+        /* D3D12 has no ScissorEnable (D3D11-only): scissors are always
+         * active once RSSetScissorRects is called. */
         pd.DepthStencilState.DepthEnable = FALSE;
         pd.DepthStencilState.StencilEnable = FALSE;
         pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -413,9 +418,11 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
       cl->lpVtbl->SetDescriptorHeaps(cl, 1, heaps); }
     cl->lpVtbl->SetGraphicsRootSignature(cl, hud.sig);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE heap_base = {0};
-    hud.heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(hud.heap, &heap_base);
-    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, heap_base);
+    /* Root tables bind GPU handles (the heap is shader-visible, so the GPU
+     * base mirrors the CPU base at the same offset). */
+    D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu = {0};
+    hud.heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(hud.heap, &heap_gpu);
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, heap_gpu);
 
     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VERTEX_BUFFER_VIEW vbv = {0};
