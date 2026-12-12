@@ -424,8 +424,39 @@ traceable:
   since the repo went public); msix **94,558,926 B** @21:52 UTC replaces
   the `d15c1e8`-era asset. The `private-eboot` release (28,222,408 B,
   published) was restored by the owner after the first attempt failed at
-  "Select recomp sources" (release not found). Auto-issues #47/#48 are
-  stale (this token cannot write issues).
+  "Select recomp sources" (release not found). Auto-issues #47/#48 were
+  closed once the token's issue-write was re-verified (the old "cannot
+  write issues" note was stale).
+
+### 5.12 Log-9: load profile measured; VPFB heuristic retired; diagnostics gaps closed
+
+- **Evidence (log-9, build `291d6ad`):** HUD's four detail lines work
+  (user-visible); graphics "a bit better" (right class-preview knight now
+  correct, center character preview still flesh-garbled; gameplay has
+  floating gray shards); **load long**. Measured: launch→first flip
+  10.5 s (fine); the slow phase is **~50 s at ~9.8 fps with guest=100%**
+  (PERF windows at lines 673–6214) plus content hitches where fp jumps
+  13→62→99 (cold PSO compiles) — guest-bound, PS3-class, root cause not
+  yet isolated → SPU pool stats added (below). No `[VP] decompile FAIL`,
+  char-maker VSs compile (slots 4/5 = 67/72 instrs); layouts where
+  visible are uniform (stride 32, f32 xyz + f32 uv).
+- **Fixes:** (1) **VPFB garbage-projection heuristic default OFF** —
+  log-9 showed 6+ draws/frame with legitimate `c00=300` getting their
+  constants c0–c3 replaced by vkcube's hardcoded projection (exploded
+  geometry); `VP_FIXPROJ=1` forces, `VP_FIXPROJ_AUTO=1` restores the old
+  auto behaviour. (2) `vp_attrs_dbg` signature now includes the fp —
+  the arena reuses vertex addresses across scenes, so offset-only
+  dedupe hid every layout after the menus (log-9: zero VPATTR past
+  line 6120). (3) HUD `vtx` line: perf counters added to the indexed
+  cont path (showed 0k — it never counted). (4) SPU pool health:
+  `[spu] async dispatches/pool_hit/pool_miss` aggregate every 500
+  dispatches (load investigation). (5) decompiler summary message made
+  neutral (the "cond" counter is predicated-ops, stores are
+  condition-emitted).
+- **Open:** char-maker center preview (issue 4) — no root cause yet;
+  next log carries per-fp layouts + SPU stats.
+- **Gates:** balance vs HEAD 0; ci_check, preflight, pytest 30+16,
+  gen_hle_nids 83; gcc -Wall for host TUs.
 
 ## 6. Hardware Test Log
 

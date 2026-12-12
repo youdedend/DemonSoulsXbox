@@ -2207,6 +2207,14 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * Counting on worker entry let Join return zero and the guest reuse the
      * taskset while this job was still waiting to be scheduled. */
     ts_live_add(j->taskset_ea, +1);
+    /* Pool health during loads: async dispatch volume and how often no idle
+     * worker was available (a miss pays CreateThread). One aggregate line per
+     * 500 dispatches -- log-9's ~50 s guest-bound load needs this measured. */
+    static unsigned long long s_pool_hit = 0, s_pool_miss = 0;
+    { static unsigned long long s_ad = 0;
+      if ((++s_ad % 500) == 0)
+          fprintf(stderr, "[spu] async dispatches=%llu pool_hit=%llu pool_miss=%llu\n",
+                  s_ad, s_pool_hit, s_pool_miss); }
 #ifdef _WIN32
     /* 256MB RESERVE (not commit): the Bink SPU decoder's per-macroblock brsl
      * chains are deep host call chains with fat lifted frames -- a 1MB stack
@@ -2214,8 +2222,9 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * process death) the moment the real decode path first executed. */
     if (spu_task_pool_on()) {   /* fix 126: an idle task thread takes it */
         spu_pool_worker* w = spu_pool_take();
-        if (w) { w->job = j; SetEvent(w->ev); return 1; }
+        if (w) { s_pool_hit++; w->job = j; SetEvent(w->ev); return 1; }
     }
+    s_pool_miss++;
     HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!th) { spu_async_cancel(j); return 0; }
@@ -2225,7 +2234,8 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * mmap'd and committed on touch, so this reserves address space rather
      * than memory. The default is 512 KB on Darwin, half the 1 MB that blew
      * the guard page above. */
-    if (spu_task_pool_on() && spu_pool_hand(j)) return 1;   /* fix 126: an idle task thread takes it */
+    if (spu_task_pool_on() && spu_pool_hand(j)) { s_pool_hit++; return 1; }   /* fix 126: an idle task thread takes it */
+    s_pool_miss++;
     pthread_t th;
     pthread_attr_t attr;
     pthread_attr_init(&attr);

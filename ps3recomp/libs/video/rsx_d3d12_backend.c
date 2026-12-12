@@ -569,6 +569,7 @@ static int env_on(const char* name, int* cache)
     return *cache;
 }
 static int s_env_noalphatest = -1, s_env_vp_nofixproj = -1, s_env_vp_fixproj = -1,
+           s_env_vp_fixproj_auto = -1,
            s_env_vp_attrs = -1, s_env_vtx_dump = -1, s_env_movie_bind = -1;
 /* The switches whose VALUE is read, not just their presence, need the string
  * back rather than a flag. The cache starts at (char*)1, which getenv never
@@ -3929,14 +3930,23 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
 
-    /* Garbage-projection fallback (vkcube; see the original comment). */
+    /* Garbage-projection replacement — heuristic OFF by default (log-9,
+     * 2026-12-12). The c00-in-(0,8) test was written for vkcube's broken
+     * projection. Demon's Souls legitimately programs c00=300 on draws whose
+     * VS reads vp_c[0..3] (log-9: 6+ draws per frame had their first four
+     * constants replaced by the vkcube projection -> exploded geometry).
+     * VP_FIXPROJ=1 forces the replacement, VP_FIXPROJ_AUTO=1 restores the
+     * old heuristic, VP_NOFIXPROJ still forces it off. */
     int uses_c03 = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)
                        ? s_d3d.vp_vs[vs_idx].uses_c03 : s_d3d.vp_uses_c03;
     float* c = (float*)dst;
     float c00 = c[0];
     int garbage = !(c00 > 0.0f && c00 < 8.0f);
     if (env_on("VP_NOFIXPROJ", &s_env_vp_nofixproj)) garbage = 0;
-    if ((garbage && uses_c03) || env_on("VP_FIXPROJ", &s_env_vp_fixproj)) {
+    int apply = env_on("VP_FIXPROJ", &s_env_vp_fixproj);
+    if (!apply && env_on("VP_FIXPROJ_AUTO", &s_env_vp_fixproj_auto))
+        apply = garbage && uses_c03;
+    if (apply) {
         { static int _fb = 0; if (PS3_LOG_FIRST(_fb, 6))
             printf("[VPFB] fallback proj on draw slot %u (c00=%g vs_idx=%d)\n",
                    slot, c00, vs_idx); }
@@ -6814,6 +6824,10 @@ static void vp_attrs_dbg(const rsx_state* state)
        * explodes a mesh. */
       mask ^= state->vertex_attribs[0].stride * 0x9E3779B1u;
       mask ^= (u32)state->vertex_attribs[0].offset << 16;
+      /* Per-fp too: the vertex arena reuses addresses across scenes, so an
+       * offset-only key deduped away every layout after the menus (log-9:
+       * nothing printed for the character maker or gameplay). */
+      mask ^= state->shader_program * 0x85EBCA6Bu;
       static u32 seen[24]; static int ns = 0;
       for (int i = 0; i < ns; i++) if (seen[i] == mask) return;
       if (ns >= 24) return;
@@ -7149,6 +7163,9 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     const u8* ip = vm_base + cellGcmResolveLocated(local, state->index_array_offset);
     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
     u32 n = s_ix_nverts;
+    /* Perf accounting (the HUD's vtx line): the cont path is the main
+     * gameplay vertex route and never counted, so the HUD showed 0k. */
+    { double _tv = perf_on() ? perf_now() : 0.0;
     for (u32 k = 0; k < count; k++) {
         const u32 kk = first + k;
         const u32 ix = sixteen ? (((u32)ip[kk * 2] << 8) | ip[kk * 2 + 1])
@@ -7169,6 +7186,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         }
         ib[k] = s_ix_slot[ix];
     }
+    if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
     s_d3d.vp_vb_offset += (n - s_ix_nverts) * VP_VERT_STRIDE;
     s_ix_nverts = n;
     s_d3d.vp_ib_offset += count;

@@ -707,8 +707,7 @@ static int rsx_vp_decompile_impl(
         "}\n");
 
     if (n_cond_skipped || n_flow_skipped)
-        fprintf(stderr, "[VP] decompile skipped ops: %d cond, %d flow "
-                "(affected paths compute wrong values)%c",
+        fprintf(stderr, "[VP] decompile ops: %d cond-tested, %d flow-skipped%c",
                 n_cond_skipped, n_flow_skipped, 10);
     if (o.overflow) return -1;
     return instrs;
