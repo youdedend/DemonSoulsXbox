@@ -46,6 +46,14 @@
 #include "../video/rsx_menu.h"             /* L3+R3 menu state shared with rsx_hud.c */
 #include "pad_input_map.h"                /* PS3_INPUT_MAP: keyboard/mouse/controller bindings */
 
+/* L3+R3 in-game menu (owner request 2026-12-12): state lives here (the
+ * XInput poll drives it); XboxShell's frame loop consumes the request.
+ * Unconditional file scope on purpose -- the definitions below sit inside
+ * the desktop-only keyboard block and vanish on UWP (link error in run
+ * 48930228132), while rsx_hud.c and the shell reference them there too. */
+rsx_menu_state g_rsx_menu = { 0, 0, 0 };
+volatile int g_ds_menu_direct_boot_off_request = 0;
+
 /* PAD_CLOCK=flips: PAD_SCRIPT and PAD_STICK times count guest flips instead of
  * wall-clock seconds. A loaded machine runs a title at a third of its usual
  * frame rate, and a wall-clock schedule then presses START on the logos; a
@@ -592,10 +600,6 @@ static int pad_key_script_active(void)
     return s_key_ev_n > 0;
 }
 volatile unsigned g_ps3_pad_inject;   /* see the PAD_SCRIPT block: buttons the port presses */
-/* L3+R3 in-game menu (owner request 2026-12-12): state lives here (the
- * XInput poll drives it); XboxShell's frame loop consumes the request. */
-rsx_menu_state g_rsx_menu = { 0, 0, 0 };
-volatile int g_ds_menu_direct_boot_off_request = 0;
 static int pad_key_down(int vk)
 {
     if (pad_key_script_active()) {
