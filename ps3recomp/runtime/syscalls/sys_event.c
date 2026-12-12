@@ -293,6 +293,14 @@ void sys_event_queue_cancel_by_id(uint32_t queue_id)
 /* Diagnostic gates polled on every receive (~140k/s in GH3): read once. */
 static int s_ps3_waitbt = -1, s_ydkj_sputask = -1, s_ydkj_spurs_ready = -1, s_ydkj_fakecomplete = -1, s_ydkj_hle_draw = -1;
 
+/* [ioprof-audio] per-queue receive counters: entries and timeouts. cellAudio's
+ * AUDIO_RATE line prints these for the notify queue so a silent title splits
+ * cleanly: pushes never happen (mixer side), pushes happen but the receiver
+ * never times out and never dequeues (wake bug), or receives run at ~187/s
+ * while the ring stays zero (the game itself writes nothing). */
+uint64_t g_evt_recv_n[SYS_EVENT_QUEUE_MAX];
+uint64_t g_evt_recv_to[SYS_EVENT_QUEUE_MAX];
+
 int64_t sys_event_queue_receive(ppu_context* ctx)
 {
     uint32_t queue_id    = LV2_ARG_U32(ctx, 0);
@@ -366,6 +374,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
 #endif
         return (int64_t)(int32_t)CELL_ESRCH;
     }
+    g_evt_recv_n[queue_id - 1]++;
 
     /* SPURS bring-up: when a PPU thread is about to block forever for SPU
      * completion (libsre created the taskset correctly but never started its SPU
@@ -531,6 +540,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         while (q->count == 0 && q->active && !q->cancelled) {
             if (!SleepConditionVariableCS(&q->not_empty, &q->lock, ms)) {
                 if (GetLastError() == ERROR_TIMEOUT) {
+                    g_evt_recv_to[queue_id - 1]++;
                     LeaveCriticalSection(&q->lock);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
                 }
@@ -571,6 +581,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         while (q->count == 0 && q->active && !q->cancelled) {
             int rc = pthread_cond_timedwait(&q->not_empty, &q->lock, &ts);
             if (rc == ETIMEDOUT) {
+                g_evt_recv_to[queue_id - 1]++;
                 pthread_mutex_unlock(&q->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
@@ -1023,6 +1034,14 @@ uint32_t sys_event_find_queue_by_key(uint64_t key)
             return (uint32_t)(i + 1);
     }
     return 0;
+}
+
+/* [ioprof-audio] read the per-queue receive counters (entries / timeouts). */
+void sys_event_recv_stats(uint32_t queue_id, uint64_t* n, uint64_t* to)
+{
+    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) { *n = 0; *to = 0; return; }
+    *n  = g_evt_recv_n[queue_id - 1];
+    *to = g_evt_recv_to[queue_id - 1];
 }
 
 int64_t sys_event_port_send(ppu_context* ctx)

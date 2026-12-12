@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <errno.h>
+void ioprof_note(int is_write, unsigned long long bytes);  /* ppu_fs.cpp */
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 #include "ps3emu/log_first.h"
 
@@ -564,6 +565,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * title loaded ever landed in guest memory. */
         bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
     }
+    ioprof_note(0, (unsigned long long)bytes_read);
 
     { static int _n = 0;
       if (PS3_LOG_FIRST(_n, 32))
@@ -602,6 +604,7 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
         bytes_written = (u64)fwrite(gptr((void*)buf), 1, (size_t)nbytes, s_files[fd].host_fp);
         fflush(s_files[fd].host_fp);
     }
+    ioprof_note(1, (unsigned long long)bytes_written);
 
     if (nwrite)
         *(u64*)gptr(nwrite) = ps3_bswap64(bytes_written);

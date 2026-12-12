@@ -3973,10 +3973,18 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
           fprintf(stderr,
                   "[VPPROJ] fp=0x%08X vs=%d apply=%d c00=%g uses_c03=%d "
                   "c0=(%g %g %g %g) c1=(%g %g %g %g) "
-                  "scale=(%g %g %g) off=(%g %g %g)%c",
+                  "scale=(%g %g %g) off=(%g %g %g) "
+                  "vscale=(%g %g %g) voff=(%g %g %g) vp=%ux%u%c",
                   fp, vs_idx, apply, c00, uses_c03,
                   c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-                  vpx[0], vpx[1], vpx[2], vpx[4], vpx[5], vpx[6], 10);
+                  vpx[0], vpx[1], vpx[2], vpx[4], vpx[5], vpx[6],
+                  st ? st->viewport_scale[0] : 0.0f,
+                  st ? st->viewport_scale[1] : 0.0f,
+                  st ? st->viewport_scale[2] : 0.0f,
+                  st ? st->viewport_offset[0] : 0.0f,
+                  st ? st->viewport_offset[1] : 0.0f,
+                  st ? st->viewport_offset[2] : 0.0f,
+                  st ? st->viewport_w : 0u, st ? st->viewport_h : 0u, 10);
       } }
 }
 

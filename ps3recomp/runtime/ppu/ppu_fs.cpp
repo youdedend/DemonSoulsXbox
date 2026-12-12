@@ -24,6 +24,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <time.h>       /* [ioprof] */
+void ioprof_note(int is_write, unsigned long long bytes);  /* defined below, used by the read path above */
 #include <mutex>
 #include <atomic>
 #include <sys/stat.h>
@@ -546,6 +548,7 @@ static void cellFsRead(ppu_context* ctx)
     { static uint64_t tot=0; static int _n=0;
       static uint64_t per_fd[64]; static uint32_t cnt_fd[64];
       tot+=n;
+      ioprof_note(0, (unsigned long long)n);
       if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
       int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
       if(PS3_LOG_FIRST(_n, 50) || first_for_fd || getenv("FS_READ_ALL"))
@@ -569,6 +572,25 @@ static void cellFsRead(ppu_context* ctx)
     ctx->gpr[3] = CELL_OK;
 }
 
+/* [ioprof] one line per second for the first 120 s of guest file I/O: read and
+ * write op/byte counters, cumulative. Answers where boot time goes: a rising
+ * R= line while the guest loads = I/O bound; counters flat while PPU spins =
+ * compute bound. Linked from cellFs.c (HLE) too. */
+void ioprof_note(int is_write, unsigned long long bytes)
+{
+    static unsigned long long r_ops, r_bytes, w_ops, w_bytes;
+    static long long t0 = -1, last = -1;
+    if (t0 < 0) { t0 = (long long)time(NULL); last = t0 - 1; }
+    if (is_write) { w_ops++; w_bytes += bytes; }
+    else { r_ops++; r_bytes += bytes; }
+    long long now = (long long)time(NULL);
+    if (now > last && now - t0 <= 120) {
+        last = now;
+        fprintf(stderr, "[ioprof] +%llds R=%llu/%lluKB W=%llu/%lluKB\n",
+                now - t0, r_ops, r_bytes / 1024, w_ops, w_bytes / 1024);
+    }
+}
+
 static void cellFsWrite(ppu_context* ctx)
 {
     int fd          = (int)(uint32_t)ctx->gpr[3];
@@ -580,6 +602,7 @@ static void cellFsWrite(ppu_context* ctx)
     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
     fs_set_dir(fd, f, 2);
     size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, f);
+    ioprof_note(1, (unsigned long long)n);
     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
     if (getenv("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {

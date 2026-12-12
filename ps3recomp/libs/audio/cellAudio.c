@@ -798,6 +798,16 @@ static void audio_mix_one_block(void)
         u32 block_idx = (u32)(port->read_index % nblock);
         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
         float* src = port->buffer + block_offset;
+        /* [audio-probe] the firmware clears every consumed block, so ANY
+         * non-zero float here is guest PCM that cellSurMixer wrote. */
+        { int nz = 0;
+          for (u32 zi = 0; zi < CELL_AUDIO_BLOCK_SAMPLES * nch; zi++)
+              if (src[zi] != 0.0f) { nz = 1; break; }
+          if (nz) { g_an_ring_nz++;
+                    static unsigned lg = 0;
+                    if (PS3_LOG_FIRST(lg, 4))
+                        fprintf(stderr, "[cellAudio] guest PCM in ring block=%u (writes happen)\n",
+                                (unsigned)block_idx); } }
 
         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
          * vs which block the read cursor is on -- distinguishes "writer never
@@ -874,6 +884,18 @@ static void audio_mix_one_block(void)
  * Mixing thread
  * -----------------------------------------------------------------------*/
 
+/* [audio-probe] notify-path counters, printed on the AUDIO_RATE line (they are
+ * cumulative; delta two lines for the per-window rate): push ok / queue-full
+ * drops / key-lookup misses, plus the number of consumed ring slots that held
+ * guest PCM. A silent title splits cleanly on these three numbers:
+ *   push ok ~187/s & recv ~187/s & ring_nz 0 -> cellSurMixer never writes
+ *   (its own inputs or logic -- next probe goes inside the guest mixer);
+ *   push ok but recv flat at 0              -> wake path broken;
+ *   ring_nz > 0 but silent mix              -> our read/offset path. */
+static unsigned long long g_an_push_ok, g_an_push_full, g_an_push_miss;
+static unsigned long long g_an_ring_nz;
+extern void sys_event_recv_stats(uint32_t queue_id, uint64_t* n, uint64_t* to);
+
 static void audio_notify_event_queues(void)
 {
     /* Push the audio-period event (data1 = CELL_AUDIO_EVENT_MIX = 0) to each
@@ -883,9 +905,11 @@ static void audio_notify_event_queues(void)
     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
         if (!s_notify_queues[i].in_use) continue;
         uint32_t qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
-        if (qid)
-            sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
+        if (!qid) { g_an_push_miss++; continue; }
+        int rc = sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
                                        0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0);
+        if (rc == 0) g_an_push_ok++;
+        else g_an_push_full++;
     }
 }
 
@@ -1032,15 +1056,25 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
               if (!nz) z++; }
             if (now - t0 >= 5000) {
-                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, queue mean %.1f min %.1f ms, device buf %u%c",
+                /* [audio-probe] notify + guest-write + receive counters (cumulative;
+                 * delta two lines for the per-window rate). */
+                uint64_t rn = 0, rto = 0; uint32_t nqid = 0;
+                { for (int qi = 0; qi < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; qi++)
+                      if (s_notify_queues[qi].in_use) { nqid = sys_event_find_queue_by_key(s_notify_queues[qi].key); break; } }
+                if (nqid) sys_event_recv_stats(nqid, &rn, &rto);
+                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, queue mean %.1f min %.1f ms, device buf %u push(ok/full/miss)=%llu/%llu/%llu ring_nz=%llu recv(n/to)=%llu/%llu%c",
                         n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
                         g_audio_underruns - u0,
                         g_audio_q_n ? g_audio_q_sum / (double)g_audio_q_n / 48.0 : -1.0,
                         g_audio_q_n ? g_audio_q_min / 48.0 : -1.0,
                 #if AUDIO_BACKEND_WASAPI
-                        (unsigned)s_wasapi_buf_frames, 10);
+                        (unsigned)s_wasapi_buf_frames,
+                        g_an_push_ok, g_an_push_full, g_an_push_miss, g_an_ring_nz,
+                        (unsigned long long)rn, (unsigned long long)rto, 10);
 #else
-                        0u, 10);
+                        0u,
+                        g_an_push_ok, g_an_push_full, g_an_push_miss, g_an_ring_nz,
+                        (unsigned long long)rn, (unsigned long long)rto, 10);
 #endif
                 n = z = 0; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now;
                 g_audio_q_sum = g_audio_q_n = 0; g_audio_q_min = 0xFFFFFFFFu; } } }
