@@ -47,6 +47,18 @@ static unsigned long long g_an_push_ok, g_an_push_full, g_an_push_miss;
 static unsigned long long g_an_ring_nz;
 extern void sys_event_recv_stats(uint32_t queue_id, uint64_t* n, uint64_t* to);
 
+/* env_flag: VALUE-aware flag read. The Xbox shell always putenv's these
+ * names ("0" when the setting is off), so presence-only
+ * `getenv(x) ? 1 : 0` read every UNMUTED console as muted: AUDIO_MUTE
+ * zeroed s_mix_buffer right before submit (the "silent 100.0%" stat while
+ * the ring held real PCM) and PS3_MUTE zeroed the XAudio2 stage (no sound
+ * at the device at all). "0" and "" are off; anything else is on. */
+static int env_flag(const char* name)
+{
+    const char* e = getenv(name);
+    return e && e[0] && !(e[0] == '0' && !e[1]);
+}
+
 /* ---------------------------------------------------------------------------
  * Backend selection
  * -----------------------------------------------------------------------*/
@@ -445,7 +457,7 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
          * it, unlike PS3_NO_AUDIO, which sends the title down its no-audio
          * path. For unattended runs. */
         static int mute = -1;
-        if (mute < 0) mute = getenv("PS3_MUTE") ? 1 : 0;
+        if (mute < 0) mute = env_flag("PS3_MUTE");
         memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
                                                mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
@@ -683,7 +695,15 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     s_xa_stage_next = (s_xa_stage_next + 1) % XA_NUM_BUFFERS;
 
     static int mute = -1;
-    if (mute < 0) mute = getenv("PS3_MUTE") ? 1 : 0;
+    /* Inline (NOT env_flag): xbox/tests/test_xaudio2_backend.py extracts the
+     * XAudio2 backend region (from its xaudio2.h include to the closing
+     * AUDIO_BACKEND_XAUDIO2 endif) into a standalone TU where the file-scope
+     * helper above does not exist, and compiles it with -Werror. Value-aware:
+     * the shell writes "0" when unmuted, presence is not "on". */
+    if (mute < 0) {
+        const char* _me = getenv("PS3_MUTE");
+        mute = _me && _me[0] && !(_me[0] == '0' && !_me[1]);
+    }
     if (mute) memset(stage, 0, num_samples * 2 * sizeof(float));
     else      memcpy(stage, stereo_samples, num_samples * 2 * sizeof(float));
 
@@ -1047,8 +1067,9 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                                (unsigned long long)((double)c.QuadPart * 1e6 / (double)f.QuadPart)); } }
           if (_wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); }
         /* AUDIO_MUTE=1: the device gets silence (the mix, AUDIO_WAV and AUDIO_PEAK are unchanged) --
-         * for background test runs on a machine someone is using. */
-        { static int mute = -1; if (mute < 0) mute = getenv("AUDIO_MUTE") ? 1 : 0;
+         * for background test runs on a machine someone is using. Value-aware (env_flag): the
+         * shell writes "0" when unmuted and presence-only reads made that "on". */
+        { static int mute = -1; if (mute < 0) mute = env_flag("AUDIO_MUTE");
           if (mute) memset(s_mix_buffer, 0, sizeof(float) * CELL_AUDIO_BLOCK_SAMPLES * 2); }
         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
         /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
@@ -1197,7 +1218,7 @@ static void* audio_mix_thread_func(void* arg)
               fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, wf);
               wn++;
           } }
-        { static int mute = -1; if (mute < 0) mute = getenv("AUDIO_MUTE") ? 1 : 0;
+        { static int mute = -1; if (mute < 0) mute = env_flag("AUDIO_MUTE");
           if (mute) memset(s_mix_buffer, 0, sizeof(float) * CELL_AUDIO_BLOCK_SAMPLES * 2); }
         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
         audio_notify_event_queues();

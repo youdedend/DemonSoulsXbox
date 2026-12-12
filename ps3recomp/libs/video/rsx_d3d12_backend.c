@@ -3948,6 +3948,16 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         { static int _fb = 0; if (PS3_LOG_FIRST(_fb, 6))
             printf("[VPFB] fallback proj on draw slot %u (c00=%g vs_idx=%d)\n",
                    slot, c00, vs_idx); }
+        /* Which draws actually carry the replacement: viewport rect + RT size
+         * + index count of the applying record. Giant-triangle glitches show
+         * as a screen-size vp (rt=1280x720) with a huge index_count on the
+         * one shader whose c00=300 gets rewritten. */
+        { static int _gd = 0; if (PS3_LOG_FIRST(_gd, 8))
+            fprintf(stderr, "[VPPROJ-DRAW] fp=0x%08X vp=(%u,%u %ux%u) rt=%ux%u idx=%d n=%u\n",
+                    dr ? dr->fp_addr : 0u, dr ? dr->vp_x : 0u, dr ? dr->vp_y : 0u,
+                    dr ? dr->vp_w : 0u, dr ? dr->vp_h : 0u,
+                    dr ? dr->rt_w : 0u, dr ? dr->rt_h : 0u,
+                    dr ? dr->indexed : 0, dr ? dr->index_count : 0u); }
         for (int _i = 0; _i < 16; _i++) c[_i] = 0.0f;
         c[0]=1.358f; c[5]=2.414f; c[11]=1.0f;
         c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
@@ -6303,7 +6313,17 @@ skip_dump_consider: ;
 #ifndef PS3RECOMP_UWP
             SetWindowTextA(s_d3d.hwnd, tb);
 #else
-            (void)tb;
+            /* UWP has no title bar: this line IS the slow-start probe
+             * (log-13: first flip at +16.5s, then the load phase runs minutes
+             * with ~1.4 MB of file I/O total -- compute-bound, stage unknown).
+             * One line per second for the first 180 s: the fps + draws/frame
+             * curve says whether the guest is issuing draws at all while it
+             * crawls (draws=0 => guest not rendering; draws>0 + low fps =>
+             * host render path). */
+            { static ULONGLONG g0 = 0; if (!g0) g0 = tnow;
+              if (tnow - g0 <= 180000)
+                  fprintf(stderr, "[gload] +%us %s\n",
+                          (unsigned)((tnow - g0) / 1000), tb); }
 #endif
             s_tframes = 0;
             s_tt0 = tnow;
