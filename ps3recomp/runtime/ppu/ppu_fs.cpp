@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <time.h>       /* [ioprof] */
-void ioprof_note(int is_write, unsigned long long bytes);  /* defined below, used by the read path above */
+extern "C" void ioprof_note(int is_write, unsigned long long bytes);  /* defined below, used by the read path above; extern "C" because cellFs.c (C) links it */
 #include <mutex>
 #include <atomic>
 #include <sys/stat.h>
@@ -575,8 +575,9 @@ static void cellFsRead(ppu_context* ctx)
 /* [ioprof] one line per second for the first 120 s of guest file I/O: read and
  * write op/byte counters, cumulative. Answers where boot time goes: a rising
  * R= line while the guest loads = I/O bound; counters flat while PPU spins =
- * compute bound. Linked from cellFs.c (HLE) too. */
-void ioprof_note(int is_write, unsigned long long bytes)
+ * compute bound. Linked from cellFs.c (HLE) too -- extern "C" because that
+ * caller is C. */
+extern "C" void ioprof_note(int is_write, unsigned long long bytes)
 {
     static unsigned long long r_ops, r_bytes, w_ops, w_bytes;
     static long long t0 = -1, last = -1;
