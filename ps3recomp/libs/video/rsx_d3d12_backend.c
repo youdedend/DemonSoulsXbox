@@ -570,6 +570,11 @@ static int env_on(const char* name, int* cache)
 }
 static int s_env_noalphatest = -1, s_env_vp_nofixproj = -1, s_env_vp_fixproj = -1,
            s_env_vp_attrs = -1, s_env_vtx_dump = -1, s_env_movie_bind = -1;
+/* Fragment programs whose constants the projection replacement rewrote:
+ * rsx_vtx_pos_dbg prints their fetched positions (first 12 each) past the
+ * general 16-fp cap, so the heuristic's victims are always visible. */
+static u32 g_vpproj_apply_fps[8];
+static int g_vpproj_apply_n, g_vpproj_apply_pos[8];
 /* The switches whose VALUE is read, not just their presence, need the string
  * back rather than a flag. The cache starts at (char*)1, which getenv never
  * returns, so a switch that is genuinely unset is still only looked up once. */
@@ -3958,6 +3963,20 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                     dr ? dr->vp_w : 0u, dr ? dr->vp_h : 0u,
                     dr ? dr->rt_w : 0u, dr ? dr->rt_h : 0u,
                     dr ? dr->indexed : 0, dr ? dr->index_count : 0u); }
+        /* The ORIGINAL 4x4 before the rewrite: c00 alone cannot tell a stale
+         * upload from game data from a real projection -- c1..c3 can (a
+         * projection has perspective rows; data does not). Printed before the
+         * zeroing below overwrites it. */
+        { static int _go = 0; if (PS3_LOG_FIRST(_go, 6))
+            fprintf(stderr, "[VPPROJ-ORIG] fp=0x%08X c00=%g orig=(%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g)%c",
+                    dr ? dr->fp_addr : 0u, c00,
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                    c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15], 10); }
+        /* Register this fp for the forced VTXPOS prints. */
+        { u32 _af = dr ? dr->fp_addr : 0; int _i;
+          for (_i = 0; _i < g_vpproj_apply_n; _i++) if (g_vpproj_apply_fps[_i] == _af) break;
+          if (_i == g_vpproj_apply_n && g_vpproj_apply_n < 8)
+              g_vpproj_apply_fps[g_vpproj_apply_n++] = _af; }
         for (int _i = 0; _i < 16; _i++) c[_i] = 0.0f;
         c[0]=1.358f; c[5]=2.414f; c[11]=1.0f;
         c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
@@ -6848,6 +6867,19 @@ void rsx_vtx_pos_dbg(const rsx_state* state, const float* v, u32 n)
     static int nfp = 0, full = 0;
     static u32 last_fp = 0xFFFFFFFFu;
     const u32 fp = state->shader_program;
+    /* Heuristic victims (projection replacement applied): print their first
+     * positions past the general cap -- what the rewritten draws are fed. */
+    { for (int i = 0; i < g_vpproj_apply_n; i++)
+          if (g_vpproj_apply_fps[i] == fp) {
+              if (g_vpproj_apply_pos[i] < 12) {
+                  const rsx_vertex_attrib* aa = &state->vertex_attribs[0];
+                  g_vpproj_apply_pos[i]++;
+                  fprintf(stderr, "[VTXPOS-A] fp=0x%X a0 off=0x%X stride=%u size=%u type=%u -> (%g, %g, %g, %g)%c",
+                          fp, aa->offset, aa->stride, aa->size, aa->type,
+                          v[0], v[1], v[2], v[3], 10);
+              }
+              return;
+          } }
     if (fp == last_fp || full) return;   /* hot path: one compare per vertex */
     for (int i = 0; i < nfp; i++)
         if (seen_fp[i] == fp) { last_fp = fp; return; }
