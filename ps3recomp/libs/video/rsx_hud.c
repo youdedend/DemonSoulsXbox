@@ -26,6 +26,7 @@
 #include <d3dcompiler.h>
 #include "rsx_hud.h"
 #include "rsx_hud_font.h"
+#include "rsx_menu.h"   /* L3+R3 overlay state (owned by cellPad.c) */
 
 #define HUD_MAX_VERTS 1024                 /* 6 verts/glyph: 170 glyphs/frame */
 #define HUD_LINE_H    26.0f                /* baked glyph height + padding    */
@@ -410,6 +411,20 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
     n = hud_line(v, n, l1, HUD_X0, HUD_Y0 + HUD_LINE_H, (float)w, (float)h, NULL);
     n = hud_line(v, n, l2, HUD_X0, HUD_Y0 + 2 * HUD_LINE_H, (float)w, (float)h, NULL);
     n = hud_line(v, n, l3, HUD_X0, HUD_Y0 + 3 * HUD_LINE_H, (float)w, (float)h, NULL);
+    /* L3+R3 menu (owner request 2026-12-12): two rows under the stats.
+     * cellPad owns the state; row 0 turns direct boot off (the shell
+     * persists it, effective next launch), row 1 / B closes. */
+    if (g_rsx_menu.open) {
+        char m0[64], m1[80], m2[48];
+        snprintf(m0, sizeof m0, "MENU   hold L3+R3 to reopen");
+        snprintf(m1, sizeof m1, "%c Turn off direct boot%s",
+                 g_rsx_menu.sel == 0 ? '>' : ' ',
+                 g_rsx_menu.off_done ? "   (next launch)" : "");
+        snprintf(m2, sizeof m2, "%c Close", g_rsx_menu.sel == 1 ? '>' : ' ');
+        n = hud_line(v, n, m0, HUD_X0, HUD_Y0 + 5 * HUD_LINE_H, (float)w, (float)h, NULL);
+        n = hud_line(v, n, m1, HUD_X0, HUD_Y0 + 6 * HUD_LINE_H, (float)w, (float)h, NULL);
+        n = hud_line(v, n, m2, HUD_X0, HUD_Y0 + 7 * HUD_LINE_H, (float)w, (float)h, NULL);
+    }
     if (n <= 0) return;
     /* The vertex buffer stays persistently mapped (UPLOAD heap): the GPU
      * reads it when the backend executes this command list. */

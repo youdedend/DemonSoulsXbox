@@ -458,6 +458,57 @@ traceable:
 - **Gates:** balance vs HEAD 0; ci_check, preflight, pytest 30+16,
   gen_hle_nids 83; gcc -Wall for host TUs.
 
+### 5.13 Direct-boot option + L3+R3 in-game menu; VPFB heuristic restored
+
+- **Owner requests (2026-12-12):** (1) an option to run the game directly
+  (skip the launcher at startup, persisted); (2) an in-game menu on
+  **L3+R3** (XInput LEFT_THUMB + RIGHT_THUMB) that turns that option off.
+  The DSU/jadex item from the same message was withdrawn by the owner
+  ("meant for another agent") and is out of scope.
+- **Direct boot:** `PortSettings.directBoot` persisted as `direct_boot=`
+  in settings.ini; new **"Boot Directly" row appended at index 17** of
+  Options (deliberately appended: AdjustSetting cases 0–16, the
+  `settingsFocus_` clamp and the Select() browser/clear indices are
+  index-bound — the test's row count moved 17→18). After Frame 1 loads
+  preferences and scans, `XboxShell::Run` calls `begin_launch()` straight
+  away when the option is on and the scan is Ready — the launcher never
+  shows. `UiModel::DisableDirectBoot()` returns true only on a real
+  change so the shell persists exactly once.
+- **In-game menu:** the chord is detected in `cellPad.c`'s
+  `pad_poll_xinput` (hold both thumbs ≥600 ms on the pad behind port 0).
+  State lives in the new dep-free header `ps3recomp/libs/video/rsx_menu.h`
+  (`g_rsx_menu` + `g_ds_menu_direct_boot_off_request`), written by
+  cellPad (host + UWP TU) and drawn by `rsx_hud.c` (Windows TU; two rows
+  under the stats: "Turn off direct boot" / "Close"). While the menu is
+  open every port feeds the guest a **neutral pad** (buttons, sticks,
+  triggers, pressures) so menu presses never reach the game; the chord
+  itself is stripped from the game's L3/R3 too. Nav = D-pad rows, A
+  confirms, B closes. Confirming row 0 raises the request flag; the
+  **shell's frame loop** applies + persists it (no file IO in cellPad,
+  settings.ini stays the single source of truth; effective next launch).
+  A 5-case behavioural harness (chord timing, strip, neutral mask, nav,
+  row actions, port-0-slot scoping) passes locally; cellPad's XInput
+  section is Windows-only, so CI (clang-cl) remains its compile oracle.
+- **Graphics (log-10 follow-up):** the owner tested build `45c1c6a`
+  (VPFB heuristic OFF) and reported **more graphic glitches** than log-9
+  (ON, "a bit better") — the heuristic is therefore **restored ON by
+  default** (`apply = (garbage && uses_c03) || VP_FIXPROJ`; the
+  `VP_FIXPROJ_AUTO` switch is dropped). Legitimate `c00=300` clobbering
+  remains a suspect for the leftover glitches — position dumps help
+  separate the causes: **`VTX_POS` now defaults ON, once per fragment
+  program** (first fetched position per fp; `VTX_POS=<N>` caps,
+  `VTX_POS=0` disables — same console-no-env rule as VP_ATTRS).
+- **Log-10 analysis (context):** SPU pool hit ≈99.3% (threading not the
+  load bottleneck); the ~39 s slow phase (fps≈10, guest 100%) plus PSO
+  hitches (fp 16→63, 86→104) still account for the long load; VPFB-off
+  confirmed (0 lines); no FAILs; VPATTR still stops early (arena offset
+  reuse + the same fp defeats the per-fp key; divider_op=12 < 24 cap so
+  not cap-limited).
+- **Gates:** ci_check PASSED; preflight PASSED (0); pytest 30 passed +
+  16 subtests; `g++ test_ui_model` 184 checks PASS (row count 18);
+  chord harness 12/12; header/global harness PASS; strip-code balance
+  0/0 vs HEAD on all seven files; gen_hle_nids 83.
+
 ## 6. Hardware Test Log
 
 - **2026-12-10 · build-only, no console contact:** crash-handler fix build `d9694fb`

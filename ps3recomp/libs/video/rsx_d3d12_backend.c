@@ -569,7 +569,6 @@ static int env_on(const char* name, int* cache)
     return *cache;
 }
 static int s_env_noalphatest = -1, s_env_vp_nofixproj = -1, s_env_vp_fixproj = -1,
-           s_env_vp_fixproj_auto = -1,
            s_env_vp_attrs = -1, s_env_vtx_dump = -1, s_env_movie_bind = -1;
 /* The switches whose VALUE is read, not just their presence, need the string
  * back rather than a flag. The cache starts at (char*)1, which getenv never
@@ -3930,22 +3929,21 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
 
-    /* Garbage-projection replacement — heuristic OFF by default (log-9,
-     * 2026-12-12). The c00-in-(0,8) test was written for vkcube's broken
-     * projection. Demon's Souls legitimately programs c00=300 on draws whose
-     * VS reads vp_c[0..3] (log-9: 6+ draws per frame had their first four
-     * constants replaced by the vkcube projection -> exploded geometry).
-     * VP_FIXPROJ=1 forces the replacement, VP_FIXPROJ_AUTO=1 restores the
-     * old heuristic, VP_NOFIXPROJ still forces it off. */
+    /* Garbage-projection replacement — ON by default again (owner testing,
+     * 2026-12-12): with the heuristic OFF the game showed MORE glitches
+     * (log-10: the user's three screenshots are black frames with a live
+     * HUD; their report says "more graphic glitches"), while ON it was "a
+     * bit better" (log-9) -- so the port keeps replacing out-of-range c00
+     * even though legitimate c00=300 draws (log-9's exploded geometry)
+     * remain a suspect for the leftover glitches. VP_FIXPROJ present forces
+     * the replacement on, VP_NOFIXPROJ forces it off. */
     int uses_c03 = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)
                        ? s_d3d.vp_vs[vs_idx].uses_c03 : s_d3d.vp_uses_c03;
     float* c = (float*)dst;
     float c00 = c[0];
     int garbage = !(c00 > 0.0f && c00 < 8.0f);
     if (env_on("VP_NOFIXPROJ", &s_env_vp_nofixproj)) garbage = 0;
-    int apply = env_on("VP_FIXPROJ", &s_env_vp_fixproj);
-    if (!apply && env_on("VP_FIXPROJ_AUTO", &s_env_vp_fixproj_auto))
-        apply = garbage && uses_c03;
+    int apply = (garbage && uses_c03) || env_on("VP_FIXPROJ", &s_env_vp_fixproj);
     if (apply) {
         { static int _fb = 0; if (PS3_LOG_FIRST(_fb, 6))
             printf("[VPFB] fallback proj on draw slot %u (c00=%g vs_idx=%d)\n",
@@ -6786,13 +6784,26 @@ static void read_vp_vertex_cached(const rsx_state* state, u32 vi, VPSlot* out16)
  * that is indistinguishable from "the shader is wrong" without seeing the input. */
 void rsx_vtx_pos_dbg(const rsx_state* state, const float* v, u32 n)
 {
-    static int cap = -1, seen = 0;
-    if (cap < 0) { const char* e = getenv("VTX_POS"); cap = e ? atoi(e) : 0; }
-    if (!cap || seen >= cap) return;
-    seen++;
+    /* Default ON, once per fragment program (log-10): the first fetched
+     * position separates a bad vertex fetch / constant load from a bad VS.
+     * VTX_POS=<N> caps the programs printed; VTX_POS=0 disables (the
+     * console cannot set env vars, so ON ships -- same rule as VP_ATTRS). */
+    static int cap = -1;
+    if (cap < 0) { const char* e = getenv("VTX_POS"); cap = e ? atoi(e) : 16; }
+    if (!cap) return;
+    static u32 seen_fp[32];
+    static int nfp = 0, full = 0;
+    static u32 last_fp = 0xFFFFFFFFu;
+    const u32 fp = state->shader_program;
+    if (fp == last_fp || full) return;   /* hot path: one compare per vertex */
+    for (int i = 0; i < nfp; i++)
+        if (seen_fp[i] == fp) { last_fp = fp; return; }
+    if (nfp >= 32 || nfp >= cap) { full = 1; return; }
+    seen_fp[nfp++] = fp;
+    last_fp = fp;
     const rsx_vertex_attrib* a = &state->vertex_attribs[0];
-    fprintf(stderr, "[VTXPOS] a0 off=0x%X stride=%u size=%u type=%u -> (%g, %g, %g, %g)\n",
-            a->offset, a->stride, a->size, a->type,
+    fprintf(stderr, "[VTXPOS] fp=0x%X a0 off=0x%X stride=%u size=%u type=%u -> (%g, %g, %g, %g)\n",
+            fp, a->offset, a->stride, a->size, a->type,
             v[0], v[1], v[2], v[3]);   /* all four: masking by `size` hid whether w survived */
 }
 

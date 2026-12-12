@@ -266,6 +266,9 @@ struct PortSettings {
     bool invertY = false;
     bool invertX = false;
     bool verboseLogging = false;
+    bool directBoot = false;   /* skip the launcher at startup (owner request
+                                * 2026-12-12); the in-game L3+R3 menu turns
+                                * it off -- persisted as direct_boot= */
     std::string customGameFolder;
     std::string saveDataPath = "LocalState\\hdd0\\home\\00000001\\savedata";
 };
@@ -281,7 +284,8 @@ inline std::string SerializeSettings(PortSettings const& s) {
         "\nsensitivity=" + std::to_string(s.cameraSensitivity) + "\nrumble=" + std::to_string(s.rumble) +
         "\nforce_safe=" + std::to_string(s.forceSafeMode ? 1 : 0) +
         "\nmute=" + std::to_string(s.mute ? 1 : 0) + "\ninvert_y=" + std::to_string(s.invertY ? 1 : 0) +
-        "\ninvert_x=" + std::to_string(s.invertX ? 1 : 0) + "\nverbose=" + std::to_string(s.verboseLogging ? 1 : 0) + "\n";
+        "\ninvert_x=" + std::to_string(s.invertX ? 1 : 0) + "\nverbose=" + std::to_string(s.verboseLogging ? 1 : 0) +
+        "\ndirect_boot=" + std::to_string(s.directBoot ? 1 : 0) + "\n";
 }
 inline PortSettings ParseSettings(std::string const& text, PortSettings s = PortSettings()) {
     size_t at = 0;
@@ -302,6 +306,7 @@ inline PortSettings ParseSettings(std::string const& text, PortSettings s = Port
             else if (key == "invert_y") s.invertY = n != 0;
             else if (key == "invert_x") s.invertX = n != 0;
             else if (key == "verbose") s.verboseLogging = n != 0;
+            else if (key == "direct_boot") s.directBoot = n != 0;
         }
         at = end + 1;
     }
@@ -329,6 +334,7 @@ inline std::vector<SettingRow> BuildSettingsRows(PortSettings const& s, uint32_t
         { "Current Game Folder", s.customGameFolder.empty() ? "Not selected — Browse USB" : s.customGameFolder, false },
         { "Clear Saved Path", "Press A to clear", false },
         { "Save Data Path", s.saveDataPath, true },
+        { "Boot Directly", s.directBoot ? "On — skip the launcher" : "Off — launcher first", false },
     };
 }
 
@@ -636,6 +642,13 @@ public:
     std::vector<Row> ScannerRows() const { return BuildScannerRows(scan_); }
     std::vector<Row> SystemRows() const { return BuildSystemRows(hw_); }
     std::vector<SettingRow> SettingsRows() const { return BuildSettingsRows(settings_, hw_.width, hw_.height); }
+    /* In-game L3+R3 menu action: turn direct boot off. Returns true only
+     * when the setting actually changed so the shell persists exactly once. */
+    bool DisableDirectBoot() {
+        if (!settings_.directBoot) return false;
+        settings_.directBoot = false;
+        return true;
+    }
 
     int RowCount(Tab t) const {
         switch (t) {
@@ -746,7 +759,7 @@ private:
             const int v = std::max(0, std::min(4, chapter_ + d));
             if (v != chapter_) { chapter_ = v; focusRev_++; scroll_[(int)Tab::Guide] = 0; }
         } else if (tab_ == Tab::Settings) {
-            const int v = std::max(0, std::min(16, settingsFocus_ + d));
+            const int v = std::max(0, std::min(17, settingsFocus_ + d));
             if (v != settingsFocus_) { settingsFocus_ = v; focusRev_++; }
         } else if (tab_ == Tab::Logs && debugColumn_ == 0) {
             const int v = std::max(0, std::min(3, debugFocus_ + d));
@@ -780,6 +793,7 @@ private:
         case 14: return OpenBrowser();
         case 15: return Effect::ClearSavedPath;
         case 16: changed = false; break;
+        case 17: settings_.directBoot = !settings_.directBoot; break;
         default: changed = false; break;
         }
         return changed ? Effect::SettingsChanged : Effect::None;

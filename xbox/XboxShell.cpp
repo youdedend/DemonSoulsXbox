@@ -280,6 +280,11 @@ void bootlog(char const* fmt, ...) {
     va_end(ap);
 }
 
+/* In-game L3+R3 menu (owner request 2026-12-12): cellPad.c raises this when
+ * the player confirms "turn direct boot off"; consumed once per frame below
+ * (persisted with the shell's own writer so settings.ini stays authoritative). */
+extern "C" { extern volatile int g_ds_menu_direct_boot_off_request; }
+
 /* C entry point for the D3D12 backend (rsx_d3d12_backend.c, UWP build), so its
  * step-by-step init log lands in ds_boot.log instead of a stdout copy. */
 static std::atomic<bool> g_runtimeLogReady{false};
@@ -1670,6 +1675,17 @@ void XboxShell::Run() {
                 load_persisted_preferences();
                 refresh_scan();
                 m_input.Reset(read_input(m_window));
+                /* Direct boot (owner request 2026-12-12): with the persisted
+                 * option on and a valid image ready, start the guest right
+                 * after the first frame -- the launcher never shows. The
+                 * in-game L3+R3 menu turns the option off (applied + persisted
+                 * from the frame loop; effective on the next launch). */
+                if (m_ui.settings().directBoot &&
+                    m_ui.scan().status == xbox::ui::GameStatus::Ready &&
+                    !m_ui.scan().readyPath.empty()) {
+                    bootlog("ds_boot: direct boot -> %s", m_ui.scan().readyPath.c_str());
+                    begin_launch(m_ui.scan().readyPath, false);
+                }
                 continue;
             }
             const uint64_t now = GetTickCount64();
@@ -1718,6 +1734,16 @@ void XboxShell::Run() {
                      * there again. */
                     m_input.Reset(held);
                     break;
+                }
+            }
+            /* In-game L3+R3 menu action: apply + persist "direct boot off"
+             * here (the shell owns settings.ini; cellPad only raises the
+             * request flag). */
+            if (g_ds_menu_direct_boot_off_request) {
+                g_ds_menu_direct_boot_off_request = 0;
+                if (m_ui.DisableDirectBoot()) {
+                    persist_preferences();
+                    bootlog("ds_boot: in-game menu disabled direct boot (effective next launch)");
                 }
             }
             if (m_launched) continue;

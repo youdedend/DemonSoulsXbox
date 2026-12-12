@@ -461,7 +461,7 @@ static void TestGate2SettingsAndBrowser() {
     for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
     CHECK(m.tab() == Tab::Settings, "Options is reachable through tab navigation");
     const auto settingRows = m.SettingsRows();
-    CHECK(settingRows.size() == 17, "Options presents the complete settings and storage rows");
+    CHECK(settingRows.size() == 18, "Options presents the complete settings and storage rows");
     CHECK(settingRows[1].readOnly && settingRows[2].readOnly && settingRows[3].readOnly &&
           settingRows[4].readOnly && settingRows[5].readOnly && settingRows[7].readOnly,
           "UWP-fixed output, frame pacing, renderer controls, and Xbox system volume are read-only");

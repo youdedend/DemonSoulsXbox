@@ -43,6 +43,7 @@
 #include "ps3emu/log_first.h"
 #include "ps3emu/host_input.h"            /* keyboard/mouse state from the window */
 #include "ps3_sdl_lock.h"                  /* SDL is also pumped by the window thread */
+#include "../video/rsx_menu.h"             /* L3+R3 menu state shared with rsx_hud.c */
 #include "pad_input_map.h"                /* PS3_INPUT_MAP: keyboard/mouse/controller bindings */
 
 /* PAD_CLOCK=flips: PAD_SCRIPT and PAD_STICK times count guest flips instead of
@@ -591,6 +592,10 @@ static int pad_key_script_active(void)
     return s_key_ev_n > 0;
 }
 volatile unsigned g_ps3_pad_inject;   /* see the PAD_SCRIPT block: buttons the port presses */
+/* L3+R3 in-game menu (owner request 2026-12-12): state lives here (the
+ * XInput poll drives it); XboxShell's frame loop consumes the request. */
+rsx_menu_state g_rsx_menu = { 0, 0, 0 };
+volatile int g_ds_menu_direct_boot_off_request = 0;
 static int pad_key_down(int vk)
 {
     if (pad_key_script_active()) {
@@ -1438,6 +1443,57 @@ static void pad_poll_xinput(void)
         if (gp->wButtons & XINPUT_GAMEPAD_A)              btns |= CELL_PAD_CTRL_CROSS;
         if (gp->wButtons & XINPUT_GAMEPAD_X)              btns |= CELL_PAD_CTRL_SQUARE;
 
+        /* L3+R3 in-game menu (owner request 2026-12-12): hold both sticks
+         * 600 ms on the pad behind port 0 to open it. While the menu is
+         * open the buttons leave this port neutral (sticks/triggers are
+         * neutralized below too) so menu presses never reach the game, and
+         * the D-pad / A / B edges drive the two rows. Confirming row 0
+         * raises g_ds_menu_direct_boot_off_request; the shell's frame loop
+         * applies + persists it (no file IO in this TU). */
+        {
+            static unsigned long long chord_ms = 0;
+            static int nav_was = 0;
+            const int menu_pad = (i == s_xi_slot_of_port[0]);
+            const unsigned raw = gp->wButtons;
+            const int chord = (raw & XINPUT_GAMEPAD_LEFT_THUMB) != 0 &&
+                              (raw & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+            if (menu_pad) {
+                if (g_rsx_menu.open) {
+                    const int up = (raw & XINPUT_GAMEPAD_DPAD_UP) != 0;
+                    const int dn = (raw & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
+                    const int a  = (raw & XINPUT_GAMEPAD_A) != 0;
+                    const int b  = (raw & XINPUT_GAMEPAD_B) != 0;
+                    const int was = nav_was;
+                    nav_was = (up ? 1 : 0) | (dn ? 2 : 0) | (a ? 4 : 0) | (b ? 8 : 0);
+                    if (up && !(was & 1)) g_rsx_menu.sel = (g_rsx_menu.sel + 1) & 1;
+                    if (dn && !(was & 2)) g_rsx_menu.sel = (g_rsx_menu.sel + 1) & 1;
+                    if (a && !(was & 4)) {
+                        if (g_rsx_menu.sel == 0) {
+                            g_ds_menu_direct_boot_off_request = 1;
+                            g_rsx_menu.off_done = 1;
+                        } else {
+                            g_rsx_menu.open = 0;
+                        }
+                    }
+                    if (b && !(was & 8)) g_rsx_menu.open = 0;
+                    chord_ms = 0;
+                } else if (chord) {
+                    if (!chord_ms) chord_ms = now ? now : 1;
+                    else if (now - chord_ms >= 600) {
+                        g_rsx_menu.open = 1;
+                        g_rsx_menu.sel = 0;
+                        nav_was = 0;
+                        chord_ms = 0;
+                    }
+                } else {
+                    chord_ms = 0;
+                }
+                /* The chord itself must not reach the game either. */
+                if (chord) btns &= ~(CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3);
+                if (g_rsx_menu.open) btns = 0;
+            }
+        }
+
         t[i].buttons = btns;
 
         /* Analog sticks, each as one 2-D vector (radial deadzone, Y flipped). */
@@ -1464,6 +1520,17 @@ static void pad_poll_xinput(void)
         t[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
         t[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
         t[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+        /* Menu open: neutralize everything the block above just built
+         * (buttons were already zeroed before the copy above). */
+        if (g_rsx_menu.open) {
+            t[i].buttons = 0;
+            t[i].analog_lx = t[i].analog_ly = 0;
+            t[i].analog_rx = t[i].analog_ry = 0;
+            t[i].trigger_l2 = t[i].trigger_r2 = 0;
+            t[i].press_up = t[i].press_down = t[i].press_left = t[i].press_right = 0;
+            t[i].press_triangle = t[i].press_circle = t[i].press_cross = t[i].press_square = 0;
+            t[i].press_l1 = t[i].press_r1 = 0;
+        }
         act[i] = pad_xi_state_active(&t[i]);
     }
 
