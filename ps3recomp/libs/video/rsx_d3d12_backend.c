@@ -3953,6 +3953,31 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
         vpx[2] = 1.0f; vpx[6] = 0.0f;
     }
+
+    /* [VPPROJ] one line per fragment program (cap 32; VPPROJ=<N> overrides,
+     * VPPROJ=0 disables): the projection constants the shader reads and the
+     * viewport transform they ship with, at the moment of upload. This is
+     * the split that decides black scenes vs exploded geometry -- log-11
+     * shows a black gameplay scene at fp=105, giant black triangles at the
+     * same fp, and a garbled character preview, and none of those can be
+     * told apart without c0/c1 vs scale/offset side by side. The console
+     * cannot set env vars, so ON ships (same rule as VTXPOS/VP_ATTRS);
+     * `apply` says the vkcube replacement rewrote c0..c3 after `c00`. */
+    { static u32 seen[32]; static int ns = 0, cap = -1;
+      if (cap < 0) { const char* e = getenv("VPPROJ"); cap = e ? atoi(e) : 32; }
+      u32 fp = dr ? dr->fp_addr : 0;
+      int dup = 0;
+      for (int i = 0; i < ns; i++) if (seen[i] == fp) dup = 1;
+      if (cap > 0 && !dup && ns < cap) {
+          seen[ns++] = fp;
+          fprintf(stderr,
+                  "[VPPROJ] fp=0x%08X vs=%d apply=%d c00=%g uses_c03=%d "
+                  "c0=(%g %g %g %g) c1=(%g %g %g %g) "
+                  "scale=(%g %g %g) off=(%g %g %g)%c",
+                  fp, vs_idx, apply, c00, uses_c03,
+                  c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                  vpx[0], vpx[1], vpx[2], vpx[4], vpx[5], vpx[6], 10);
+      } }
 }
 
 /* The SET_SHADER_CONTROL bits a guest FP's translation depends on. */
