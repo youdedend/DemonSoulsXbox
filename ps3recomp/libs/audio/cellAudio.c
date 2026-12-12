@@ -944,6 +944,11 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     (void)arg;
     ps3_thread_name("audio mix");
     printf("[cellAudio] Mixing thread started\n");
+    /* Which build + which parsed gate: one line proves the value-aware fix is
+     * live (old packages read presence and force-muted every console). */
+    { const char* _a = getenv("AUDIO_MUTE"), *_p = getenv("PS3_MUTE");
+      fprintf(stderr, "[cellAudio] mute gates: PS3_MUTE=%s AUDIO_MUTE=%s (value-aware env_flag)%c",
+              _p ? _p : "(unset)", _a ? _a : "(unset)", 10); }
 
     /* The device deadline is every few ms and the guest threads keep every
      * core busy: run this one ahead of them (MMCSS "Pro Audio" when the
@@ -1075,9 +1080,12 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
           if (on) { static ULONGLONG t0; static unsigned n, z; static unsigned long long d0, u0;
+            static float pk;   /* mixpeak: max |sample| in the window */
             ULONGLONG now = GetTickCount64(); if (!t0) t0 = now; n++;
             { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
               if (!nz) z++; }
+            { for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+                  float a = s_mix_buffer[i]; if (a < 0) a = -a; if (a > pk) pk = a; } }
             if (now - t0 >= 5000) {
                 /* [audio-probe] notify + guest-write + receive counters (cumulative;
                  * delta two lines for the per-window rate). */
@@ -1085,7 +1093,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                 { for (int qi = 0; qi < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; qi++)
                       if (s_notify_queues[qi].in_use) { nqid = sys_event_find_queue_by_key(s_notify_queues[qi].key); break; } }
                 if (nqid) sys_event_recv_stats(nqid, &rn, &rto);
-                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, queue mean %.1f min %.1f ms, device buf %u push(ok/full/miss)=%llu/%llu/%llu ring_nz=%llu recv(n/to)=%llu/%llu%c",
+                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, queue mean %.1f min %.1f ms, device buf %u push(ok/full/miss)=%llu/%llu/%llu ring_nz=%llu recv(n/to)=%llu/%llu mixpeak=%g%c",
                         n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
                         g_audio_underruns - u0,
                         g_audio_q_n ? g_audio_q_sum / (double)g_audio_q_n / 48.0 : -1.0,
@@ -1093,13 +1101,13 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                 #if AUDIO_BACKEND_WASAPI
                         (unsigned)s_wasapi_buf_frames,
                         g_an_push_ok, g_an_push_full, g_an_push_miss, g_an_ring_nz,
-                        (unsigned long long)rn, (unsigned long long)rto, 10);
+                        (unsigned long long)rn, (unsigned long long)rto, (double)pk, 10);
 #else
                         0u,
                         g_an_push_ok, g_an_push_full, g_an_push_miss, g_an_ring_nz,
-                        (unsigned long long)rn, (unsigned long long)rto, 10);
+                        (unsigned long long)rn, (unsigned long long)rto, (double)pk, 10);
 #endif
-                n = z = 0; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now;
+                n = z = 0; pk = 0.0f; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now;
                 g_audio_q_sum = g_audio_q_n = 0; g_audio_q_min = 0xFFFFFFFFu; } } }
 
         /* Notify event queues */
