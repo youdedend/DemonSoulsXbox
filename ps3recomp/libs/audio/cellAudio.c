@@ -33,6 +33,20 @@ extern int      sys_event_queue_push_by_id(uint32_t queue_id,
 extern uint32_t sys_event_find_queue_by_key(uint64_t key);
 extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 
+/* [audio-probe] notify-path counters, printed on the AUDIO_RATE line (they are
+ * cumulative; delta two lines for the per-window rate): push ok / queue-full
+ * drops / key-lookup misses, plus the number of consumed ring slots that held
+ * guest PCM. A silent title splits cleanly on these three numbers:
+ *   push ok ~187/s & recv ~187/s & ring_nz 0 -> cellSurMixer never writes
+ *   (its own inputs or logic -- next probe goes inside the guest mixer);
+ *   push ok but recv flat at 0              -> wake path broken;
+ *   ring_nz > 0 but silent mix              -> our read/offset path.
+ * Declared here, ABOVE audio_mix_one_block (the ring probe) and the notify
+ * function: file-scope order matters to clang-cl. */
+static unsigned long long g_an_push_ok, g_an_push_full, g_an_push_miss;
+static unsigned long long g_an_ring_nz;
+extern void sys_event_recv_stats(uint32_t queue_id, uint64_t* n, uint64_t* to);
+
 /* ---------------------------------------------------------------------------
  * Backend selection
  * -----------------------------------------------------------------------*/
@@ -883,18 +897,6 @@ static void audio_mix_one_block(void)
 /* ---------------------------------------------------------------------------
  * Mixing thread
  * -----------------------------------------------------------------------*/
-
-/* [audio-probe] notify-path counters, printed on the AUDIO_RATE line (they are
- * cumulative; delta two lines for the per-window rate): push ok / queue-full
- * drops / key-lookup misses, plus the number of consumed ring slots that held
- * guest PCM. A silent title splits cleanly on these three numbers:
- *   push ok ~187/s & recv ~187/s & ring_nz 0 -> cellSurMixer never writes
- *   (its own inputs or logic -- next probe goes inside the guest mixer);
- *   push ok but recv flat at 0              -> wake path broken;
- *   ring_nz > 0 but silent mix              -> our read/offset path. */
-static unsigned long long g_an_push_ok, g_an_push_full, g_an_push_miss;
-static unsigned long long g_an_ring_nz;
-extern void sys_event_recv_stats(uint32_t queue_id, uint64_t* n, uint64_t* to);
 
 static void audio_notify_event_queues(void)
 {
