@@ -4055,14 +4055,20 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         vpx[2] = 1.0f; vpx[6] = 0.0f;
     }
 
-    /* [VSTEST-V] what the shader epilogue will actually use this draw (after
-     * any projection rewrite): posscale/posoffset from the guest viewport.
-     * Capped: first 16 records. */
-    { static int _n = 0; if (PS3_LOG_FIRST(_n, 16))
-        fprintf(stderr, "[VSTEST-V] rec slot=%u vs=%d fp=0x%08X posscale=(%g %g %g %g) posoffset=(%g %g %g %g)%c",
+    /* [VSTEST-V] what the shader epilogue will actually use (after any
+     * projection rewrite): posscale/posoffset come from the guest viewport,
+     * so log once per distinct viewport -- that covers every pass (title,
+     * menu, char maker, gameplay) without per-draw spam. Bounded: 12. */
+    { static u32 seen_vp[12]; static int nv = 0;
+      u32 key = dr ? ((dr->vp_w << 16) ^ dr->vp_h) : 0;
+      int fresh = 1, vi2;
+      for (vi2 = 0; vi2 < nv; vi2++) if (seen_vp[vi2] == key) { fresh = 0; break; }
+      if (fresh && nv < 12) { seen_vp[nv++] = key;
+        fprintf(stderr, "[VSTEST-V] rec slot=%u vs=%d fp=0x%08X vp=%u,%u posscale=(%g %g %g %g) posoffset=(%g %g %g %g)%c",
                 slot, vs_idx, dr ? dr->fp_addr : 0u,
+                dr ? dr->vp_w : 0u, dr ? dr->vp_h : 0u,
                 vpx[0], vpx[1], vpx[2], vpx[3],
-                vpx[4], vpx[5], vpx[6], vpx[7], 10); }
+                vpx[4], vpx[5], vpx[6], vpx[7], 10); } }
 
     /* [VPPROJ] one line per fragment program (cap 32; VPPROJ=<N> overrides,
      * VPPROJ=0 disables): the projection constants the shader reads and the
