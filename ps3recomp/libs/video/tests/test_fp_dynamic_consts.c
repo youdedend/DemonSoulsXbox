@@ -27,6 +27,7 @@
  *      -o /tmp/test_fp_dynamic_consts
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "rsx_fp_decompiler.h"
@@ -151,6 +152,74 @@ int main(void)
         CHECK(strstr(hlsl_d, "float4(2.5,2,0,1)") != NULL,
               "non-buffered would bake the NEW value -- but only on a "
               "recompile, which is exactly why it must not be used");
+    }
+
+    /* ---- >64 constants: the X3504 regression guard ---------------------
+     * fp=0x014A3C81 has more than 64 inline constants; a declaration capped
+     * at 64 met fp_constants[64+] reads, D3DCompile failed with
+     * "array index out of bounds", and the missing negative cache turned
+     * that into 1048 retries / 15.25 s of pso time / 0.64 FPS. */
+    {
+        unsigned char big[3200];   /* 100 x (16-byte instr + 16-byte const) */
+        char hb[16384], hc[16384];
+        float big_out[512];
+        u32 cnt2 = 0;
+        memset(big, 0, sizeof big);
+        for (int i = 0; i < 100; i++) {
+            unsigned char* p = big + i * 32;
+            const u32 w0 = ((i == 99) ? 1u : 0u) /* END on the last only */
+                         | (1u << 1) /*dst r1*/ | (0xFu << 9) /*mask*/
+                         | (2u << 24) /*OP_MUL*/;
+            put_word(p + 0, w0);
+            put_word(p + 4, 2u /*CONST*/ | (7u << 18) /*unconditional*/);
+            put_word(p + 8, 0u);
+            put_word(p + 12, 0u);
+            put_f32(p + 16, (float)i);  /* k0 = slot index */
+            put_f32(p + 20, 2.0f);
+            put_f32(p + 24, 0.0f);
+            put_f32(p + 28, 1.0f);
+        }
+        memset(hb, 0, sizeof hb);
+        n = rsx_fp_decompile_buffered_ex(big, sizeof big, 0x40u, 0,
+                                         hb, sizeof hb, &cnt2);
+        CHECK(n > 0, "100-const decompile succeeds (n=%d)", n);
+        CHECK(cnt2 == 100, "100 inline-constant slots (cnt=%u)", cnt2);
+        CHECK(strstr(hb, "fp_constants[100]") != NULL,
+              "declaration sized to the exact count (fp_constants[100])");
+        /* Every emitted index must be < the declared length -- exactly the
+         * X3504 condition when the declaration was clamped to 64. */
+        { int oob = 0;
+          for (const char* s = strstr(hb, "fp_constants["); s;
+               s = strstr(s + 1, "fp_constants[")) {
+              const char* endp = NULL;
+              long idx = strtol(s + 13, (char**)&endp, 10);
+              /* Skip the declaration itself: `fp_constants[100];` ends with
+               * ';' right after ']', while every emitted READ is wrapped
+               * `(fp_constants[i])...` and ends with ')' after ']'. */
+              if (endp && endp[0] == ']' && endp[1] == ';') continue;
+              if (idx < 0 || idx >= (long)cnt2) oob = 1;
+          }
+          CHECK(!oob, "no fp_constants index outside [0,%u)", cnt2); }
+        memset(big_out, 0, sizeof big_out);
+        n = rsx_fp_extract_consts(big, sizeof big, big_out, 128);
+        CHECK(n == 100, "extract returns all 100 slots (n=%d)", n);
+        CHECK(big_out[99 * 4] == 99.0f,
+              "slot 99 k0 = 99 (got %g)", big_out[99 * 4]);
+        /* Patch slot 99: extract follows, hash + HLSL do not. */
+        { const u32 h1 = rsx_fp_code_hash(big, sizeof big);
+          put_f32(big + 99 * 32 + 16, 123.5f);
+          memset(big_out, 0, sizeof big_out);
+          n = rsx_fp_extract_consts(big, sizeof big, big_out, 128);
+          CHECK(n == 100 && big_out[99 * 4] == 123.5f,
+                "patched slot 99 visible to extract (n=%d k0=%g)",
+                n, big_out[99 * 4]);
+          CHECK(rsx_fp_code_hash(big, sizeof big) == h1,
+                "100-const code hash stable across the patch");
+          memset(hc, 0, sizeof hc);
+          rsx_fp_decompile_buffered_ex(big, sizeof big, 0x40u, 0,
+                                       hc, sizeof hc, &cnt2);
+          CHECK(strcmp(hb, hc) == 0,
+                "100-const buffered HLSL byte-identical across the patch"); }
     }
 
     if (fails == 0) {

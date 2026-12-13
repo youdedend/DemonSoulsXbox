@@ -1474,6 +1474,19 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                   printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u) = 0x%08X\n",
                          base + py * dst_pitch + px * 4, s_gcm2d.dst_offset,
                          s_gcm2d.dst_dma, px, py, dst_pitch, data); }
+            /* FP_PATCH=1 (des.ini): EVERY inline COLOR write, capped 60 --
+             * the audit probe for "does the game's fragment-constant patch
+             * land, and at which EA". cellGcmSetFragmentProgramParameter
+             * patches ucode through exactly this path (NV3062 dest +
+             * NV308A data); compare dst against the [FPCONST] ea= of the
+             * program, or watch a window with GCM2D_WATCH=<ea>,1000. */
+            { static int fpp = -1;
+              if (fpp < 0) { const char* e = getenv("FP_PATCH"); fpp = e ? atoi(e) : 0; }
+              static int fpn = 0;
+              if (fpp && fpn < 60) { fpn++;
+                  fprintf(stderr, "[FPPATCH] dst=0x%08X dma=0x%X off=0x%X pt=%u,%u <- 0x%08X\n",
+                          base + py * dst_pitch + px * 4, s_gcm2d.dst_dma,
+                          s_gcm2d.dst_offset, px, py, data); } }
             /* GCM2D_WATCH=<hex ea>[,<hex len>]: every inline write into that window. */
             { static int64_t w0 = -2; static u32 wl = 0x40; static long wn;
               if (w0 == -2) { const char* e = getenv("GCM2D_WATCH");

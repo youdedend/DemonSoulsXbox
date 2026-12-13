@@ -73,9 +73,16 @@
  * own texScale/offset uniforms, so one per-frame snapshot ran every pass
  * with the LAST pass's constants. */
 #define VP_CB_STRIDE      8448
-/* b1 per-draw FP slot: rsx_texscale[4] + rsx_alphatest + fp_k[64]
- * = 69 float4 = 1104 B, rounded to D3D12's 256-byte CBV alignment. */
-#define VP_FPCB_STRIDE    1280
+/* b1 per-draw FP slot: fp_constants[N] + fp_alpha, N = the program's inline
+ * constant count (min 1). The walk is capped by construction at 128 slots
+ * (4096-byte ucode / 32 bytes per instruction+slot), so the worst case is
+ * (128+1) float4 = 2064 B, rounded up to D3D12's 256-byte CBV alignment.
+ * The old 1280-byte stride covered only N <= 79: fp=0x014A3C81 (>64 consts)
+ * pushed fp_alpha past the end of its slot, and the 64-slot declaration cap
+ * made the emitter's fp_constants[i>=64] reads fail D3DCompile with
+ * X3504 array-index-out-of-bounds, 1048 cache misses, 15.25 s of pso time
+ * and a 0.64 FPS Tutorial. */
+#define VP_FPCB_STRIDE    2304
 #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
 
 typedef struct {
@@ -2968,6 +2975,11 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             fprintf(stderr, "[CUBEKEY] fp=0x%X cube_mask=0x%X (distinct pairs=%d)%c",
                     fp_addr, cube_mask, ns, 10); } } }
     static char hlsl[RSX_FP_HLSL_BUFFER_SIZE];
+    /* Negative-cache vessel: every fail path below jumps to `store:` with
+     * pso == NULL so the failed key occupies a cache entry. Without it each
+     * draw re-ran decompile + D3DCompile on the same broken program (fp
+     * 0x014A3C81: 1048 misses, 15.25 s of pso time in one Tutorial run). */
+    ID3D12PipelineState* pso = NULL;
     /* The third parameter is the SET_SHADER_CONTROL word; its 0x40 bit picks
      * the export registers (r0/r2/r3/r4 for 32-bit, h0/h4/h6/h8 for 16-bit).
      * Each draw records that bit (fp_ctrl, also part of the pipeline key), so
@@ -2993,7 +3005,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     u32 fp_const_n = 0;
     int n = rsx_fp_decompile_buffered_ex(vm_base + off, 4096, fp_ctrl, 0,
                                          hlsl, sizeof(hlsl), &fp_const_n);
-    if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); return NULL; }
+    if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); goto store; }
     /* FP_LIST=1: every program the title actually compiles, with its size. A
      * fragment program that hangs the GPU shows up here as an implausible
      * instruction count long before it shows up as a TDR. */
@@ -3246,7 +3258,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
                    e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
         if (e) e->lpVtbl->Release(e);
-        return NULL;
+        goto store;   /* negative cache: pso == NULL */
     }
     if (e) e->lpVtbl->Release(e);
 
@@ -3345,7 +3357,6 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                   pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
     pd.SampleDesc.Count = 1;
 
-    ID3D12PipelineState* pso = NULL;
     hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
     pb->lpVtbl->Release(pb);
@@ -3387,11 +3398,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                            vs_idx, uhash, hlsl);
                   fclose(f);
                   printf("[FP] dumped %s (fp=0x%08X)\n", p, fp_addr); } } }
-        return NULL;
+        goto store;   /* negative cache: pso == NULL */
     }
     { static int _ok=0; if (PS3_LOG_FIRST(_ok, 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
     rdoc_name((ID3D12Object*)pso, "pso fp 0x%08X ucode %08X vs %d", fp_addr, uhash, vs_idx);
 
+store:   /* fail paths arrive with pso == NULL; the entry below still gets
+          * stored, so the next draw with this key hits and returns NULL
+          * instead of re-running decompile + D3DCompile. */
     /* insert (evict the least-recently-hit entry when full -- LRU; log-6
      * gameplay at cap 256 recompiled ~83 pipelines EVERY frame because FIFO
      * rotated out entries that were still drawing) */
@@ -4117,7 +4131,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
     /* b1 per-draw FP slot -- exactly the layout rsx_fp_decompile_buffered_ex
      * compiles the shader against (rsx_fp_decompiler.c, buffered preamble):
-     *   float4 fp_constants[N];  N = inline-constant count (min 1, capped 64)
+     *   float4 fp_constants[N];  N = inline-constant count (min 1, <=128)
      *   float4 fp_alpha;        x = alpha ref, y = WPOS window height (0 =
      *                           host position -> identity), z = pixel-center
      *                           bias (0 = HALF), w = 0
@@ -4150,8 +4164,10 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             extern u32 cellGcmResolveLocated(int, u32);
             u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1,
                                              dr->fp_addr & ~0x3u);
+            /* 128 = the walk maximum (4096/32), matching the declared
+             * fp_constants[] length so fp_alpha lands at float 4*N. */
             if (vm_base && foff != 0xFFFFFFFFu)
-                fp_n = (u32)rsx_fp_extract_consts(vm_base + foff, 4096, ts, 64);
+                fp_n = (u32)rsx_fp_extract_consts(vm_base + foff, 4096, ts, 128);
             /* FPK_DBG=1: the fragment constants as the shader will see them.
              * A program whose only output is fp_k[0].xxxx renders black if
              * those constants never arrive, which looks identical from the
@@ -4177,13 +4193,17 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                   if (!f && ns < 16) { seen[ns++] = dr->fp_addr;
                       fprintf(stderr, "[FPK] distinct fp #%d = 0x%08X%c", ns, dr->fp_addr, 10); } } }
             /* [FPCONST] live inline constants for the Tutorial final-mul
-             * program (fp 0x01569101; FPCONST_FP=<hex> retargets, =0
-             * disables): the LAST constant in walk order is the one the
-             * final MUL multiplies by (.xxxx reads the x lane = exposure).
-             * Proves on-console that the bound value is live (x > 0) and
-             * that it moves when the game patches the ucode. Capped: the
-             * first 20 matching draws, then every 500th. */
-            { static int init = 0; static u32 want = 0x01569101u;
+             * program: the LAST constant in walk order is the one the final
+             * MUL multiplies by (.xxxx reads the x lane = exposure). Logged
+             * ONLY when requested -- FPCONST_FP=<hex fp> in des.ini (e.g.
+             * FPCONST_FP=01569101) -- because release logs are write-through
+             * and this fired per matching draw. Capped: first 20 matching
+             * draws, then every 500th. ea= is the local-memory EA the ucode
+             * lives at: pair it with GCM2D_WATCH=<ea>,1000 to trace the
+             * game's constant patches (cellGcmSetFragmentProgramParameter ->
+             * NV3062+NV308A inline writes land here or nowhere; NV0039 is
+             * unimplemented -> [GCM2D-UNH]). */
+            { static int init = 0; static u32 want = 0;
               static u32 seen_c = 0;
               if (!init) {
                   const char* e = getenv("FPCONST_FP");
@@ -4194,10 +4214,27 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                   if (seen_c < 20u || (seen_c % 500u) == 0u) {
                       const float* lc = &ts[4u * (fp_n ? fp_n : 1u) - 4u];
                       fprintf(stderr,
-                              "[FPCONST] fp=0x%08X n=%u last=(%g, %g, %g, %g)%c",
-                              dr->fp_addr, fp_n, lc[0], lc[1], lc[2], lc[3], 10);
+                              "[FPCONST] fp=0x%08X ea=0x%08X n=%u last=(%g, %g, %g, %g)%c",
+                              dr->fp_addr, foff, fp_n,
+                              lc[0], lc[1], lc[2], lc[3], 10);
                   }
                   seen_c++;
+              } }
+            /* FP_EXP_TEST=1 (des.ini, OFF by default): A/B substitute
+             * x = 1.5 whenever a program's FINAL constant is exactly the
+             * Tutorial sentinel (0, 2, 0, 1). [FPCONST] proved live guest
+             * VRAM holds x = 0 at the final mul, so if colors appear with
+             * this ON, x == 0 is the only remaining blocker while the
+             * game's write path is traced (NV0039 unimplemented; see
+             * [GCM2D-UNH], GCM2D_WATCH). Applied at CB upload time only --
+             * guest memory is untouched, so the next draw re-evaluates. */
+            { static int xet = -1;
+              if (xet < 0) { const char* e = getenv("FP_EXP_TEST"); xet = e ? atoi(e) : 0; }
+              if (xet && fp_n >= 1u) {
+                  float* lk = &ts[4u * fp_n - 4u];
+                  if (lk[0] == 0.0f && lk[1] == 2.0f &&
+                      lk[2] == 0.0f && lk[3] == 1.0f)
+                      lk[0] = 1.5f;
               } }
         }
         /* fp_alpha sits at float 4*N (N = declared fp_constants size, min 1)
@@ -7600,11 +7637,14 @@ static int rst_materialize(const rsx_state* state, u32 first, u32 count,
     return 1;
 }
 
-/* [RST-CUT] first 20 draws that cut, plus a running total every 1000th
- * draw-with-cuts afterwards: the console-side counter of sentinel splits. */
+/* [RST-CUT] first 20 draws that cut (the console-side counter of sentinel
+ * splits). The old "every 1000th draw-with-cuts" arm was removed: release
+ * runs log to a write-through file (PS3_STDIO_UNBUFFERED + FILE_FLAG_
+ * WRITE_THROUGH), so an every-1000 line paid a synchronous disk write for
+ * the whole session and added nothing the first 20 did not already show. */
 static void rst_cut_log(u32 prim, u32 first, u32 count, u32 cuts)
 {
-    static int n = 0, m = 0;
+    static int n = 0;
     static unsigned long long total = 0;
     /* RSX_CAP=auto: the first restart cut on a STRIP/FAN (world geometry --
      * loading screens draw quads, which this excludes) marks gameplay -- fix
@@ -7617,8 +7657,7 @@ static void rst_cut_log(u32 prim, u32 first, u32 count, u32 cuts)
                   s_cap_auto_start, 10); }
     }
     total += cuts;
-    m++;
-    if (PS3_LOG_FIRST(n, 20) || (m % 1000) == 0)
+    if (PS3_LOG_FIRST(n, 20))
         fprintf(stderr, "[RST-CUT] prim=%u first=%u count=%u cuts=%u total=%llu%c",
                 prim, first, count, cuts, total, 10);
 }

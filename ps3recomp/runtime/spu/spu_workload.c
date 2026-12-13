@@ -1989,7 +1989,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     const int verbose = ps3_log_verbose();
     if (verbose) { extern unsigned long long ps3_ms_now(void);
       unsigned long long _now = ps3_ms_now();
-      static SPU_THREAD_LOCAL unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
+      static SPU_THREAD_LOCAL unsigned _n = 0; if (_n++ < 16 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined. First-200-per-thread spammed the write-through log during loads. */
         fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums t%lu\n",
                 _n, taskId, taskset_ea,
                 s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull,
