@@ -590,6 +590,12 @@ static const char* env_str(const char* name, const char** cache)
 static const char *s_env_rtt_dump = (const char*)1, *s_env_rtt_pass = (const char*)1,
                   *s_env_rtt_savert = (const char*)1, *s_env_mempeek = (const char*)1,
                   *s_env_rsx_cap = (const char*)1, *s_env_texfmtdbg = (const char*)1;
+/* RSX_CAP=auto[:count[:stride]]: the capture start is fixed by the first
+ * [RST-CUT] (restart cuts fire on world strips, never on the title/loading
+ * screens a fixed frame number lands on), so captures reach an actual level.
+ * rst_cut_log() arms it; the rsxcap block in render_frame() consumes it. */
+static int s_cap_auto = 0, s_cap_auto_set = 0;
+static u32 s_cap_auto_start = 0;
 static void vp_sampler_defaults(void);
 /* RENDERDOC_DLL=<path to renderdoc.dll>: load RenderDoc's capture layer before
  * the device exists, and after each CELLMARK_DUMP capture the next frame that
@@ -2988,11 +2994,60 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             }
         }
     }
-    /* FP_FORCE=1: replace the translated body with solid magenta -- isolates
-     * geometry/transform problems from texture/blend problems. */
+    /* FP_FORCE=1: replace the translated program's colour output with solid
+     * magenta -- isolates geometry/transform problems from texture/blend
+     * problems. Matches the decompiler's REAL epilogue shapes: the single
+     * target's NaN-guarded return, the per-target _out.tN lines of an MRT
+     * (including a depth-export program), and the legacy `return r[0];` text
+     * (which current decompiler output no longer contains -- the old search
+     * alone matched nothing, so FP_FORCE was silently a no-op). Applies to
+     * EVERY guest fragment program this function compiles: scene, post and
+     * UI alike. */
     if (getenv("FP_FORCE")) {
-        char* rp = strstr(hlsl, "return r[0];");
-        if (rp) memcpy(rp, "return float4(1,0,1,1)", 23);
+        int patched = 0;
+        char* rp = strstr(hlsl, "return (_o == _o) ? _o : (float4)0;");
+        if (rp) {
+            char* semi = strchr(rp, ';');
+            const char* rep = "return float4(1,0,1,1)";
+            size_t newlen = strlen(rep), tail = semi ? strlen(semi) + 1 : 0;
+            if (semi && (size_t)(rp - hlsl) + newlen + tail < sizeof(hlsl)) {
+                memmove(rp + newlen, semi, tail);
+                memcpy(rp, rep, newlen);
+                patched = 1;
+            }
+        }
+        for (int t = 0; t < 4; t++) {
+            char pat[96], rep[64];
+            snprintf(pat, sizeof pat,
+                     "_out.t%d = (_o%d == _o%d) ? _o%d : (float4)0;",
+                     t, t, t, t);
+            char* q = strstr(hlsl, pat);
+            if (!q) continue;
+            char* semi = strchr(q, ';');
+            snprintf(rep, sizeof rep, "_out.t%d = float4(1,0,1,1)", t);
+            size_t newlen = strlen(rep), tail = semi ? strlen(semi) + 1 : 0;
+            if (semi && (size_t)(q - hlsl) + newlen + tail < sizeof(hlsl)) {
+                memmove(q + newlen, semi, tail);
+                memcpy(q, rep, newlen);
+                patched = 1;
+            }
+        }
+        char* rp2 = strstr(hlsl, "return r[0];");
+        if (rp2) {
+            memcpy(rp2, "return float4(1,0,1,1)", 23);
+            patched = 1;
+        }
+        if (patched) {
+            static int _n = 0;
+            if (PS3_LOG_FIRST(_n, 8))
+                fprintf(stderr, "[FPFORCE] fp=0x%X colour output forced to magenta%c",
+                        fp_addr, 10);
+        } else {
+            static int _m = 0;
+            if (PS3_LOG_FIRST(_m, 8))
+                fprintf(stderr, "[FPFORCE] fp=0x%X has no known output line -- NOT patched%c",
+                        fp_addr, 10);
+        }
     }
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
     HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_fp", NULL, NULL,
@@ -6367,15 +6422,30 @@ skip_dump_consider: ;
         static u32 s_cap_start = 0, s_cap_count = 1, s_cap_stride = 1, s_cap_done = 0;
         if (!s_cap_parsed) {
             s_cap_parsed = 1;
-            u32 a = 0, b = 1, c = 1;
-            int n = sscanf(cap, "%u:%u:%u", &a, &b, &c);
-            s_cap_start  = (n >= 1 && a) ? a : 200;
-            s_cap_count  = (n >= 2 && b) ? b : 1;
-            s_cap_stride = (n >= 3 && c) ? c : 1;
+            if (!strncmp(cap, "auto", 4)) {
+                /* auto: burst of captures around the first gameplay frame
+                 * (default 6 captures, 10 frames apart). */
+                s_cap_auto = 1;
+                s_cap_count = 6; s_cap_stride = 10;
+                { u32 b = 0, c = 0;
+                  int n2 = sscanf(cap + 4, ":%u:%u", &b, &c);
+                  if (n2 >= 1 && b) s_cap_count = b;
+                  if (n2 >= 2 && c) s_cap_stride = c; }
+            } else {
+                u32 a = 0, b = 1, c = 1;
+                int n = sscanf(cap, "%u:%u:%u", &a, &b, &c);
+                s_cap_start  = (n >= 1 && a) ? a : 200;
+                s_cap_count  = (n >= 2 && b) ? b : 1;
+                s_cap_stride = (n >= 3 && c) ? c : 1;
+            }
         }
         if (s_cap_done < s_cap_count) {
-            u32 target = s_cap_start + s_cap_done * s_cap_stride;
-            if (s_d3d.frame_count >= target && s_dbg_last_draws > 0) {
+            u32 target = s_cap_auto
+                ? (s_cap_auto_set ? s_cap_auto_start + s_cap_done * s_cap_stride
+                                  : 0xFFFFFFFFu)
+                : s_cap_start + s_cap_done * s_cap_stride;
+            if (target != 0xFFFFFFFFu && s_d3d.frame_count >= target &&
+                s_dbg_last_draws > 0) {
                 rsx_capture_frame(fi, s_dbg_last_draws, s_cap_done);
                 s_cap_done++;
             }
@@ -7257,6 +7327,9 @@ static u32 read_guest_index(const rsx_state* st, u32 k)
  * so both buffers are that size. */
 static u32* s_rst_ix;
 static u32* s_rst_out;
+/* 1 if the last indexed strip/fan upload continued an open run across a
+ * chunk seam (feeds [STRIPDBG]'s carry= field at record time). */
+static int s_rst_last_carry;
 
 /* Read the index array once, apply the enable rule (rsx_dispatch.c:702-716)
  * and count sentinel occurrences. Returns 0 only on scratch alloc failure. */
@@ -7286,6 +7359,16 @@ static void rst_cut_log(u32 prim, u32 first, u32 count, u32 cuts)
 {
     static int n = 0, m = 0;
     static unsigned long long total = 0;
+    /* RSX_CAP=auto: the first restart cut on a STRIP/FAN (world geometry --
+     * loading screens draw quads, which this excludes) marks gameplay -- fix
+     * the capture start here, once, so the burst lands in an actual level. */
+    if (prim != RSX_PRIMITIVE_QUADS && s_cap_auto && !s_cap_auto_set) {
+        s_cap_auto_set = 1;
+        s_cap_auto_start = s_d3d.frame_count;
+        { static int _a = 0; if (PS3_LOG_FIRST(_a, 3))
+          fprintf(stderr, "[RSCAP] auto-armed at frame %u (first restart cuts)%c",
+                  s_cap_auto_start, 10); }
+    }
     total += cuts;
     m++;
     if (PS3_LOG_FIRST(n, 20) || (m % 1000) == 0)
@@ -7299,7 +7382,7 @@ static void rst_cut_log(u32 prim, u32 first, u32 count, u32 cuts)
  * so winding parity is lost at the seam and the mesh explodes there. Log
  * the seam; the caller decides if it is real. */
 static void strip_split_check(u32 primitive, u32 first, u32 count,
-                              const char* where)
+                              int carry, const char* where)
 {
     if (primitive != RSX_PRIMITIVE_TRIANGLE_STRIP &&
         primitive != RSX_PRIMITIVE_TRIANGLE_FAN) return;
@@ -7310,8 +7393,11 @@ static void strip_split_check(u32 primitive, u32 first, u32 count,
     if (pv->begin_epoch != s_d3d.current_rsx_state->begin_epoch) return;
     if (pv->fp_addr != s_d3d.current_rsx_state->shader_program) return;
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 20))
-        fprintf(stderr, "[STRIPDBG] %s strip split: prev first=%u count=%u next first=%u count=%u same BEGIN/END, same fp -- winding parity resets at the seam%c",
-                where, pv->src_first, pv->src_count, first, count, 10); }
+        fprintf(stderr, "[STRIPDBG] %s strip seam: prev first=%u count=%u next first=%u count=%u same BEGIN/END, same fp -- carry=%d (%s)%c",
+                where, pv->src_first, pv->src_count, first, count, carry,
+                carry ? "coalesced across the seam"
+                      : "fresh start (restart cut or state boundary)",
+                10); }
 }
 
 /* Indexed variants of the VP-path uploads. */
@@ -7709,7 +7795,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
-    if (count < 3 || count > MAX_VERTICES) return 0;
+    if (!count || count > MAX_VERTICES) return 0;
     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     /* Materialize the index array once (one BE read per vertex instead of
      * the old ~3n), count restart cuts, then expand the triangle corners
@@ -7721,9 +7807,32 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     int rst = 0;
     u32 cuts = 0;
     if (!rst_materialize(state, first, count, &rst, &cuts)) return 0;
-    u32 ncorners = rsx_expand_strip_restart(s_rst_ix, count, rst,
-                                            state->restart_index, fan,
-                                            s_rst_out, (maxv / 3) * 3);
+    /* Coalesce 256-index chunks of ONE strip inside a single BEGIN/END: the
+     * hardware concatenates them into one primitive stream, so when the
+     * previous chunk left a segment open and every continuity key matches,
+     * carry the last two vertices + winding parity across the seam instead
+     * of restarting at t=0 ([STRIPDBG] seam evidence in ds_runtime.log). */
+    static struct {
+        int  valid;
+        u32  end_first, epoch, fp, prim, rst_on, rst_val, idx_off, idx_dma;
+        rsx_strip_run run;
+    } cont;
+    u32 prim = fan ? RSX_PRIMITIVE_TRIANGLE_FAN : RSX_PRIMITIVE_TRIANGLE_STRIP;
+    int carry = cont.valid && cont.run.open
+             && cont.end_first == first
+             && cont.epoch == state->begin_epoch
+             && cont.fp == state->shader_program
+             && cont.prim == prim
+             && cont.rst_on == (rst ? 1u : 0u)
+             && cont.rst_val == state->restart_index
+             && cont.idx_off == state->index_array_offset
+             && cont.idx_dma == state->index_array_dma;
+    rsx_strip_run run = {0, 0, 0, 0, 0};
+    if (carry) run = cont.run;
+    u32 ncorners = rsx_expand_strip_chunk(s_rst_ix, count, rst,
+                                          state->restart_index, fan,
+                                          &run, s_rst_out, (maxv / 3) * 3);
+    s_rst_last_carry = carry;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
     u32 o = 0;
@@ -7735,6 +7844,16 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     if (cuts)
         rst_cut_log(fan ? RSX_PRIMITIVE_TRIANGLE_FAN : RSX_PRIMITIVE_TRIANGLE_STRIP,
                     first, count, cuts);
+    cont.valid = 1;
+    cont.end_first = first + count;
+    cont.epoch = state->begin_epoch;
+    cont.fp = state->shader_program;
+    cont.prim = prim;
+    cont.rst_on = rst ? 1u : 0u;
+    cont.rst_val = state->restart_index;
+    cont.idx_off = state->index_array_offset;
+    cont.idx_dma = state->index_array_dma;
+    cont.run = run;
     s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
     return o;
 }
@@ -7904,7 +8023,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         if (emitted && s_d3d.draw_count < MAX_DRAWS) {
             /* Parity-loss detection: a contiguous strip/fan split across
              * draw calls re-pairs its triangles from t=0 (strip_split_check). */
-            strip_split_check(primitive, first, count, "arrays");
+            strip_split_check(primitive, first, count, 0, "arrays");
             D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
             dr->vb_byte_offset = rec;
             dr->vertex_count   = emitted;
@@ -8071,7 +8190,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     }
     if (emitted && s_d3d.draw_count < MAX_DRAWS) {
         /* Parity-loss detection for indexed strips/fans (strip_split_check). */
-        strip_split_check(primitive, first, count, "indexed");
+        strip_split_check(primitive, first, count, s_rst_last_carry, "indexed");
         D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
         dr->vb_byte_offset = rec;
         dr->vertex_count   = emitted;

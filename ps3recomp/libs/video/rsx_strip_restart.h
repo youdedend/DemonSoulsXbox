@@ -68,4 +68,105 @@ static inline u32 rsx_expand_strip_restart(const u32* ix, u32 n, int restart_on,
     return written;
 }
 
+/* State carried across chunk boundaries of one continuous strip/fan run.
+ * RSX splits a single TRIANGLE_STRIP into 256-index chunks inside one
+ * BEGIN/END; the hardware concatenates them into one primitive stream, so
+ * each chunk must NOT reset winding parity -- the seam triangles and the
+ * t-parity continue from the previous chunk. */
+typedef struct {
+    int  open;         /* 1 = last chunk ended mid-segment (no trailing sentinel) */
+    u32  seg_len;      /* vertices in that open segment so far */
+    u32  last0, last1; /* strip: its last two vertex values */
+    u32  apex;         /* fan: the segment's first vertex value */
+} rsx_strip_run;
+
+/* Expand ONE chunk with carry. `run` in = state left by the previous chunk
+ * when the caller verified continuity (next.first == prev.first+prev.count
+ * AND same BEGIN/END epoch, fp, primitive, restart config, index array);
+ * otherwise pass a zeroed run (fresh = the per-call behavior of
+ * rsx_expand_strip_restart, byte-identical). `run` out = state for the next
+ * chunk. Sentinel rules are unchanged: a live sentinel never becomes a
+ * corner -- it closes the pending segment (straddling triangles that would
+ * touch it are not emitted) and parity restarts at t=0 after it. Returns
+ * corners written (a multiple of 3, capped by out_cap). */
+static inline u32 rsx_expand_strip_chunk(const u32* ix, u32 n, int restart_on,
+                                         u32 restart_val, int fan,
+                                         rsx_strip_run* run, u32* out,
+                                         u32 out_cap)
+{
+    u32 written = 0, p = 0;
+
+    /* Continuation: emit the triangles of the combined segment (pending +
+     * this chunk's leading run) that previous chunks have not emitted yet.
+     * Triangle t of the combined segment uses positions (t+(t&1),
+     * t+1-(t&1), t+2); only t in [max(seg_len-2,0), seg_len+s-3] is new,
+     * and positions < seg_len resolve to the carried last two vertices. */
+    if (run->open && run->seg_len >= 1 && n > 0) {
+        u32 L = run->seg_len;
+        u32 s = 0;
+        while (s < n && !(restart_on && ix[s] == restart_val)) s++;
+        u32 t_lo = (L >= 2) ? L - 2 : 0;
+        for (u32 t = t_lo; t + 2 < L + s; t++) {
+            if (written + 3 > out_cap) { run->open = 0; return written; }
+            if (fan) {
+                u32 a1 = t + 1, a2 = t + 2;
+                out[written++] = run->apex;
+                out[written++] = a1 >= L ? ix[a1 - L]
+                              : (a1 + 1 == L ? run->last1 : run->last0);
+                out[written++] = a2 >= L ? ix[a2 - L]
+                              : (a2 + 1 == L ? run->last1 : run->last0);
+            } else {
+                u32 q[3];
+                q[0] = t + (t & 1u);
+                q[1] = t + 1u - (t & 1u);
+                q[2] = t + 2u;
+                for (int c = 0; c < 3; c++)
+                    out[written++] = q[c] >= L ? ix[q[c] - L]
+                                  : (q[c] + 1 == L ? run->last1 : run->last0);
+            }
+        }
+        if (s == n) {
+            /* pending segment continues to the end of this chunk */
+            if (n >= 2) { run->last0 = ix[n - 2]; run->last1 = ix[n - 1]; }
+            else if (n == 1) { run->last0 = run->last1; run->last1 = ix[0]; }
+            run->seg_len = L + s;
+            run->open = 1;
+            return written;
+        }
+        p = s + 1;      /* sentinel at ix[s] closes the pending segment */
+        run->open = 0;  /* (all of its triangles were emitted above) */
+    }
+
+    /* Fresh segments from cursor p: the plain per-segment expansion (also
+     * the whole-array behavior of rsx_expand_strip_restart). */
+    while (p < n) {
+        if (restart_on && ix[p] == restart_val) { p++; continue; }
+        u32 seg = p;
+        while (p < n && !(restart_on && ix[p] == restart_val)) p++;
+        u32 len = p - seg;
+        u32 ntri = len >= 3 ? (len - 2) : 0;
+        for (u32 t = 0; t < ntri; t++) {
+            if (written + 3 > out_cap) { run->open = 0; return written; }
+            if (fan) {
+                out[written++] = ix[seg];
+                out[written++] = ix[seg + t + 1];
+                out[written++] = ix[seg + t + 2];
+            } else {
+                out[written++] = ix[seg + t + (t & 1u)];
+                out[written++] = ix[seg + t + 1u - (t & 1u)];
+                out[written++] = ix[seg + t + 2u];
+            }
+        }
+        if (p < n) { p++; continue; }   /* sentinel closed it; keep scanning */
+        run->open = 1;                  /* reached the end mid-segment */
+        run->seg_len = len;
+        if (len >= 2) { run->last0 = ix[p - 2]; run->last1 = ix[p - 1]; }
+        else if (len == 1) { run->last0 = run->last1 = ix[p - 1]; }
+        run->apex = ix[seg];
+        return written;
+    }
+    run->open = 0;
+    return written;
+}
+
 #endif  /* PS3RECOMP_RSX_STRIP_RESTART_H */

@@ -160,6 +160,126 @@ int main(void)
               "restart off == classic strip loop (n=%u)", n);
     }
 
+    /* 9. Chunk coalescing: RSX splits one strip into 256-index chunks inside
+     *    a single BEGIN/END. The chunked expansion with carry must produce
+     *    the EXACT triangle list and winding parity of the whole strip --
+     *    including across restart cuts, at cut-on-boundary splits, and at
+     *    odd chunk sizes (parity offset both ways). */
+    {
+        static u32 big[600], whole[4096], chunked[4096];
+        rsx_strip_run run;
+        u32 i, off, wc, nw;
+
+        for (i = 0; i < 600; i++) big[i] = 1000 + i;
+        big[400] = 0xFFFFu;   /* restart cut inside chunk 2 of a 256 split */
+        nw = rsx_expand_strip_restart(big, 600, 1, 0xFFFFu, 0, whole, 4096);
+
+        /* (a) 256/256/88: the production split, cut mid-chunk */
+        memset(&run, 0, sizeof run);
+        wc = 0; off = 0;
+        { u32 sizes[3] = {256, 256, 88};
+          for (i = 0; i < 3; i++) {
+              wc += rsx_expand_strip_chunk(big + off, sizes[i], 1, 0xFFFFu, 0,
+                                           &run, chunked + wc, 4096 - wc);
+              off += sizes[i];
+          } }
+        CHECK(wc == nw && memcmp(chunked, whole, (size_t)nw * 4) == 0,
+              "256-chunks == whole strip incl. mid-chunk cut (wc=%u nw=%u)",
+              wc, nw);
+
+        /* (b) the cut lands exactly on a chunk boundary (next chunk opens
+         *     on the sentinel: the pending segment must close, no carry) */
+        memset(&run, 0, sizeof run);
+        wc = 0; off = 0;
+        { u32 sizes[3] = {400, 1, 199};
+          for (i = 0; i < 3; i++) {
+              wc += rsx_expand_strip_chunk(big + off, sizes[i], 1, 0xFFFFu, 0,
+                                           &run, chunked + wc, 4096 - wc);
+              off += sizes[i];
+          } }
+        CHECK(wc == nw && memcmp(chunked, whole, (size_t)nw * 4) == 0,
+              "cut exactly at chunk boundary (wc=%u nw=%u)", wc, nw);
+
+        /* (c) odd chunk sizes: the carry parity offset (seg_len odd/even)
+         *     is exercised in both directions */
+        memset(&run, 0, sizeof run);
+        wc = 0; off = 0;
+        { u32 sizes[3] = {255, 257, 88};
+          for (i = 0; i < 3; i++) {
+              wc += rsx_expand_strip_chunk(big + off, sizes[i], 1, 0xFFFFu, 0,
+                                           &run, chunked + wc, 4096 - wc);
+              off += sizes[i];
+          } }
+        CHECK(wc == nw && memcmp(chunked, whole, (size_t)nw * 4) == 0,
+              "odd chunk sizes == whole strip (wc=%u nw=%u)", wc, nw);
+
+        /* (d) a single FRESH chunk must equal the whole-array expansion
+         *     byte-for-byte (zero-behavior-change guarantee of the backend,
+         *     which now always goes through rsx_expand_strip_chunk) */
+        { u32 ix[] = {10, 11, 12, 13, 0xFFFFu, 20, 21, 22, 23};
+          u32 a[64], b[64];
+          memset(&run, 0, sizeof run);
+          u32 na = rsx_expand_strip_chunk(ix, 9, 1, 0xFFFFu, 0, &run, a, 64);
+          u32 nb = rsx_expand_strip_restart(ix, 9, 1, 0xFFFFu, 0, b, 64);
+          CHECK(na == nb && memcmp(a, b, (size_t)na * 4) == 0,
+                "fresh chunk == whole-array expansion (na=%u nb=%u)", na, nb);
+          CHECK(run.open == 1 && run.seg_len == 4,
+                "fresh chunk leaves the open tail state (open=%d len=%u)",
+                run.open, run.seg_len);
+        }
+
+        /* (e) fan chunks: apex carried across the seam, with and without a
+         *     cut, plus a cut landing exactly on the boundary */
+        { static u32 fwhole[512], fchunk[512];
+          static u32 fbig[300];
+          u32 fi;
+          for (fi = 0; fi < 300; fi++) fbig[fi] = 500 + fi;
+
+          /* no cut: pure carry across the seam */
+          nw = rsx_expand_strip_restart(fbig, 300, 0, 0xFFFFu, 1, fwhole, 512);
+          memset(&run, 0, sizeof run);
+          wc = 0; off = 0;
+          { u32 sizes[2] = {200, 100};
+            for (i = 0; i < 2; i++) {
+                wc += rsx_expand_strip_chunk(fbig + off, sizes[i], 0, 0xFFFFu, 1,
+                                             &run, fchunk + wc, 512 - wc);
+                off += sizes[i];
+            } }
+          CHECK(wc == nw && memcmp(fchunk, fwhole, (size_t)nw * 4) == 0,
+                "fan carry across seam == whole fan (wc=%u nw=%u)", wc, nw);
+
+          /* cut mid-chunk2: carry up to the sentinel, fresh fan after it */
+          fbig[250] = 0xFFFFu;
+          nw = rsx_expand_strip_restart(fbig, 300, 1, 0xFFFFu, 1, fwhole, 512);
+          memset(&run, 0, sizeof run);
+          wc = 0; off = 0;
+          { u32 sizes[2] = {200, 100};
+            for (i = 0; i < 2; i++) {
+                wc += rsx_expand_strip_chunk(fbig + off, sizes[i], 1, 0xFFFFu, 1,
+                                             &run, fchunk + wc, 512 - wc);
+                off += sizes[i];
+            } }
+          CHECK(wc == nw && memcmp(fchunk, fwhole, (size_t)nw * 4) == 0,
+                "fan carry + mid-chunk cut == whole fan (wc=%u nw=%u)",
+                wc, nw);
+
+          /* cut exactly on the boundary: next chunk opens on the sentinel */
+          fbig[250] = 500 + 250;          /* undo the cut */
+          fbig[200] = 0xFFFFu;
+          nw = rsx_expand_strip_restart(fbig, 300, 1, 0xFFFFu, 1, fwhole, 512);
+          memset(&run, 0, sizeof run);
+          wc = 0; off = 0;
+          { u32 sizes[2] = {200, 100};
+            for (i = 0; i < 2; i++) {
+                wc += rsx_expand_strip_chunk(fbig + off, sizes[i], 1, 0xFFFFu, 1,
+                                             &run, fchunk + wc, 512 - wc);
+                off += sizes[i];
+            } }
+          CHECK(wc == nw && memcmp(fchunk, fwhole, (size_t)nw * 4) == 0,
+                "fan cut on boundary == whole fan (wc=%u nw=%u)", wc, nw);
+        }
+    }
+
     if (fails) {
         printf("test_rsx_strip_restart: %d FAILURES\n", fails);
         return 1;
