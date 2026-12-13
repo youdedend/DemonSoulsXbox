@@ -268,6 +268,10 @@ typedef struct {
                              * and a 2D variant of the same program are different
                              * pipelines and must not share a cache entry. */
     u64 zs;                 /* depth/stencil state, rsx_zs_key (PSO key) */
+    u8  force;              /* FP_FORCE variant of this pipeline (PSO key):
+                             * 0 = real colours, 1 = magenta output. Menus and
+                             * world draws of the same program key apart, so
+                             * forcing the world does not flood the UI. */
     ID3D12PipelineState* pso;
 } VPFPEntry;
 /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more
@@ -596,6 +600,12 @@ static const char *s_env_rtt_dump = (const char*)1, *s_env_rtt_pass = (const cha
  * rst_cut_log() arms it; the rsxcap block in render_frame() consumes it. */
 static int s_cap_auto = 0, s_cap_auto_set = 0;
 static u32 s_cap_auto_start = 0;
+/* RSX_CAP=game[:count[:stride]]: arm only once a frame looks like actual 3D
+ * gameplay -- the FP cache holds >= 50 compiled programs AND the frame drew
+ * >= 1000 draws. Character Creation sits at fp~16; the 3D Tutorial at
+ * fp~89-95 with ~19k draws, so this threshold separates them. */
+static int s_cap_game = 0, s_cap_game_set = 0;
+static u32 s_cap_game_start = 0;
 static void vp_sampler_defaults(void);
 /* RENDERDOC_DLL=<path to renderdoc.dll>: load RenderDoc's capture layer before
  * the device exists, and after each CELLMARK_DUMP capture the next frame that
@@ -1838,6 +1848,15 @@ static void dump_backbuffer_bmp(void)
 
 /* Shared 24-bit BMP writer for readbacks. R8G8B8A8_UNORM straight; the half/
  * float RT formats are |v|-tonemapped so signed/HDR data is visible. */
+/* The numbers [RTSTAT] printed for the last BMP written, kept so
+ * rsx_capture_frame can build the RT-chain summary (surface -> format ->
+ * values -> which fragment programs sample it) right after each readback. */
+typedef struct {
+    u32 fmt, w, h, nz, total;
+    float maxc[3], avgc[3];
+} CapStat;
+static CapStat s_cap_last;
+
 static void cap_write_bmp(const char* path, const void* mapped, u32 w, u32 h,
                           u32 pitch, u32 dxgi)
 {
@@ -1895,7 +1914,13 @@ static void cap_write_bmp(const char* path, const void* mapped, u32 w, u32 h,
       fprintf(stderr, "[RTSTAT] %s fmt=%u %ux%u max=(%g,%g,%g) avg=(%g,%g,%g) nz=%u/%u%c",
               path, dxgi, w, h, mxr, mxg, mxb,
               total ? sr/total : 0.0, total ? sg/total : 0.0, total ? sb/total : 0.0,
-              nz, total, 10); }
+              nz, total, 10);
+      s_cap_last.fmt = dxgi; s_cap_last.w = w; s_cap_last.h = h;
+      s_cap_last.nz = nz; s_cap_last.total = total;
+      s_cap_last.maxc[0] = mxr; s_cap_last.maxc[1] = mxg; s_cap_last.maxc[2] = mxb;
+      s_cap_last.avgc[0] = (float)(total ? sr/total : 0.0);
+      s_cap_last.avgc[1] = (float)(total ? sg/total : 0.0);
+      s_cap_last.avgc[2] = (float)(total ? sb/total : 0.0); }
     free(line);
     fclose(f);
 }
@@ -1908,6 +1933,7 @@ static void cap_readback_write(ID3D12Resource* res, u32 w, u32 h, u32 dxgi,
                                D3D12_RESOURCE_STATES prior, u32 fi, const char* path)
 {
     if (!res || !w || !h) return;
+    memset(&s_cap_last, 0, sizeof s_cap_last);   /* failed write -> no stale stats */
     u32 bpp = (dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8 :
               (dxgi == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16 : 4;
     u32 pitch = (w * bpp + 255) & ~255u;
@@ -1979,6 +2005,8 @@ static void cap_readback_write(ID3D12Resource* res, u32 w, u32 h, u32 dxgi,
     }
     rb->lpVtbl->Release(rb);
 }
+
+static int off_rt_find(u32 off);   /* RT-chain summary resolves tex offsets */
 
 static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
 {
@@ -2061,15 +2089,136 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
     }
 
     /* Backbuffer (in PRESENT state at capture time) + every used offscreen RT. */
+    CapStat cst[MAX_OFF_RTS + 1];              /* [MAX_OFF_RTS] = backbuffer */
+    memset(cst, 0, sizeof cst);
     snprintf(path, sizeof path, "%s/backbuffer.bmp", dir);
     cap_readback_write(s_d3d.render_targets[fi], s_d3d.width, s_d3d.height,
                        DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_PRESENT, fi, path);
+    cst[MAX_OFF_RTS] = s_cap_last;
     for (int i = 0; i < MAX_OFF_RTS; i++) {
         OffRT* r = &s_d3d.off_rt[i];
         if (!r->res || !r->used) continue;
         snprintf(path, sizeof path, "%s/rt_%08X.bmp", dir, r->off);
         cap_readback_write(r->res, r->w, r->h, r->dxgi, r->st, fi, path);
+        cst[i] = s_cap_last;
     }
+
+    /* RT chain: one line per surface -- format, the [RTSTAT] values, and the
+     * fragment programs that SAMPLE it. A scene that renders fine but reaches
+     * the screen black shows as a live RT whose consumer fp is named here. */
+    for (int i = 0; i <= MAX_OFF_RTS; i++) {
+        const CapStat* s = &cst[i];
+        if (!s->total) continue;
+        char rname[32];
+        if (i == MAX_OFF_RTS) snprintf(rname, sizeof rname, "backbuffer");
+        else snprintf(rname, sizeof rname, "rt=0x%08X", s_d3d.off_rt[i].off);
+        char by[192]; size_t bl = 0; int nf = 0;
+        by[0] = '\0';
+        u32 key = (i == MAX_OFF_RTS) ? 0 : s_d3d.off_rt[i].off;
+        if (i != MAX_OFF_RTS) {
+            u32 seen[8]; int ns = 0;
+            for (u32 d = 0; d < ndraws && d < MAX_DRAWS && ns < 8; d++) {
+                const D3D12DrawRecord* r = &s_d3d.draws[d];
+                if (r->is_clear) continue;
+                int hit = 0;
+                for (int u = 0; u < 16 && !hit; u++)
+                    if (r->tex[u].set && r->tex[u].raw == key) hit = 1;
+                if (!hit) continue;
+                int dup = 0;
+                for (int q = 0; q < ns; q++) if (seen[q] == r->fp_addr) dup = 1;
+                if (dup || !r->fp_addr) continue;
+                seen[ns++] = r->fp_addr;
+                bl += (size_t)snprintf(by + bl, sizeof by - bl, "%s0x%08X",
+                                       bl ? "," : "", r->fp_addr);
+                nf++;
+            }
+        }
+        if (!nf) snprintf(by, sizeof by, "-");
+        fprintf(stderr, "[RTCHAIN] %s fmt=%u %ux%u max=(%g,%g,%g) avg=(%g,%g,%g) "
+                        "nz=%u/%u sampled_by=%s%c",
+                rname, s->fmt, s->w, s->h,
+                s->maxc[0], s->maxc[1], s->maxc[2],
+                s->avgc[0], s->avgc[1], s->avgc[2],
+                s->nz, s->total, by, 10);
+    }
+
+    /* Fragment-program HLSL into the capture folder: the five most-used fps of
+     * this frame plus every chain/pass candidate (draws that sample an
+     * offscreen RT, or write one), re-decompiled from guest ucode -- the exact
+     * source of the black pass next to the pixels it produced. */
+    {
+        extern uint8_t* vm_base;
+        extern u32 cellGcmResolveLocated(int local, u32 offset);
+        extern int rsx_fp_decompile(const u8* ucode, u32 max_bytes, u32 ctrl,
+                                    char* out, u32 out_size);
+        u32 cand[16]; u32 ccnt[16]; int nc = 0;
+        for (u32 d = 0; d < ndraws && d < MAX_DRAWS; d++) {
+            const D3D12DrawRecord* r = &s_d3d.draws[d];
+            if (r->is_clear || !r->fp_addr) continue;
+            int idx = -1;
+            for (int j = 0; j < nc; j++)
+                if (cand[j] == r->fp_addr) { idx = j; break; }
+            if (idx < 0) {
+                if (nc >= 16) continue;
+                idx = nc++; cand[idx] = r->fp_addr; ccnt[idx] = 0;
+            }
+            ccnt[idx]++;
+        }
+        u32 sel[16]; int ns = 0;
+        for (int pick = 0; pick < 5 && ns < 16; pick++) {   /* top 5 by usage */
+            int bi = -1;
+            for (int j = 0; j < nc; j++) {
+                int used = 0;
+                for (int q = 0; q < ns; q++) if (sel[q] == cand[j]) used = 1;
+                if (used) continue;
+                if (bi < 0 || ccnt[j] > ccnt[bi]) bi = j;
+            }
+            if (bi < 0) break;
+            sel[ns++] = cand[bi];
+        }
+        for (u32 d = 0; d < ndraws && d < MAX_DRAWS && ns < 16; d++) {
+            const D3D12DrawRecord* r = &s_d3d.draws[d];
+            if (r->is_clear || !r->fp_addr) continue;
+            int chain = 0;
+            for (int u = 0; u < 16 && !chain; u++)
+                if (r->tex[u].set && r->tex[u].raw &&
+                    off_rt_find(r->tex[u].raw) >= 0) chain = 1;
+            if (r->rt_off && off_rt_find(r->rt_off) >= 0) chain = 1;
+            if (!chain) continue;
+            int dup = 0;
+            for (int q = 0; q < ns; q++) if (sel[q] == r->fp_addr) dup = 1;
+            if (!dup) sel[ns++] = r->fp_addr;
+        }
+        static char hbuf[256 * 1024];   /* RSX_FP_HLSL_BUFFER_SIZE (header is
+                                         * included further down the file) */
+        for (int j = 0; j < ns; j++) {
+            u32 f = sel[j], ctrl = 0, usage = 0, foff;
+            for (u32 d = 0; d < ndraws && d < MAX_DRAWS; d++) {
+                const D3D12DrawRecord* r = &s_d3d.draws[d];
+                if (r->fp_addr != f || r->is_clear) continue;
+                if (!ctrl) ctrl = r->fp_ctrl;
+                usage++;
+            }
+            foff = vm_base ? cellGcmResolveLocated((f & 0x3u) == 1, f & ~0x3u)
+                           : 0xFFFFFFFFu;
+            if (foff == 0xFFFFFFFFu || !vm_base) {
+                fprintf(stderr, "[FPHLSL] fp=0x%08X ucode not resolvable -- skipped%c",
+                        f, 10);
+                continue;
+            }
+            int n = rsx_fp_decompile(vm_base + foff, 4096, ctrl, hbuf, sizeof hbuf);
+            if (n <= 0) {
+                fprintf(stderr, "[FPHLSL] fp=0x%08X decompile failed (%d)%c", f, n, 10);
+                continue;
+            }
+            snprintf(path, sizeof path, "%s/fp_%08X.hlsl", dir, f);
+            FILE* hf = fopen(path, "w");
+            if (hf) { fwrite(hbuf, 1, strlen(hbuf), hf); fclose(hf); }
+            fprintf(stderr, "[FPHLSL] fp=0x%08X draws=%u ctrl=0x%X -> %s%c",
+                    f, usage, ctrl, path, 10);
+        }
+    }
+
     printf("[RSXCAP] frame %llu -> %s (%u ops)\n",
            (unsigned long long)s_d3d.frame_count, dir, ndraws);
 }
@@ -2676,9 +2825,38 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
     return m;
 }
 
+/* FP_FORCE, value-aware (0/off = none; "all" = every guest fragment program;
+ * anything else -- "1", "3d" -- = 3D world draws only). The forced pipeline is
+ * a separate PSO-cache entry keyed by `force`, so one program can paint menus
+ * with its real colours while its world draws come out magenta: quad/line and
+ * depth-test-off draws never request the forced variant, so title, menus and
+ * HUD stay navigable while the 3D world turns magenta. */
+static int fp_force_mode(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char* e = getenv("FP_FORCE");
+        if (!e || !*e || (e[0] == '0' && !e[1])) m = 0;
+        else m = (strcmp(e, "all") == 0) ? 2 : 1;
+    }
+    return m;
+}
+static int fp_force_want(const D3D12DrawRecord* dr)
+{
+    int m = fp_force_mode();
+    if (!m || !dr || dr->is_clear || !dr->fp_addr) return 0;
+    if (m == 2) return 1;
+    /* 3D only: triangle-family primitive AND depth testing on. */
+    if (dr->src_prim != RSX_PRIMITIVE_TRIANGLES &&
+        dr->src_prim != RSX_PRIMITIVE_TRIANGLE_STRIP &&
+        dr->src_prim != RSX_PRIMITIVE_TRIANGLE_FAN) return 0;
+    if (!(dr->zs_key & 1u)) return 0;
+    return 1;
+}
+
 static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
-                                          u32 cube_mask, u64 zs)
+                                          u32 cube_mask, u64 zs, int force)
 {
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2737,7 +2915,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             s_d3d.vp_fp[i].rtfmt == (u32)rtfmt && s_d3d.vp_fp[i].ctrl == ctrl &&
             s_d3d.vp_fp[i].ucode_hash == uhash && s_d3d.vp_fp[i].cmask == cmask &&
             s_d3d.vp_fp[i].cull == cull &&
-            s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs) {
+            s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs &&
+            s_d3d.vp_fp[i].force == (u8)force) {
             s_d3d.vp_fp[i].last = (u32)s_d3d.frame_count;   /* LRU touch */
             return s_d3d.vp_fp[i].pso;
         }
@@ -2765,7 +2944,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             VPFPEntry* q = &s_d3d.vp_fp[i];
             if (q->fp_addr != fp_addr) continue;
             n++;
-            fprintf(stderr, "[PSOMISS] fp=0x%X differs:%s%s%s%s%s%s%s%s%c", fp_addr,
+            fprintf(stderr, "[PSOMISS] fp=0x%X differs:%s%s%s%s%s%s%s%s%s%c", fp_addr,
                     q->vs_idx != vs_idx        ? " vs_idx"     : "",
                     q->vs_hash != vs_hash      ? " vs_hash"    : "",
                     q->gen != s_d3d.vp_gen     ? " gen"        : "",
@@ -2773,7 +2952,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                     q->nrt != nrt              ? " nrt"        : "",
                     q->rtfmt != (u32)rtfmt     ? " rtfmt"      : "",
                     q->ucode_hash != uhash     ? " ucode_hash" : "",
-                    q->cube_mask != cube_mask  ? " cube_mask"  : "", 10);
+                    q->cube_mask != cube_mask  ? " cube_mask"  : "",
+                    q->force != (u8)force      ? " force"      : "", 10);
             break;
         } } }
     /* CUBEKEYDBG=1: which (program, cube mask) pairs are being compiled. If one
@@ -2994,16 +3174,16 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             }
         }
     }
-    /* FP_FORCE=1: replace the translated program's colour output with solid
+    /* FP_FORCE forced variant: replace the program's colour output with solid
      * magenta -- isolates geometry/transform problems from texture/blend
-     * problems. Matches the decompiler's REAL epilogue shapes: the single
-     * target's NaN-guarded return, the per-target _out.tN lines of an MRT
-     * (including a depth-export program), and the legacy `return r[0];` text
-     * (which current decompiler output no longer contains -- the old search
-     * alone matched nothing, so FP_FORCE was silently a no-op). Applies to
-     * EVERY guest fragment program this function compiles: scene, post and
-     * UI alike. */
-    if (getenv("FP_FORCE")) {
+     * problems. Only the force=1 PSO variant gets this (fp_force_want decides
+     * per draw: "all" = everything, "1"/"3d" = triangle-family + depth-test
+     * draws, so menus keep their colours). Matches the decompiler's REAL
+     * epilogue shapes: the single target's NaN-guarded return, the per-target
+     * _out.tN lines of an MRT (including a depth-export program), and the
+     * legacy `return r[0];` text (which current decompiler output no longer
+     * contains -- a search on that alone matched nothing). */
+    if (force) {
         int patched = 0;
         char* rp = strstr(hlsl, "return (_o == _o) ? _o : (float4)0;");
         if (rp) {
@@ -3228,6 +3408,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     s_d3d.vp_fp[s_d3d.vp_fp_n].cull    = cull;
     s_d3d.vp_fp[s_d3d.vp_fp_n].cube_mask = cube_mask;
     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
+    s_d3d.vp_fp[s_d3d.vp_fp_n].force   = (u8)force;
     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
     s_d3d.vp_fp_n++;
     return pso;
@@ -5467,7 +5648,7 @@ static void render_frame(void)
                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
                                        dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr),
-                                       dr->zs_key);
+                                       dr->zs_key, fp_force_want(dr));
         if (perf_on()) s_perf_pso += perf_now() - _ps0;
     }
 
@@ -5850,7 +6031,8 @@ static void render_frame(void)
                                                 dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                            : DXGI_FORMAT_R8G8B8A8_UNORM,
                                                 dr->fp_ctrl, dr->cmask, dr->cull,
-                                                dr_cube_mask(dr), dr->zs_key) : NULL;
+                                                dr_cube_mask(dr), dr->zs_key,
+                                                fp_force_want(dr)) : NULL;
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
                                                          dpso ? dpso : vpso);
                 s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, dr->stencil_ref & 0xFFu);
@@ -6413,16 +6595,28 @@ skip_dump_consider: ;
     }
 
     /* rsxcap: snapshot whole frames (backbuffer + every offscreen RT + a draw
-     * manifest) at RSX_CAP=start[:count[:stride]] frame_counts. Runs before the
-     * present transition would matter -- the backbuffer is in PRESENT here and
-     * is restored to PRESENT after each readback. */
+     * manifest + [RTCHAIN] + the frame's fp HLSL) at RSX_CAP=start[:count[:stride]]
+     * frame counts, or RSX_CAP=auto[:count[:stride]] (first restart cut) or
+     * RSX_CAP=game[:count[:stride]] (first frame with fp cache >= 50 AND
+     * >= 1000 draws -- an actual 3D level, not menus). Runs before the present
+     * transition would matter -- the backbuffer is in PRESENT here and is
+     * restored to PRESENT after each readback. */
     { const char* cap = env_str("RSX_CAP", &s_env_rsx_cap);
       if (cap) {
         static int s_cap_parsed = 0;
         static u32 s_cap_start = 0, s_cap_count = 1, s_cap_stride = 1, s_cap_done = 0;
         if (!s_cap_parsed) {
             s_cap_parsed = 1;
-            if (!strncmp(cap, "auto", 4)) {
+            if (!strncmp(cap, "game", 4)) {
+                /* game: arm on the first real-3D frame (fp cache >= 50 AND
+                 * >= 1000 draws); default 2 captures, 30 frames apart. */
+                s_cap_game = 1;
+                s_cap_count = 2; s_cap_stride = 30;
+                { u32 b = 0, c = 0;
+                  int n2 = sscanf(cap + 4, ":%u:%u", &b, &c);
+                  if (n2 >= 1 && b) s_cap_count = b;
+                  if (n2 >= 2 && c) s_cap_stride = c; }
+            } else if (!strncmp(cap, "auto", 4)) {
                 /* auto: burst of captures around the first gameplay frame
                  * (default 6 captures, 10 frames apart). */
                 s_cap_auto = 1;
@@ -6440,10 +6634,28 @@ skip_dump_consider: ;
             }
         }
         if (s_cap_done < s_cap_count) {
-            u32 target = s_cap_auto
-                ? (s_cap_auto_set ? s_cap_auto_start + s_cap_done * s_cap_stride
-                                  : 0xFFFFFFFFu)
-                : s_cap_start + s_cap_done * s_cap_stride;
+            u32 target;
+            if (s_cap_game) {
+                if (!s_cap_game_set &&
+                    s_d3d.vp_fp_n >= 50 && s_dbg_last_draws >= 1000) {
+                    s_cap_game_set = 1;
+                    s_cap_game_start = s_d3d.frame_count;
+                    { static int _g = 0; if (PS3_LOG_FIRST(_g, 3))
+                      fprintf(stderr,
+                              "[RSCAP] game-armed at frame %llu (fp_cache=%d draws=%u)%c",
+                              (unsigned long long)s_d3d.frame_count,
+                              s_d3d.vp_fp_n, s_dbg_last_draws, 10); }
+                }
+                target = s_cap_game_set
+                    ? s_cap_game_start + s_cap_done * s_cap_stride
+                    : 0xFFFFFFFFu;
+            } else if (s_cap_auto) {
+                target = s_cap_auto_set
+                    ? s_cap_auto_start + s_cap_done * s_cap_stride
+                    : 0xFFFFFFFFu;
+            } else {
+                target = s_cap_start + s_cap_done * s_cap_stride;
+            }
             if (target != 0xFFFFFFFFu && s_d3d.frame_count >= target &&
                 s_dbg_last_draws > 0) {
                 rsx_capture_frame(fi, s_dbg_last_draws, s_cap_done);
