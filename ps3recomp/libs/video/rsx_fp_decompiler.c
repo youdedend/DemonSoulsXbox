@@ -1357,7 +1357,11 @@ static int rsx_fp_decompile_internal(
             "    float4 fp_constants[%u];\n"
             "    float4 fp_alpha;\n"
             "};\n",
-            buffered_constant_count ? buffered_constant_count : 1u);
+            /* Clamp at the fill's extract cap (rsx_fp_extract_consts max_out
+             * = 64 in vp_record_cb): the declared size sets fp_alpha's byte
+             * offset, and the fill places fp_alpha at 4*min(count,64). */
+            buffered_constant_count > 64u ? 64u :
+            (buffered_constant_count ? buffered_constant_count : 1u));
         out_puts(&p, constants_decl);
     }
     if (shadow) for (u32 u = 0; u < 16; u++)

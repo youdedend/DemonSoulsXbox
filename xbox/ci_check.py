@@ -823,6 +823,40 @@ else:
     except OSError:
         pass
 
+print()
+print("== Dynamic FP constants: inline ucode patch -> cbuffer read, no recompile ==")
+_fpc_test = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests",
+                         "test_fp_dynamic_consts.c")
+_fpc_src = os.path.join(ROOT, "ps3recomp", "libs", "video",
+                        "rsx_fp_decompiler.c")
+_fpc_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _fpc_cc is None:
+    print("  skip no host C compiler; dynamic-FP-constants test not run")
+else:
+    _fpc_exe = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests",
+                            ".fp_dynamic_consts_test_bin")
+    _fpc_build = subprocess.run([
+        _fpc_cc, "-std=gnu17", "-Wall", "-Wextra",
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        _fpc_test, _fpc_src, "-o", _fpc_exe,
+    ], capture_output=True, text=True)
+    if _fpc_build.returncode != 0:
+        check(False, "dynamic-FP-constants test did not compile: "
+              + _fpc_build.stderr.strip()[:500])
+    else:
+        _fpc_run = subprocess.run([_fpc_exe], capture_output=True, text=True,
+                                  timeout=40)
+        for _ln in _fpc_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_fpc_run.returncode == 0,
+              "dynamic FP constants: live extract, code-hash + HLSL stable "
+              "across an inline-constant patch")
+    try:
+        os.remove(_fpc_exe)
+    except OSError:
+        pass
+
 _sha = read(os.path.join(ROOT, ".xbox_playbook_sha")).strip()
 check(re.fullmatch(r"[0-9a-f]{40}", _sha) is not None,
       ".xbox_playbook_sha records the synced playbook commit")

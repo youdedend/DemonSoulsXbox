@@ -2983,7 +2983,16 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     static int ctrl_auto = -1;
     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
     u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : ctrl;
-    int n = rsx_fp_decompile(vm_base + off, 4096, fp_ctrl, hlsl, sizeof(hlsl));
+    /* Buffered compile: embedded constants become fp_constants[i] reads from
+     * the per-draw b1 slot (vp_record_cb refills it from guest ucode on every
+     * draw) instead of float4() literals. The game patches exposure/lighting
+     * in the ucode AFTER this compile -- Tutorial's final mul ships with
+     * exposure=0 in the dumped bytes -- and a baked literal keeps that value
+     * in the cached PSO forever (black world). ucode_hash skips constant
+     * slots, so a patch updates the bound value with no recompile. */
+    u32 fp_const_n = 0;
+    int n = rsx_fp_decompile_buffered_ex(vm_base + off, 4096, fp_ctrl, 0,
+                                         hlsl, sizeof(hlsl), &fp_const_n);
     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); return NULL; }
     /* FP_LIST=1: every program the title actually compiles, with its size. A
      * fragment program that hangs the GPU shows up here as an implausible
@@ -4106,49 +4115,43 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
-    /* FP texcoord scale (b1): 1/size for UNnormalized textures (fmt bit
-     * 0x40 -- wave samples everything in texel space), 1.0 otherwise. */
+    /* b1 per-draw FP slot -- exactly the layout rsx_fp_decompile_buffered_ex
+     * compiles the shader against (rsx_fp_decompiler.c, buffered preamble):
+     *   float4 fp_constants[N];  N = inline-constant count (min 1, capped 64)
+     *   float4 fp_alpha;        x = alpha ref, y = WPOS window height (0 =
+     *                           host position -> identity), z = pixel-center
+     *                           bias (0 = HALF), w = 0
+     * fp_constants[] is re-read from guest ucode on every draw, so a title
+     * that patches exposure/lighting in place (Demon's Souls' Tutorial final
+     * mul: exposure=0 in the dumped bytes, live value at render time) updates
+     * the bound constant with NO recompile -- ucode_hash skips constant slots.
+     * The old texscale[4] + alphatest fill sat at these offsets, but no
+     * generated shader ever declared or read them (the UNNORM texscale
+     * rewrite fails to compile with or without the fill), so it is gone
+     * rather than shadowing fp_k. */
     if (s_d3d.vp_fpcb_mapped) {
         float* ts = (float*)((char*)s_d3d.vp_fpcb_mapped
             + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_FPCB_STRIDE);
-        for (int _u = 0; _u < 4; _u++) {
-            float sx = 1.0f, sy = 1.0f;
-            if (dr && dr->tex[_u].set && (dr->tex[_u].fmt & 0x40) &&
-                dr->tex[_u].w && dr->tex[_u].h) {
-                sx = 1.0f / (float)dr->tex[_u].w;
-                sy = 1.0f / (float)dr->tex[_u].h;
-            }
-            ts[_u*4+0] = sx; ts[_u*4+1] = sy; ts[_u*4+2] = 0.0f; ts[_u*4+3] = 0.0f;
-        }
-        /* rsx_alphatest (b1[4]): x=enable, y=ref/255, z=func-0x200. D3D12
-         * has no fixed alpha test; guest FPs discard on it dynamically
-         * (wave's colour wheel is a disc via alpha test -- without it the
-         * palette drew as an opaque square). */
+        u32 fp_n = 0;
+        /* Informational only: D3D12 has no fixed alpha test; guest FPs
+         * discard on it dynamically (wave's colour wheel is a disc). */
         if (dr && !env_on("NO_ALPHATEST", &s_env_noalphatest)) {
-            { static int _at = 0;
-              if (((dr->alpha_ctl >> 16) & 1u) && PS3_LOG_FIRST(_at, 4))
-                  printf("[ALPHATEST] enable func=%u ref=%u\n",
-                         (dr->alpha_ctl >> 8) & 0xFFu, dr->alpha_ctl & 0xFFu); }
-            ts[16] = (float)((dr->alpha_ctl >> 16) & 1u);
-            ts[17] = (float)(dr->alpha_ctl & 0xFFu) / 255.0f;
-            ts[18] = (float)((dr->alpha_ctl >> 8) & 0x07u);
-            ts[19] = 0.0f;
-        } else {
-            ts[16] = 0.0f; ts[17] = 0.0f; ts[18] = 7.0f; ts[19] = 0.0f;
+            static int _at = 0;
+            if (((dr->alpha_ctl >> 16) & 1u) && PS3_LOG_FIRST(_at, 4))
+                printf("[ALPHATEST] enable func=%u ref=%u\n",
+                       (dr->alpha_ctl >> 8) & 0xFFu, dr->alpha_ctl & 0xFFu);
         }
 
-        /* fp_k[]: the program's inline fragment constants, re-read from the
-         * guest ucode every draw. The decompiler emits fp_k[i] lookups instead
-         * of baking these in as literals, so the compiled shader no longer
-         * changes when the title re-patches them -- which is what forced the
-         * pipeline cache to key on a hash of the ucode bytes. */
+        /* fp_constants[]: the program's inline fragment constants, re-read
+         * from the guest ucode every draw. The walk order is emit_src's
+         * constant_slot order, so index i names the same slot in both. */
         if (dr && dr->fp_addr) {
             extern uint8_t* vm_base;
             extern u32 cellGcmResolveLocated(int, u32);
             u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1,
                                              dr->fp_addr & ~0x3u);
             if (vm_base && foff != 0xFFFFFFFFu)
-                rsx_fp_extract_consts(vm_base + foff, 4096, &ts[20], 64);   /* fp_k[64] */
+                fp_n = (u32)rsx_fp_extract_consts(vm_base + foff, 4096, ts, 64);
             /* FPK_DBG=1: the fragment constants as the shader will see them.
              * A program whose only output is fp_k[0].xxxx renders black if
              * those constants never arrive, which looks identical from the
@@ -4159,8 +4162,8 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                   fprintf(stderr, "[FPK] tex0=0x%08X fp=0x%08X k0=(%g %g %g %g)"
                                   " k1=(%g %g %g %g)%c",
                           dr->tex[0].raw, dr->fp_addr,
-                          ts[20], ts[21], ts[22], ts[23],
-                          ts[24], ts[25], ts[26], ts[27], 10);
+                          ts[0], ts[1], ts[2], ts[3],
+                          ts[4], ts[5], ts[6], ts[7], 10);
                   const u32 raw = dr->fp_addr & ~0x3u;
                   const u32 ea_main  = cellGcmResolveLocated(0, raw);
                   const u32 ea_local = cellGcmResolveLocated(1, raw);
@@ -4173,7 +4176,39 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                   for (int q = 0; q < ns; q++) if (seen[q] == dr->fp_addr) f = 1;
                   if (!f && ns < 16) { seen[ns++] = dr->fp_addr;
                       fprintf(stderr, "[FPK] distinct fp #%d = 0x%08X%c", ns, dr->fp_addr, 10); } } }
+            /* [FPCONST] live inline constants for the Tutorial final-mul
+             * program (fp 0x01569101; FPCONST_FP=<hex> retargets, =0
+             * disables): the LAST constant in walk order is the one the
+             * final MUL multiplies by (.xxxx reads the x lane = exposure).
+             * Proves on-console that the bound value is live (x > 0) and
+             * that it moves when the game patches the ucode. Capped: the
+             * first 20 matching draws, then every 500th. */
+            { static int init = 0; static u32 want = 0x01569101u;
+              static u32 seen_c = 0;
+              if (!init) {
+                  const char* e = getenv("FPCONST_FP");
+                  if (e) want = (u32)strtoul(e, NULL, 16);
+                  init = 1;
+              }
+              if (want && dr->fp_addr == want) {
+                  if (seen_c < 20u || (seen_c % 500u) == 0u) {
+                      const float* lc = &ts[4u * (fp_n ? fp_n : 1u) - 4u];
+                      fprintf(stderr,
+                              "[FPCONST] fp=0x%08X n=%u last=(%g, %g, %g, %g)%c",
+                              dr->fp_addr, fp_n, lc[0], lc[1], lc[2], lc[3], 10);
+                  }
+                  seen_c++;
+              } }
         }
+        /* fp_alpha sits at float 4*N (N = declared fp_constants size, min 1)
+         * -- the preamble's byte layout, matched by the fill above. */
+        { u32 nslots = fp_n ? fp_n : 1u;
+          if (!fp_n) { for (u32 i = 0; i < 8u; i++) ts[i] = 0.0f; }
+          float* fpa = &ts[4u * nslots];
+          fpa[0] = dr ? (float)(dr->alpha_ctl & 0xFFu) / 255.0f : 0.0f;
+          fpa[1] = 0.0f;   /* WPOS window height: 0 = host position (identity) */
+          fpa[2] = 0.0f;   /* pixel-center bias: 0 = HALF centers */
+          fpa[3] = 0.0f; }
     }
     char* dst = (char*)s_d3d.vp_cb_mapped
         + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;
