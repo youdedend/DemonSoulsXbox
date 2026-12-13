@@ -124,4 +124,26 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
         break;
     }
+
+    /* [VSTEST-F] raw guest bytes vs the decoded float4 for this attribute:
+     * the value-level proof of the fetch side (endianness, UB/UB256/F32/CMP
+     * normalization). VSTEST=<N> caps (default 128); every attribute slot
+     * and every type logs once regardless of the cap, so CMP/UB256 always
+     * appear. Zero behavior change: read-only logging after the decode. */
+    { static int cap = -1, nlogged = 0; static u32 tseen = 0, sseen = 0;
+      if (cap < 0) { const char* e = getenv("VSTEST"); cap = e ? atoi(e) : 128; }
+      u32 tb = 1u << (a->type & 31), sb = 1u << (idx & 15);
+      int fresh = !(tseen & tb) || !(sseen & sb);
+      if (cap > 0 && (nlogged < cap || fresh)) {
+          tseen |= tb; sseen |= sb;
+          if (nlogged < cap) nlogged++;
+          u32 nb = n * rsx_vertex_type_size(a->type);
+          if (!nb || nb > 16) nb = 4;
+          fprintf(stderr, "[VSTEST-F] idx=%d vi=%u type=%u size=%u stride=%u off=0x%08X raw=",
+                  idx, vi, a->type, a->size, a->stride, a->offset);
+          for (u32 b = 0; b < nb; b++) fprintf(stderr, "%02X", p[b]);
+          fprintf(stderr, " dec=(%g,%g,%g,%g)%c",
+                  out[0], out[1], out[2], out[3], 10);
+      }
+    }
 }

@@ -104,6 +104,12 @@ extern "C" {
 #define NV4097_DRAW_ARRAYS                     0x00001814
 #define NV4097_SET_INDEX_ARRAY_ADDRESS         0x0000181C
 #define NV4097_SET_INDEX_ARRAY_DMA             0x00001820
+/* Primitive restart (RPCS3 gcm_enums.h oracle): the sentinel index that ends
+ * a strip/fan run with no connecting triangle. Stored on rsx_state so the
+ * live D3D12 upload path (rsx_d3d12_backend.c) can segment its strips --
+ * that backend never consults rsx_dispatch's register file. */
+#define NV4097_SET_RESTART_INDEX_ENABLE        0x00001DAC
+#define NV4097_SET_RESTART_INDEX               0x00001DB0
 #define NV4097_DRAW_INDEX_ARRAY                0x00001824
 
 /* Vertex attributes */
@@ -350,6 +356,14 @@ typedef struct rsx_state {
     u32 begin_epoch;
     u32 index_array_offset;
     u32 index_array_dma;
+
+    /* Primitive restart (NV4097_SET_RESTART_INDEX_ENABLE/_INDEX above): the
+     * sentinel value and its enable bit. The enable RULE (16-bit index
+     * buffers disable restart when the sentinel does not fit in 16 bits)
+     * lives in rsx_strip_restart.h rsx_restart_active(), mirroring
+     * rsx_dispatch.c:702-716. Zeroed by rsx_state_init's memset. */
+    u32 restart_index_enable;
+    u32 restart_index;
 
     /* Shader state */
     /* RSX viewport transform (SET_VIEWPORT_OFFSET 0x0A20 / _SCALE 0x0A30,

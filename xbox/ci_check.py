@@ -791,6 +791,38 @@ else:
     except OSError:
         pass
 
+print()
+print("== Strip-restart segmentation: the D3D12 path's own logic on the host ==")
+_rst_test = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests",
+                         "test_rsx_strip_restart.c")
+_rst_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _rst_cc is None:
+    print("  skip no host C compiler; strip-restart test not run")
+else:
+    _rst_exe = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests",
+                            ".strip_restart_test_bin")
+    _rst_build = subprocess.run([
+        _rst_cc, "-std=gnu17", "-Wall", "-Wextra",
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        _rst_test, "-o", _rst_exe,
+    ], capture_output=True, text=True)
+    if _rst_build.returncode != 0:
+        check(False, "strip-restart test did not compile: "
+              + _rst_build.stderr.strip()[:500])
+    else:
+        _rst_run = subprocess.run([_rst_exe], capture_output=True, text=True,
+                                  timeout=40)
+        for _ln in _rst_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_rst_run.returncode == 0,
+              "strip-restart segmentation passes (enable rule, u16/u32 cuts, "
+              "parity reset)")
+    try:
+        os.remove(_rst_exe)
+    except OSError:
+        pass
+
 _sha = read(os.path.join(ROOT, ".xbox_playbook_sha")).strip()
 check(re.fullmatch(r"[0-9a-f]{40}", _sha) is not None,
       ".xbox_playbook_sha records the synced playbook commit")

@@ -477,6 +477,25 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         rsx_vp_const_word(state, (method - NV4097_SET_TRANSFORM_CONSTANT) / 4, data);
         return 0;
     }
+    /* Primitive restart (NV4097_SET_RESTART_INDEX_ENABLE 0x1DAC / _INDEX
+     * 0x1DB0): the sentinel that ends a strip/fan run with no connecting
+     * triangle. Stored on rsx_state for the live D3D12 upload path, which
+     * reads it through rsx_restart_active() with the same 16-bit rule as
+     * rsx_dispatch.c:702-716. [RST-M] is the console-side proof of whether
+     * the title writes these at all -- the old "unknown method" line is
+     * behind #ifndef NDEBUG (release builds drop it, log-15 confirmed). */
+    if (method == NV4097_SET_RESTART_INDEX_ENABLE ||
+        method == NV4097_SET_RESTART_INDEX) {
+        if (method == NV4097_SET_RESTART_INDEX_ENABLE)
+            state->restart_index_enable = data;
+        else
+            state->restart_index = data;
+        { static int _n = 0; if (PS3_LOG_FIRST(_n, 20))
+            fprintf(stderr, "[RST-M] method=0x%04X data=0x%08X (enable=%u index=0x%X)%c",
+                    method, data, state->restart_index_enable,
+                    state->restart_index, 10); }
+        return 0;
+    }
     /* Back-end write label / semaphore (cellGcmSetWriteBackEndLabel): the RSX
      * writes a value to a report/label the CPU polls for CPU<->RSX sync (double
      * buffering). Real hardware DOES this; without it the game's frame-fence
