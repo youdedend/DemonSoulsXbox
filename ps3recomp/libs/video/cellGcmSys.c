@@ -1490,7 +1490,13 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
               static int t_res = 0;
               if (!t_res) {
                   const char* tf = getenv("FPCONST_FP");
-                  if (tf && *tf) t_ea = cellGcmResolveLocated((u32)strtoul(tf, NULL, 16));
+                  if (tf && *tf) {
+                      /* Same resolve the [FPCONST] probe applies to fp_addr
+                       * (local flag in bits 0-1, offset aligned): the value is
+                       * a raw fragment-program address, not a vm EA. */
+                      u32 v = (u32)strtoul(tf, NULL, 16);
+                      t_ea = cellGcmResolveLocated((v & 3u) == 1u, v & ~3u);
+                  }
                   t_res = 1;
               }
               int win_ok = 1;

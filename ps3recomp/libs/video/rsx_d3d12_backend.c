@@ -5382,7 +5382,7 @@ static void float_rb_record_copies(void)
                 continue;
             s_floatrb[slot].size = need;
         }
-        const D3D12_RESOURCE_STATE before = r->st;
+        const D3D12_RESOURCE_STATES before = r->st;
         off_rt_transition(s, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
         dst.pResource = s_floatrb[slot].buf;
