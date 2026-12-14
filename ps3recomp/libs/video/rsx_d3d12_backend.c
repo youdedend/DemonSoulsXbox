@@ -6006,8 +6006,9 @@ static void render_frame(void)
                     off_ds_transition(_dsd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                     /* srv_write(slot, res, FORMAT, mapping): the off_ds view is
                      * R24_UNORM_X8_TYPELESS (created in off_ds_get); the
-                     * component crossbar is the mapping argument. */
-                    srv_write(DRAW_SRV_BASE + d * 16 + _u, s_d3d.off_ds[_dsd].srv,
+                     * component crossbar is the mapping argument. wslot is this
+                     * unit's slot in the draw's own t0-t15 window. */
+                    srv_write(wslot, s_d3d.off_ds[_dsd].res,
                               DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
                               rsx_remap_to_d3d(dr->tex[_u].ctrl1, 0x90));
                     continue;
@@ -9129,7 +9130,7 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                            * (u11..u14 world irradiance cubemaps; the layout
                            * module already classifies 0x9E with 0x85 and forces
                            * alpha to 0xFF in rsx_texture_decode) */ ||
-         (base_fmt == 0x90 && tex_depth_on())) /* TEX_DEPTH=1 u7 follow-up */ {
+         base_fmt == 0x90 && tex_depth_on())) /* TEX_DEPTH=1 u7 follow-up */ {
         /* TEX_RESOLVE_AUTO=1: resolve through the page tables (local-page map
          * then IO table) instead of trusting the format's location bits. A
          * texture the guest built in main memory but tagged local resolves to
