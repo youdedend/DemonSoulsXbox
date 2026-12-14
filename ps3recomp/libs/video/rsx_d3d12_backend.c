@@ -3294,12 +3294,22 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
       pd.RasterizerState.CullMode = (!_co && (cull & 1u))
           ? ((cull & 2u) ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK)
           : D3D12_CULL_MODE_NONE;
-      /* CULL_FLIP=1: invert the front-face convention. Our VP path may hand
-       * D3D the opposite winding from the guest's, in which case honouring
-       * CULL_FACE culls exactly the faces it should keep. */
+      /* Front-face sense, proven on Xbox (6bb058c: without CULL_OFF the
+       * corridor's side walls AND floor vanish together; CULL_OFF restores
+       * them -- a global winding mirror, not per-primitive damage). The VP
+       * epilogue hands D3D an UNFLIPPED NDC (vp_posscale y = +1, positive
+       * viewport height: NDC +1 = screen top), so screen-space winding is
+       * the MIRROR of the guest's y-up authored winding: a face the game
+       * winds CCW arrives CW on screen, so D3D must be told front = CW
+       * (FrontCounterClockwise = FALSE) for a guest front_face of CCW.
+       * rsx_live_draw.c:1680 takes the sense STRAIGHT only because its
+       * epilogue Y-negates ("mirrors winding" -- same result, other sign);
+       * RPCS3 evaluates facing in its y-up window behind a y-negating
+       * viewport, likewise equivalent. CULL_FLIP=1 restores the old
+       * inverted sense for A/B. */
       static int _cfl = -1; if (_cfl < 0) _cfl = getenv("CULL_FLIP") ? 1 : 0;
       pd.RasterizerState.FrontCounterClockwise =
-          (((cull & 4u) ? 1 : 0) ^ _cfl) ? TRUE : FALSE; }
+          (((cull & 4u) ? 1 : 0) ^ _cfl) ? FALSE : TRUE; }
     /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
      * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
      * light accumulation is additive ONE,ONE. */
@@ -4342,19 +4352,23 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
 
-    /* Garbage-projection replacement — ON by default again (owner testing,
-     * 2026-12-12): with the heuristic OFF the game showed MORE glitches
-     * (log-10: the user's three screenshots are black frames with a live
-     * HUD; their report says "more graphic glitches"), while ON it was "a
-     * bit better" (log-9) -- so the port keeps replacing out-of-range c00
-     * even though legitimate c00=300 draws (log-9's exploded geometry)
-     * remain a suspect for the leftover glitches. VP_FIXPROJ present forces
-     * the replacement on, VP_NOFIXPROJ forces it off. */
+    /* Garbage-projection replacement — TRUE garbage only since 2026-12-14
+     * (Xbox capture on 6bb058c): [VPFB] was firing on c00=300 draws (slots
+     * 155..168, vs_idx=15) every frame, rewriting a legitimate small-ortho
+     * projection with the fixed perspective matrix -- a prime suspect for
+     * the full-screen flashing (those draws scatter when rewritten). The
+     * old window !(0 < c00 < 8) could not tell those from real garbage.
+     * History: with the replacement fully OFF the game showed MORE glitches
+     * (log-10, black frames with a live HUD), so replacement stays for
+     * true garbage = non-positive / non-finite (NaN fails c00 > 0) /
+     * absurd (> 1e4). VP_FIXPROJ forces it on, VP_NOFIXPROJ forces it off;
+     * [VPFB] keeps logging whatever IS rewritten, so if black frames
+     * return the log names the real garbage value. */
     int uses_c03 = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)
                        ? s_d3d.vp_vs[vs_idx].uses_c03 : s_d3d.vp_uses_c03;
     float* c = (float*)dst;
     float c00 = c[0];
-    int garbage = !(c00 > 0.0f && c00 < 8.0f);
+    int garbage = !(c00 > 0.0f) || c00 > 1e4f;
     if (env_on("VP_NOFIXPROJ", &s_env_vp_nofixproj)) garbage = 0;
     int apply = (garbage && uses_c03) || env_on("VP_FIXPROJ", &s_env_vp_fixproj);
     if (apply) {
@@ -5277,7 +5291,7 @@ static struct {
     ID3D12Resource* buf;
     u64  size;
     int  pending;
-    u32  off, w, h, bpp, gpitch, fpitch;
+    u32  off, dxgi, w, h, bpp, gpitch, fpitch;
 } s_floatrb[FLOATRB_MAX];
 
 /* Phase 1 (render_frame start, right after wait_for_gpu): the previous
@@ -5306,6 +5320,7 @@ static void float_rb_store_done(void)
         if (gp < row) gp = row;                 /* never overrun guest */
         const u32 ea = cellGcmResolveOffset(s_floatrb[i].off);
         float first = 0.0f, nz = 0.0f;
+        u32 raw0 = 0;                            /* first texel, guest-BE bits */
         int have_first = 0, have_nz = 0;
         for (u32 r = 0; r < s_floatrb[i].h; r++) {
             u8* p = (u8*)mp + (u64)r * s_floatrb[i].fpitch;
@@ -5316,6 +5331,7 @@ static void float_rb_store_done(void)
             if (r == 0 && row >= 4) {
                 u32 v = (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
                 memcpy(&first, &v, 4); have_first = 1;
+                raw0 = v;                        /* post-swap = what the PPU reads */
             }
             if (!have_nz) {
                 for (u32 c = 0; c + 3 < row; c += 4) {
@@ -5330,10 +5346,18 @@ static void float_rb_store_done(void)
         }
         if (s_logged < 8) {                     /* capped: first stores only */
             s_logged++;
-            fprintf(stderr, "[FLOATRB] rt=0x%08X %ux%u dxgi=%u gpitch=%u first=%g nz=%g%c",
+            /* fmt printed twice: the DXGI enum (41 = R32_FLOAT, 2 = RGBA32F)
+             * and the RSX surface code (0x0D/0x0C). The pre-2026-12-14 line
+             * printed only the RSX code under the "dxgi=" label, which read
+             * as "13" and looked like a format mismatch. raw0 = first texel
+             * as the PPU sees it: for 0.173901 expect 0x3E2E147B -- a
+             * byte-reversed raw0 (0x7B142E3E) would mean the LE->BE swap is
+             * wrong. */
+            fprintf(stderr, "[FLOATRB] rt=0x%08X %ux%u dxgi=%u rsxfmt=0x%02X gpitch=%u first=%g raw0=0x%08X nz=%g%c",
                     s_floatrb[i].off, s_floatrb[i].w, s_floatrb[i].h,
+                    (unsigned)s_floatrb[i].dxgi,
                     (unsigned)(s_floatrb[i].bpp == 4 ? 0x0Du : 0x0Cu), gp,
-                    have_first ? (double)first : 0.0, (double)nz, 10);
+                    have_first ? (double)first : 0.0, raw0, (double)nz, 10);
         }
         D3D12_RANGE wr = {0, (SIZE_T)s_floatrb[i].size};
         s_floatrb[i].buf->lpVtbl->Unmap(s_floatrb[i].buf, 0, &wr);
@@ -5399,6 +5423,7 @@ static void float_rb_record_copies(void)
         s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
         off_rt_transition(s, before);
         s_floatrb[slot].off = r->off;
+        s_floatrb[slot].dxgi = r->dxgi;
         s_floatrb[slot].w = r->w;
         s_floatrb[slot].h = r->h;
         s_floatrb[slot].bpp = bpp;
