@@ -3819,6 +3819,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         for (u32 lw = w, lh = h, l = 0; l < (mips ? mips : 1u); l++) {
             total += dxt ? (((lw + 3) / 4) * (bpp == 8 ? 16u : 8u) * ((lh + 3) / 4))
                          : (lw * lh * bpp);
+            /* No level below 1x1: RPCS3 fragment_texture::get_exact_mipmap_count
+             * clamps the chain the same way, so an over-declared mip count
+             * cannot shift cube faces 1..5 off their 128-byte stride. */
+            if (lw == 1 && lh == 1) break;
             if (lw > 1) lw >>= 1;
             if (lh > 1) lh >>= 1;
         }
@@ -5938,7 +5942,7 @@ static void render_frame(void)
                 u32 _bf = dr->tex[_u].fmt & 0x9F;
                 if (dr->tex[_u].off &&
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
-                     (_bf >= 0x86 && _bf <= 0x88))) {
+                     (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9E)) {
                     double _tt = perf_on() ? perf_now() : 0.0;
                     int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
@@ -5952,7 +5956,7 @@ static void render_frame(void)
                         s_duck_raw = dr->tex[_u].raw;
                     if (ts >= 0) {
                         DXGI_FORMAT sf =
-                            (_bf == 0x85) ? DXGI_FORMAT_R8G8B8A8_UNORM :
+                            (_bf == 0x85 || _bf == 0x9E) ? DXGI_FORMAT_R8G8B8A8_UNORM :
                             (_bf == 0x8B) ? DXGI_FORMAT_R8G8_UNORM :
                             (_bf == 0x86) ? DXGI_FORMAT_BC1_UNORM :
                             (_bf == 0x87) ? DXGI_FORMAT_BC2_UNORM :
@@ -8962,7 +8966,11 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
         (base_fmt == 0x81 /* B8 */ || base_fmt == 0x85 /* A8R8G8B8 */ ||
          base_fmt == 0x8B /* G8B8: LBP's font atlas */ ||
          (base_fmt >= 0x86 && base_fmt <= 0x88) /* DXT1/23/45 */ ||
-         base_fmt == 0x9A /* W16Z16Y16X16 half-float: RTT intermediates */)) {
+         base_fmt == 0x9A /* W16Z16Y16X16 half-float: RTT intermediates */ ||
+         base_fmt == 0x9E /* D8R8G8B8: same 4-bpp image as 0x85, alpha opaque
+                           * (u11..u14 world irradiance cubemaps; the layout
+                           * module already classifies 0x9E with 0x85 and forces
+                           * alpha to 0xFF in rsx_texture_decode) */)) {
         /* TEX_RESOLVE_AUTO=1: resolve through the page tables (local-page map
          * then IO table) instead of trusting the format's location bits. A
          * texture the guest built in main memory but tagged local resolves to

@@ -841,6 +841,24 @@ static void test_remap_rejects_null(void)
     rsx_texture_component_remap(0xAAE4u, FMT_A8R8G8B8, NULL);   /* must not crash */
 }
 
+/* Cube face stride for the world irradiance cubemaps (u11..u14: D8R8G8B8,
+ * swizzled/Morton): RPCS3 Common/TextureUtils.cpp get_subresources_layout_impl
+ * packs each face's mip levels tight and then aligns the offset to 128 bytes
+ * ("Cubemap images are 128 bytes aligned"), and clamps the chain at 1x1
+ * (fragment_texture::get_exact_mipmap_count). Faces 1..5 landing off that
+ * stride read a progressively shifted image (black/garbage). */
+static void test_cube_face_stride_d8r8g8b8(void)
+{
+    /* 32x32, 4 bpp, full chain 32..1: 4*(1024+256+64+16+4+1) = 5460 -> 5504 */
+    const u32 full = rsx_texture_cube_face_stride(FMT_D8R8G8B8, 32, 32, 6, 0);
+    CHECK_EQ(full, 5504u);
+    /* Over-declared mip count clamps at 1x1 -> the same stride. */
+    CHECK_EQ(rsx_texture_cube_face_stride(FMT_D8R8G8B8, 32, 32, 99, 0), full);
+    /* One level (and zero read as one): 32*32*4 = 4096, already aligned. */
+    CHECK_EQ(rsx_texture_cube_face_stride(FMT_D8R8G8B8, 32, 32, 1, 0), 4096u);
+    CHECK_EQ(rsx_texture_cube_face_stride(FMT_D8R8G8B8, 32, 32, 0, 0), 4096u);
+}
+
 int main(void)
 {
     test_argb();
@@ -850,6 +868,7 @@ int main(void)
     test_packed16_rows();
     test_packed16_texels();
     test_x8r8g8b8();
+    test_cube_face_stride_d8r8g8b8();
     test_depth();
     test_x16_y16x16();
     test_float_formats();
