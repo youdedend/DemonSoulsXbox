@@ -2548,6 +2548,12 @@ int ps3_host_pad_debug(int* rx, int* ry, int* polls, int* mdx, int* mdy)
 s32 cellPadInit(u32 max_connect)
 {
     printf("[cellPad] Init(max_connect=%u)\n", max_connect);
+    /* Startup-stall audit (ps3recomp #405: ~40 s black start from SDL gamepad
+     * init under InitOnceExecuteOnce -- that path does not exist here: Windows
+     * incl. UWP takes the XInput backend, xinputuap linked, no DLL load, no
+     * SDL subsystem, no enumeration wait). This line PROVES it on every boot:
+     * expect ~0 ms. */
+    const unsigned long long _t0 = pad_now_ms();
 
     if (s_pad_initialized)
         return CELL_PAD_ERROR_ALREADY_OPENED;
@@ -2581,6 +2587,9 @@ s32 cellPadInit(u32 max_connect)
         s_port_changed[i] = 0;
     }
 
+    printf("[CELLPAD-INIT] backend=%s took=%llu ms\n",
+           PAD_BACKEND_XINPUT ? "xinput" : "sdl2",
+           pad_now_ms() - _t0);
     return CELL_OK;
 }
 
