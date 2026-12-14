@@ -1262,74 +1262,71 @@ static int rsx_fp_decompile_internal(
                          " r[0] = _d; h[0] = _d; }\n");
     }
     /* FP_DBG=<tex0|col0|tc8|lit> (des.ini key -> environment, OFF by
-     * default): a zero-guessing isolation view for the 3D scene FPs. Each
-     * mode forces the single-target return to ONE term, full-screen, so a
-     * black image names the exact zero with 100% certainty:
-     *   tex0 -> rsx_tex[0].Sample(rsx_samp[0], input.tc6.xy)  texture read
-     *   col0 -> saturate(input.col0)                          vertex colour
-     *   tc8  -> input.tc8                                     VP TEX8 -> FP
-     *   lit  -> the lighting term right BEFORE * input.tc8: every
-     *           input.tc8 read is neutralized to 1.0, so the exported
-     *           colour is h[0] unmodulated.
-     * MRT/depth programs are skipped (logged once). Unset = the tail below
-     * is emitted byte-for-byte as before. */
+     * default): a zero-guessing isolation view for the MRT 3D-scene FPs
+     * ONLY. Single-RT shaders (2D menus, HUD, post-processing) are skipped
+     * untouched -- patching them blanked the menus (Xbox captures 428f18cc
+     * and 0b83497b), while all four Tutorial shaders are 2-target MRT
+     * (fp_01569101/01579B01/0147CA01/014AD301). On an MRT program each mode
+     * overwrites _out.t0 only (t1 keeps its original NaN-guarded value), so
+     * a black t0 names the exact zero with 100% certainty:
+     *   tex0 -> float4(rsx_tex[0].Sample(rsx_samp[0], input.tc6.xy).rgb, 1.0)
+     *   col0 -> float4(saturate(input.col0).rgb, 1.0)    vertex colour
+     *   tc8  -> float4(saturate(input.tc8).rgb, 1.0)     VP TEX8 -> FP
+     *   lit  -> body only: input.tc8 reads become float4(1,1,1,1), so t0
+     *           is the lighting term right BEFORE * input.tc8 (_out intact).
+     * Unset = everything below is inert: both tails are emitted byte-for-byte
+     * as before. */
     const char* fp_dbg = getenv("FP_DBG");
-    const char* fpdbg_term = 0;
+    const char* fpdbg_overwrite = 0;
     int fpdbg_lit = 0;
     if (fp_dbg && *fp_dbg) {
-        if (targets == 1 && !depth_export) {
+        if (targets >= 2) {
             if (!strcmp(fp_dbg, "lit")) fpdbg_lit = 1;
             else if (!strcmp(fp_dbg, "tex0"))
-                fpdbg_term = "    float4 _o = rsx_tex[0].Sample(rsx_samp[0], input.tc6.xy);\n";
+                fpdbg_overwrite = "    _out.t0 = float4(rsx_tex[0].Sample(rsx_samp[0], input.tc6.xy).rgb, 1.0);\n";
             else if (!strcmp(fp_dbg, "col0"))
-                fpdbg_term = "    float4 _o = saturate(input.col0);\n";
+                fpdbg_overwrite = "    _out.t0 = float4(saturate(input.col0).rgb, 1.0);\n";
             else if (!strcmp(fp_dbg, "tc8"))
-                fpdbg_term = "    float4 _o = input.tc8;\n";
+                fpdbg_overwrite = "    _out.t0 = float4(saturate(input.tc8).rgb, 1.0);\n";
             else {
                 static u32 _u; if (PS3_LOG_FIRST(_u, 4))
                     fprintf(stderr, "[FPDBG] unknown mode '%s' (want tex0|col0|tc8|lit)\n", fp_dbg);
             }
-            if (fpdbg_term || fpdbg_lit)
-                fprintf(stderr, "[FPDBG] FP_DBG=%s active ucode=%p\n",
+            if (fpdbg_overwrite || fpdbg_lit)
+                fprintf(stderr, "[FPDBG] FP_DBG=%s active (MRT) ucode=%p\n",
                         fp_dbg, (const void*)ucode);
         } else {
             static u32 _s; if (PS3_LOG_FIRST(_s, 4))
-                fprintf(stderr, "[FPDBG] skipped (mrt/depth) mode=%s\n", fp_dbg);
+                fprintf(stderr, "[FPDBG] skipped (single-RT) mode=%s\n", fp_dbg);
         }
     }
     if (fpdbg_lit) {
-        /* Neutralize input.tc8 reads in place -> float4(1.0): type-identical
-         * (float4), so it survives every surrounding context -- parens and
-         * swizzles from emit_src ("((input.tc8).xyzw)" ->
-         * "((float4(1.0)).xyzw)"), a bare "* input.tc8", or a ".x" component
-         * read ("input.tc8.x" -> "float4(1.0).x"). The exported colour is
-         * therefore the lighting term right BEFORE * input.tc8. Runs before
-         * the PSInput preamble is built: with every tc8 read gone, the
-         * struct correctly stops declaring TEXCOORD8. */
+        /* Neutralize input.tc8 reads in place -> float4(1.0, 1.0, 1.0, 1.0):
+         * type-identical (float4), so it survives every surrounding context
+         * -- parens and swizzles from emit_src, a bare "* input.tc8", or a
+         * ".x" component read. The exported t0 is therefore the lighting
+         * term right BEFORE * input.tc8. Runs before the PSInput preamble
+         * is built: with every tc8 read gone, the struct correctly stops
+         * declaring TEXCOORD8. */
         u32 i = 0;
         while (o.ok && i + 9 <= o.len) {
             if (strncmp(o.p + i, "input.tc8", 9) != 0) { i++; continue; }
             char nx = (i + 9 < o.len) ? o.p[i + 9] : '\0';
             if ((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') ||
                 (nx >= '0' && nx <= '9') || nx == '_') { i++; continue; }
-            if (o.len + 3 > o.cap) { o.ok = 0; break; }   /* +2 chars + NUL */
-            memmove(o.p + i + 11, o.p + i + 9, o.len - (i + 9) + 1);
-            memcpy(o.p + i, "float4(1.0)", 11);
-            o.len += 2;
-            i += 11;
+            if (o.len + 18 > o.cap) { o.ok = 0; break; }  /* +17 chars + NUL */
+            memmove(o.p + i + 26, o.p + i + 9, o.len - (i + 9) + 1);
+            memcpy(o.p + i, "float4(1.0, 1.0, 1.0, 1.0)", 26);
+            o.len += 17;
+            i += 26;
         }
     }
     if (targets == 1 && !depth_export) {
-        if (fpdbg_term) {
-            out_puts(&o, fpdbg_term);
-            out_puts(&o, "    return (_o == _o) ? _o : (float4)0;\n}\n");
-        } else {
-            char tail[96];
-            snprintf(tail, sizeof(tail),
-                     "    float4 _o = %s[0];\n"
-                     "    return (_o == _o) ? _o : (float4)0;\n}\n", export_file);
-            out_puts(&o, tail);
-        }
+        char tail[96];
+        snprintf(tail, sizeof(tail),
+                 "    float4 _o = %s[0];\n"
+                 "    return (_o == _o) ? _o : (float4)0;\n}\n", export_file);
+        out_puts(&o, tail);
     } else {
         /* Multiple render targets. The NaN guard is per target: a poisoned
          * G-buffer plane is as fatal as a poisoned colour one, and the planes
@@ -1347,6 +1344,8 @@ static int rsx_fp_decompile_internal(
         if (depth_export)
             out_puts(&o, "    float _d = r[1].z;\n"
                          "    _out.depth = (_d == _d) ? saturate(_d) : 0.0;\n");
+        if (fpdbg_overwrite)          /* FP_DBG on MRT: t0 only, t1 intact */
+            out_puts(&o, fpdbg_overwrite);
         out_puts(&o, "    return _out;\n}\n");
     }
 
