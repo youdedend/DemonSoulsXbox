@@ -4352,23 +4352,28 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
 
-    /* Garbage-projection replacement — TRUE garbage only since 2026-12-14
-     * (Xbox capture on 6bb058c): [VPFB] was firing on c00=300 draws (slots
-     * 155..168, vs_idx=15) every frame, rewriting a legitimate small-ortho
-     * projection with the fixed perspective matrix -- a prime suspect for
-     * the full-screen flashing (those draws scatter when rewritten). The
-     * old window !(0 < c00 < 8) could not tell those from real garbage.
-     * History: with the replacement fully OFF the game showed MORE glitches
-     * (log-10, black frames with a live HUD), so replacement stays for
-     * true garbage = non-positive / non-finite (NaN fails c00 > 0) /
-     * absurd (> 1e4). VP_FIXPROJ forces it on, VP_NOFIXPROJ forces it off;
-     * [VPFB] keeps logging whatever IS rewritten, so if black frames
-     * return the log names the real garbage value. */
+    /* Garbage-projection replacement -- NaN/Inf ONLY since 2026-12-14
+     * (Xbox capture 0e7eb1d5): [VPFB] was corrupting VALID matrices --
+     * c00=-0.000926705 from a camera rotated near 90 degrees (c00 crosses
+     * 0 naturally as the camera turns), c00=-0.0188326 on the 1024x1024
+     * viewport / 2048x2048 shadow-map pass. Every draw the fallback
+     * rewrote flashed and the shadow map broke. Now only a genuinely
+     * unusable matrix may be replaced: NaN fails both bounds, +/-Inf fails
+     * one; every FINITE c00 -- tiny, negative, 300, huge -- is the guest's
+     * real projection and is left untouched (the earlier "c00=300 flashing
+     * suspect" was the rewrite itself, not the value). The old OFF-era
+     * evidence (log-10 black frames) predates primitive-restart/strip
+     * coalescing, so it no longer proves the fallback is needed; the net
+     * stays only because it is inert while no NaN/Inf ever appears.
+     * VP_FIXPROJ forces the old behavior for A/B, VP_NOFIXPROJ disables;
+     * [VPFB] logs only what IS rewritten -- with NaN/Inf-only that should
+     * be nothing, and if black frames ever return the log names the real
+     * garbage value. */
     int uses_c03 = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)
                        ? s_d3d.vp_vs[vs_idx].uses_c03 : s_d3d.vp_uses_c03;
     float* c = (float*)dst;
     float c00 = c[0];
-    int garbage = !(c00 > 0.0f) || c00 > 1e4f;
+    int garbage = !(c00 > -1e30f && c00 < 1e30f);   /* NaN/Inf only */
     if (env_on("VP_NOFIXPROJ", &s_env_vp_nofixproj)) garbage = 0;
     int apply = (garbage && uses_c03) || env_on("VP_FIXPROJ", &s_env_vp_fixproj);
     if (apply) {
