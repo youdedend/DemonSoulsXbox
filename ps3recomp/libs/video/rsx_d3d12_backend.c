@@ -133,6 +133,10 @@ typedef struct {
      * offscreen surface (demosaic chains its effect passes through local-
      * memory buffers and composites from them). */
     u32 rt_off;
+    /* Guest row pitch of that target (surface_color_pitch, primary sel) --
+     * captured at record time for the float-RT readback store, which must
+     * land rows exactly where the PPU reads them. */
+    u32 rt_pitch;
     /* Which per-draw constant slot this record's constants were written to.
      * vp_record_cb writes them keyed by the RECORD index, so any pass that
      * reorders or compacts s_d3d.draws (DRAW_KEEP_TEX, DRAW_LAST_TEX,
@@ -178,6 +182,11 @@ typedef struct {
     u32                   dxgi;        /* DXGI_FORMAT of the resource */
     D3D12_RESOURCE_STATES st;          /* tracked resource state */
     int                   used;        /* referenced this frame */
+    int                   dirty;       /* drawn-to/cleared since its last
+                                        * guest store (float-RT readback,
+                                        * NOTES fixes 20/21) */
+    u32                   gpitch;      /* guest row pitch, captured from the
+                                        * surface pitch register at record */
 } OffRT;
 #define MAX_OFF_RTS  16  /* demosaic double-buffers its 6-surface pass chain */
 
@@ -4231,10 +4240,29 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             { static int xet = -1;
               if (xet < 0) { const char* e = getenv("FP_EXP_TEST"); xet = e ? atoi(e) : 0; }
               if (xet && fp_n >= 1u) {
-                  float* lk = &ts[4u * fp_n - 4u];
-                  if (lk[0] == 0.0f && lk[1] == 2.0f &&
-                      lk[2] == 0.0f && lk[3] == 1.0f)
-                      lk[0] = 1.5f;
+                  /* (0, 2, 0, 1) sits at BOTH fp_constants[n-2] (the MUL's
+                   * .xxxx) and fp_constants[n-1] (the DIV's .yyyy) of the
+                   * exposure chain (fp_01569101.hlsl:59-60) -- scan ALL
+                   * count slots, not only the final one. Log the first hit
+                   * per program once as [FPEXP]. */
+                  for (u32 xi = 0; xi < fp_n; xi++) {
+                      float* lk = &ts[4u * xi];
+                      if (lk[0] == 0.0f && lk[1] == 2.0f &&
+                          lk[2] == 0.0f && lk[3] == 1.0f) {
+                          lk[0] = 1.5f;
+                          { static u32 seen_fp[16]; static int ns;
+                            u32 fpa_ = dr ? dr->fp_addr : 0;
+                            int dup = 0;
+                            for (int j = 0; j < ns; j++)
+                                if (seen_fp[j] == fpa_) dup = 1;
+                            if (!dup && ns < 16) {
+                                seen_fp[ns++] = fpa_;
+                                fprintf(stderr, "[FPEXP] patched fp=0x%08X i=%u%c",
+                                        fpa_, (unsigned)xi, 10);
+                            } }
+                          break;
+                      }
+                  }
               } }
         }
         /* fp_alpha sits at float 4*N (N = declared fp_constants size, min 1)
@@ -4438,6 +4466,16 @@ static void rec_zeta(D3D12DrawRecord* dr)
  * offset is the same buffer (surface and texture registers share the offset
  * space; location bits differ but one title doesn't alias local vs main at
  * one offset), which sidesteps guessing the surface's context DMA location. */
+/* Guest row pitch of the primary colour target current_rt_off() resolves
+ * (same sel rule). Recorded per draw so the float-RT readback knows the
+ * pitch the PPU reads at -- rsx_state changes between record and store. */
+static u32 current_rt_pitch(void)
+{
+    const rsx_state* st = s_d3d.current_rsx_state;
+    if (!st) return 0;
+    return st->surface_color_pitch[(st->color_target == 2) ? 1 : 0];
+}
+
 static u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
 {
     extern int cellGcmOffsetIsDisplay(u32 offset);
@@ -5216,6 +5254,161 @@ int rsx_d3d12_resync_swapchain(void)
     return 0;
 }
 
+/* -----------------------------------------------------------------------
+ * Small float render-target readback -- Demon's Souls auto-exposure.
+ *
+ * upstream timboat/demons-souls-recomp docs/MACOS.md (NOTES fixes 20/21,
+ * 301): "Small float render targets go back to guest memory every frame
+ * ... The game's auto-exposure is a GPU result its PPU reads from local
+ * memory." rsx_draw_engine.c's eng_float_targets_to_guest does this on the
+ * Metal/Vulkan path, but that engine is dead code on Xbox -- so without a
+ * port here the PPU reads 0.0 forever and patches exposure = 0 into every
+ * 3D shader (black world, live-proven x==0 at 0x01569100).
+ *
+ * Port semantics (match the reference): only R32F / R32G32B32A32F targets
+ * with w*h <= RSX_ENGINE_FLOAT_WRITEBACK texels (default 4096, 0 = off)
+ * whose guest copy is dirty; store writes each row at the surface's guest
+ * pitch with 4-byte little->big-endian swap. Deferred ring (NOTES fix 301):
+ * copies are RECORDED at the end of flip N, stored at the start of flip N+1
+ * after render_frame's existing wait_for_gpu() has drained the GPU -- one
+ * flip of latency, zero added waiting, no stall. */
+#define FLOATRB_MAX 8
+static struct {
+    ID3D12Resource* buf;
+    u64  size;
+    int  pending;
+    u32  off, w, h, bpp, gpitch, fpitch;
+} s_floatrb[FLOATRB_MAX];
+
+/* Phase 1 (render_frame start, right after wait_for_gpu): the previous
+ * frame's recorded copies have finished -- byte-swap and store to guest. */
+static void float_rb_store_done(void)
+{
+    int any = 0;
+    for (int i = 0; i < FLOATRB_MAX; i++)
+        if (s_floatrb[i].pending) { any = 1; break; }
+    if (!any) return;
+    u64 completed;
+    if (!fence_completed(&completed)) return;   /* device trouble: retry */
+    extern uint8_t* vm_base;
+    extern u32 cellGcmResolveOffset(u32);
+    static int s_logged;
+    for (int i = 0; i < FLOATRB_MAX; i++) {
+        if (!s_floatrb[i].pending) continue;
+        D3D12_RANGE rr = {0, (SIZE_T)s_floatrb[i].size};
+        void* mp = NULL;
+        if (FAILED(s_floatrb[i].buf->lpVtbl->Map(s_floatrb[i].buf, 0, &rr, &mp)) || !mp) {
+            s_floatrb[i].pending = 0;
+            continue;
+        }
+        const u32 row = s_floatrb[i].w * s_floatrb[i].bpp;
+        u32 gp = s_floatrb[i].gpitch ? s_floatrb[i].gpitch : s_floatrb[i].fpitch;
+        if (gp < row) gp = row;                 /* never overrun guest */
+        const u32 ea = cellGcmResolveOffset(s_floatrb[i].off);
+        float first = 0.0f, nz = 0.0f;
+        int have_first = 0, have_nz = 0;
+        for (u32 r = 0; r < s_floatrb[i].h; r++) {
+            u8* p = (u8*)mp + (u64)r * s_floatrb[i].fpitch;
+            for (u32 c = 0; c + 3 < row; c += 4) {   /* host LE -> guest BE */
+                u8 t = p[c]; p[c] = p[c+3]; p[c+3] = t;
+                t = p[c+1]; p[c+1] = p[c+2]; p[c+2] = t;
+            }
+            if (r == 0 && row >= 4) {
+                u32 v = (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
+                memcpy(&first, &v, 4); have_first = 1;
+            }
+            if (!have_nz) {
+                for (u32 c = 0; c + 3 < row; c += 4) {
+                    u32 v = (u32)p[c] << 24 | (u32)p[c+1] << 16 |
+                            (u32)p[c+2] << 8 | p[c+3];
+                    float f; memcpy(&f, &v, 4);
+                    if (f != 0.0f && f == f) { nz = f; have_nz = 1; break; }
+                }
+            }
+            if (vm_base && ea != 0xFFFFFFFFu)
+                memcpy(vm_base + ea + (u64)r * gp, p, row);
+        }
+        if (s_logged < 8) {                     /* capped: first stores only */
+            s_logged++;
+            fprintf(stderr, "[FLOATRB] rt=0x%08X %ux%u dxgi=%u gpitch=%u first=%g nz=%g%c",
+                    s_floatrb[i].off, s_floatrb[i].w, s_floatrb[i].h,
+                    (unsigned)(s_floatrb[i].bpp == 4 ? 0x0Du : 0x0Cu), gp,
+                    have_first ? (double)first : 0.0, (double)nz, 10);
+        }
+        D3D12_RANGE wr = {0, (SIZE_T)s_floatrb[i].size};
+        s_floatrb[i].buf->lpVtbl->Unmap(s_floatrb[i].buf, 0, &wr);
+        s_floatrb[i].pending = 0;
+    }
+}
+
+/* Phase 2 (render_frame end, before Close): record this flip's copies into
+ * the command list. Stores happen next flip -- never a GPU wait here. */
+static void float_rb_record_copies(void)
+{
+    static int max_texels = -1;
+    if (max_texels < 0) {
+        const char* e = getenv("RSX_ENGINE_FLOAT_WRITEBACK");
+        max_texels = e ? atoi(e) : 4096;
+    }
+    if (max_texels <= 0 || !s_d3d.device) return;
+    for (int s = 0; s < MAX_OFF_RTS; s++) {
+        OffRT* r = &s_d3d.off_rt[s];
+        if (!r->res || !r->dirty) continue;
+        const u32 bpp = (r->dxgi == DXGI_FORMAT_R32_FLOAT) ? 4u
+                      : (r->dxgi == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16u : 0u;
+        if (!bpp) { r->dirty = 0; continue; }        /* never storeable */
+        if ((u64)r->w * r->h > (u64)max_texels) continue;  /* retry later */
+        int slot = -1;
+        for (int i = 0; i < FLOATRB_MAX; i++)
+            if (!s_floatrb[i].pending) { slot = i; break; }
+        if (slot < 0) continue;                     /* full: retry next flip */
+        const u32 fpitch = (r->w * bpp + 255) & ~255u;
+        const u64 need = (u64)fpitch * r->h;
+        if (!s_floatrb[slot].buf || s_floatrb[slot].size < need) {
+            if (s_floatrb[slot].buf) {
+                s_floatrb[slot].buf->lpVtbl->Release(s_floatrb[slot].buf);
+                s_floatrb[slot].buf = NULL;
+            }
+            D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC rd = {0};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = need; rd.Height = 1; rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1; rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+                    s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                    D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                    &IID_ID3D12Resource, (void**)&s_floatrb[slot].buf)))
+                continue;
+            s_floatrb[slot].size = need;
+        }
+        const D3D12_RESOURCE_STATE before = r->st;
+        off_rt_transition(s, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+        dst.pResource = s_floatrb[slot].buf;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = 0;
+        dst.PlacedFootprint.Footprint.Format   = (DXGI_FORMAT)r->dxgi;
+        dst.PlacedFootprint.Footprint.Width    = r->w;
+        dst.PlacedFootprint.Footprint.Height   = r->h;
+        dst.PlacedFootprint.Footprint.Depth    = 1;
+        dst.PlacedFootprint.Footprint.RowPitch = fpitch;
+        src.pResource = r->res;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = 0;
+        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+        off_rt_transition(s, before);
+        s_floatrb[slot].off = r->off;
+        s_floatrb[slot].w = r->w;
+        s_floatrb[slot].h = r->h;
+        s_floatrb[slot].bpp = bpp;
+        s_floatrb[slot].gpitch = r->gpitch;
+        s_floatrb[slot].fpitch = fpitch;
+        s_floatrb[slot].pending = 1;
+        r->dirty = 0;
+    }
+}
+
 static void render_frame(void)
 {
     /* Overlay Present may have advanced the chain an odd number of times.
@@ -5231,6 +5424,9 @@ static void render_frame(void)
      * polygons). These workloads are a few draws/frame, so full serialisation
      * costs little. */
     wait_for_gpu();
+    /* Float-RT readback store phase (NOTES fix 301): wait_for_gpu() above
+     * drained the GPU, so last flip's recorded copies are complete. */
+    float_rb_store_done();
     rdoc_frame_begin(s_d3d.draw_count);
 
     /* Compile the real vertex program once its microcode is captured, and keep
@@ -5498,8 +5694,15 @@ static void render_frame(void)
     for (int _i = 0; _i < MAX_OFF_RTS; _i++) s_d3d.off_rt[_i].used = 0;
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
-        if (dr->is_vp && dr->rt_off)
-            off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt);
+        if (dr->is_vp && dr->rt_off) {
+            int _fslot = off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt);
+            /* Float-RT readback (NOTES fixes 20/21): this op wrote the
+             * surface, so the guest copy is stale until we store it. */
+            if (_fslot >= 0) {
+                s_d3d.off_rt[_fslot].dirty = 1;
+                if (dr->rt_pitch) s_d3d.off_rt[_fslot].gpitch = dr->rt_pitch;
+            }
+        }
         for (int _m = 0; _m < 3; _m++)
             if (dr->is_vp && dr->rt_mrt[_m])
                 off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);
@@ -6536,6 +6739,10 @@ skip_dump_consider: ;
         s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &barrier);
     }
 
+    /* Float-RT readback: record this flip's small-float-RT copies while the
+     * command list is open (stored next flip, after wait_for_gpu). */
+    float_rb_record_copies();
+
     /* Close and execute */
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
@@ -6906,6 +7113,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
             dr->rt_off = rt; memcpy(dr->rt_mrt, mrt, sizeof(mrt));
             rec_zeta(dr);
             dr->rt_w = rt_w; dr->rt_h = rt_h;
+            dr->rt_pitch = current_rt_pitch();
             dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
             memcpy(dr->cc, cc, sizeof(cc));
             dr->clear_mask = flags;
@@ -8231,6 +8439,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                         fprintf(stderr, "[BLEND] enable=%d key=0x%X%c",
                                 dr->blend, dr->blend_key, 10); } }
                 dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
+                dr->rt_pitch = current_rt_pitch();
                 dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
                 if (s_d3d.current_rsx_state) {
                     dr->vp_x = s_d3d.current_rsx_state->viewport_x;
@@ -8353,6 +8562,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
             dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
             dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
+            dr->rt_pitch = current_rt_pitch();
             dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
             if (s_d3d.current_rsx_state) {
                 dr->vp_x = s_d3d.current_rsx_state->viewport_x;
@@ -8526,6 +8736,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
         dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
         dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
+        dr->rt_pitch = current_rt_pitch();
         dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
         if (s_d3d.current_rsx_state) {
             dr->vp_x = s_d3d.current_rsx_state->viewport_x;

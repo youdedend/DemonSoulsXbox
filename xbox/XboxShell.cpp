@@ -461,7 +461,12 @@ bool redirect_runtime_log(std::string const& path) {
     CREATEFILE2_EXTENDED_PARAMETERS params{};
     params.dwSize = sizeof(params);
     params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
-    params.dwFileFlags = FILE_FLAG_WRITE_THROUGH;
+    /* No FILE_FLAG_WRITE_THROUGH on ds_runtime.log: 10k+ boot lines under
+     * write-through cost ~1 minute of synchronous disk stalls (measured
+     * boot→flip +1:30). The OS page cache still buffers; crash durability
+     * stays on ds_boot.log (open_locked keeps WRITE_THROUGH) and the
+     * FlushFileBuffers crash path. */
+    params.dwFileFlags = 0;
     HANDLE h = CreateFile2FromAppW(wide.c_str(), FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_ALWAYS, &params);
     if (h == INVALID_HANDLE_VALUE) {

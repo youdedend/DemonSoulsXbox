@@ -1474,16 +1474,32 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                   printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u) = 0x%08X\n",
                          base + py * dst_pitch + px * 4, s_gcm2d.dst_offset,
                          s_gcm2d.dst_dma, px, py, dst_pitch, data); }
-            /* FP_PATCH=1 (des.ini): EVERY inline COLOR write, capped 60 --
-             * the audit probe for "does the game's fragment-constant patch
-             * land, and at which EA". cellGcmSetFragmentProgramParameter
-             * patches ucode through exactly this path (NV3062 dest +
-             * NV308A data); compare dst against the [FPCONST] ea= of the
-             * program, or watch a window with GCM2D_WATCH=<ea>,1000. */
+            /* FP_PATCH=1 (des.ini): inline COLOR writes, the audit probe
+             * for "does the game's fragment-constant patch land, and at
+             * which EA". cellGcmSetFragmentProgramParameter patches ucode
+             * through exactly this path (NV3062 dest + NV308A data). When
+             * FPCONST_FP is set, only writes into that program's constants
+             * window [target_ea, target_ea+0x1000) are logged (cap 40) --
+             * otherwise Character Creation's churn exhausts the cap before
+             * the exposure chain's writes ever appear. Without FPCONST_FP:
+             * every write, cap 60. */
             { static int fpp = -1;
               if (fpp < 0) { const char* e = getenv("FP_PATCH"); fpp = e ? atoi(e) : 0; }
               static int fpn = 0;
-              if (fpp && fpn < 60) { fpn++;
+              static u32 t_ea = 0xFFFFFFFFu;
+              static int t_res = 0;
+              if (!t_res) {
+                  const char* tf = getenv("FPCONST_FP");
+                  if (tf && *tf) t_ea = cellGcmResolveLocated((u32)strtoul(tf, NULL, 16));
+                  t_res = 1;
+              }
+              int win_ok = 1;
+              if (t_ea != 0xFFFFFFFFu) {
+                  u32 da = base + py * dst_pitch + px * 4;
+                  win_ok = (da >= t_ea && da < t_ea + 0x1000u);
+              }
+              int fpcap = (t_ea != 0xFFFFFFFFu) ? 40 : 60;
+              if (fpp && win_ok && fpn < fpcap) { fpn++;
                   fprintf(stderr, "[FPPATCH] dst=0x%08X dma=0x%X off=0x%X pt=%u,%u <- 0x%08X\n",
                           base + py * dst_pitch + px * 4, s_gcm2d.dst_dma,
                           s_gcm2d.dst_offset, px, py, data); } }
