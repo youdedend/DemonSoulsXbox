@@ -6010,6 +6010,33 @@ static void render_frame(void)
                           !srv_null[u], raw0, 10);
               }
           } }
+        /* [TEXALL] spec: ONE-TIME full texture dump at the first draw of
+         * fp=0x01569101 -- 16 lines u=0..15 with en, off, fmt, WxH, cube,
+         * srv_ok, raw0. fmt/WxH are what the guest DECLARED (bind records
+         * declared state for every format before the whitelist), so
+         *   en=0, fmt=0        -> the unit was never written;
+         *   en=0, fmt!=0, w=0  -> written without image_rect (early return);
+         *   en=0, fmt!=0, w>0  -> the format whitelist rejected it;
+         *   en=1, srv_ok=0     -> whitelisted but the draw-side bind failed. */
+        { static int _texall_done = 0;
+          if (!_texall_done && dr->fp_addr == 0x01569101u) {
+              extern uint8_t* vm_base;
+              _texall_done = 1;
+              for (int u = 0; u < 16; u++) {
+                  u32 o = dr->tex[u].off;
+                  u32 raw0 = 0;
+                  if (vm_base && o)
+                      raw0 = ((u32)vm_base[o] << 24) | ((u32)vm_base[o + 1] << 16)
+                           | ((u32)vm_base[o + 2] << 8) | (u32)vm_base[o + 3];
+                  fprintf(stderr,
+                          "[TEXALL] u=%d en=%d off=0x%08X fmt=0x%08X %ux%u"
+                          " cube=%d srv_ok=%d raw0=0x%08X%c",
+                          u, dr->tex[u].set, o, dr->tex[u].fmt,
+                          dr->tex[u].w, dr->tex[u].h, dr->tex[u].cube,
+                          srv_null[u] ? 0 : 1, raw0, 10);
+              }
+          }
+        }
         double _ps0 = perf_on() ? perf_now() : 0.0;
         if (dr->fp_addr) vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
                                        dr_num_rts(dr),
@@ -8904,6 +8931,20 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                     unit, format, loc, width, height, offset,
                     ea_loc, nz_loc, ea_main, nz_main);
         }
+    }
+
+    /* Declared state for EVERY bind attempt, whatever the format (recorded
+     * before the early return below): [TEXALL]/[TEX11] then tell "guest
+     * never wrote this unit" (fmt=0) from "declared, but the format
+     * whitelist rejected it" (fmt!=0, set=0) and "declared without
+     * image_rect" (fmt!=0, w=0, set=0). The draw path is unchanged -- set
+     * and off are still written only inside the whitelist below. */
+    if (unit < 16) {
+        s_d3d.cur_texs[unit].raw = offset;
+        s_d3d.cur_texs[unit].w = width; s_d3d.cur_texs[unit].h = height;
+        s_d3d.cur_texs[unit].fmt = format;
+        s_d3d.cur_texs[unit].cube  = (tex->format & 4) ? 1 : 0;
+        s_d3d.cur_texs[unit].mips  = (tex->format >> 16) & 0xFFFFu;
     }
 
     if (!vm_base || width == 0 || height == 0) return;

@@ -201,6 +201,14 @@ static int process_surface_method(rsx_state* state, u32 method, u32 data)
  *   Unit N: 0x1A00 + N*0x20 .. 0x1A1C + N*0x20
  * -----------------------------------------------------------------------*/
 
+/* [TEXW] arrival counters (u7/u11 task spec): SET_TEXTURE_OFFSET (reg 0x00)
+ * and SET_TEXTURE_CONTROL0 (reg 0x0C) words ever received for units 7 and 11.
+ * Printed once per run at the first draw of fp=0x01569101 / 0x01579B01
+ * (SET_BEGIN_END below): u7_writes=0 at that draw proves the writes never
+ * reached the state machine (routing); >0 together with en=0 at [TEXALL]
+ * proves the bind side rejected them. */
+static unsigned s_texw[2]; /* [0]=unit 7, [1]=unit 11 */
+
 static int process_texture_method(rsx_state* state, u32 method, u32 data)
 {
     /* Compute texture unit index and register offset within the unit */
@@ -210,6 +218,10 @@ static int process_texture_method(rsx_state* state, u32 method, u32 data)
 
     if (unit >= RSX_MAX_TEXTURES)
         return -1;
+
+    /* [TEXW]: count OFFSET/CONTROL0 arrivals for the two units under audit. */
+    if ((unit == 7u || unit == 11u) && (reg == 0x00u || reg == 0x0Cu))
+        s_texw[unit == 7u ? 0 : 1]++;
 
     rsx_texture_state* tex = &state->textures[unit];
 
@@ -861,6 +873,19 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             state->primitive_type = data;
             state->in_begin_end = 1;
             state->begin_epoch++;
+
+            /* [TEXW] one-time: arrival counts as of the first draw of the
+             * u7/u11 shader pair (same draw [TEXALL] dumps; once per run). */
+            {
+                static int _tw_done = 0;
+                if (!_tw_done &&
+                    (state->shader_program == 0x01569101u ||
+                     state->shader_program == 0x01579B01u)) {
+                    _tw_done = 1;
+                    fprintf(stderr, "[TEXW] u7_writes=%u u11_writes=%u\n",
+                            s_texw[0], s_texw[1]);
+                }
+            }
 
             /* Flush dirty state to backend before drawing */
             if (s_backend) {
