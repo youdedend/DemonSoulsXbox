@@ -3012,7 +3012,18 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * in the cached PSO forever (black world). ucode_hash skips constant
      * slots, so a patch updates the bound value with no recompile. */
     u32 fp_const_n = 0;
-    int n = rsx_fp_decompile_buffered_ex(vm_base + off, 4096, fp_ctrl, 0,
+    /* cube_mask (was the literal 0): the header contract
+     * (rsx_fp_decompiler.h, "Same as rsx_fp_decompile, plus per-texture-unit
+     * dimensionality") says the mask must match what the backend binds --
+     * cube-flagged units are bound as TEXTURECUBE SRVs (srv_write_ex via
+     * _cube at the t0-t15 fill), so the decompiler must declare them
+     * TextureCube and sample with the 3-component direction. Passing 0 made
+     * it emit the legacy "Texture2D rsx_tex[16]" array while the retarget
+     * block's "Texture2D    rsx_tex%d" find cannot match that array form, so
+     * cube units compiled as Texture2D against TEXTURECUBE descriptors
+     * (undefined sampling: black/garbage environment maps). The PSO key
+     * already carries cube_mask, so cache behavior is unchanged. */
+    int n = rsx_fp_decompile_buffered_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
                                          hlsl, sizeof(hlsl), &fp_const_n);
     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); goto store; }
     /* FP_LIST=1: every program the title actually compiles, with its size. A
@@ -4240,25 +4251,26 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                   seen_c++;
               } }
             /* FP_EXP_TEST=1 (des.ini, OFF by default): A/B substitute
-             * x = 1.5 whenever a program's FINAL constant is exactly the
-             * Tutorial sentinel (0, 2, 0, 1). [FPCONST] proved live guest
-             * VRAM holds x = 0 at the final mul, so if colors appear with
-             * this ON, x == 0 is the only remaining blocker while the
-             * game's write path is traced (NV0039 unimplemented; see
-             * [GCM2D-UNH], GCM2D_WATCH). Applied at CB upload time only --
-             * guest memory is untouched, so the next draw re-evaluates. */
+             * x = 1.5 wherever a constant looks like the Tutorial exposure
+             * sentinel -- |y-2| < 0.01 && |w-1| < 0.01, whatever x and z
+             * are. [FPCONST] shows the live pair at fp_constants[n-2] is
+             * (0.173901, 2, 0.173901, 1); the old exact (0,2,0,1) match
+             * therefore never fired (zero [FPEXP] on Xbox capture 0b83497b).
+             * Applied at CB upload time only -- guest memory is untouched,
+             * so the next draw re-evaluates. */
             { static int xet = -1;
               if (xet < 0) { const char* e = getenv("FP_EXP_TEST"); xet = e ? atoi(e) : 0; }
               if (xet && fp_n >= 1u) {
-                  /* (0, 2, 0, 1) sits at BOTH fp_constants[n-2] (the MUL's
+                  /* The sentinel sits at BOTH fp_constants[n-2] (the MUL's
                    * .xxxx) and fp_constants[n-1] (the DIV's .yyyy) of the
                    * exposure chain (fp_01569101.hlsl:59-60) -- scan ALL
                    * count slots, not only the final one. Log the first hit
-                   * per program once as [FPEXP]. */
+                   * per program once as [FPEXP], with the x it replaced. */
                   for (u32 xi = 0; xi < fp_n; xi++) {
                       float* lk = &ts[4u * xi];
-                      if (lk[0] == 0.0f && lk[1] == 2.0f &&
-                          lk[2] == 0.0f && lk[3] == 1.0f) {
+                      if (fabsf(lk[1] - 2.0f) < 0.01f &&
+                          fabsf(lk[3] - 1.0f) < 0.01f) {
+                          float was_x = lk[0];
                           lk[0] = 1.5f;
                           { static u32 seen_fp[16]; static int ns;
                             u32 fpa_ = dr ? dr->fp_addr : 0;
@@ -4267,12 +4279,31 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                                 if (seen_fp[j] == fpa_) dup = 1;
                             if (!dup && ns < 16) {
                                 seen_fp[ns++] = fpa_;
-                                fprintf(stderr, "[FPEXP] patched fp=0x%08X i=%u%c",
-                                        fpa_, (unsigned)xi, 10);
+                                fprintf(stderr, "[FPEXP] fp=0x%08X i=%u was_x=%g -> 1.5%c",
+                                        fpa_, (unsigned)xi, (double)was_x, 10);
                             } }
                           break;
                       }
                   }
+              } }
+            /* [FPEXP-VAL] ON by default: first 5 draws of the two Tutorial
+             * programs -- the exact float4s uploaded to vp_fpcb for
+             * fp_constants[n-2] (exposure MUL .xxxx) and [n-1] (DIV .yyyy).
+             * Printed after FP_EXP_TEST, so this is byte-for-byte what the
+             * GPU receives. */
+            { static u32 _nv11;
+              if ((dr->fp_addr == 0x01569101u || dr->fp_addr == 0x01579B01u) &&
+                  fp_n >= 2u && _nv11 < 5u) {
+                  const float* c2 = &ts[4u * (fp_n - 2u)];
+                  const float* c1 = &ts[4u * (fp_n - 1u)];
+                  _nv11++;
+                  fprintf(stderr,
+                          "[FPEXP-VAL] fp=0x%08X n=%u c[n-2]=(%g, %g, %g, %g)"
+                          " c[n-1]=(%g, %g, %g, %g)%c",
+                          dr->fp_addr, fp_n,
+                          (double)c2[0], (double)c2[1], (double)c2[2], (double)c2[3],
+                          (double)c1[0], (double)c1[1], (double)c1[2], (double)c1[3],
+                          10);
               } }
         }
         /* fp_alpha sits at float 4*N (N = declared fp_constants size, min 1)
@@ -5841,6 +5872,7 @@ static void render_frame(void)
          * guest texture, or a null SRV. Units 4-15 exist because the
          * character-maker shader samples unit 4 (log-7 tex-units=0x1B). */
         double _sv0 = perf_on() ? perf_now() : 0.0;
+        int srv_null[16] = {0};   /* set below when a unit binds a NULL SRV */
         for (int _u = 0; _u < 16; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * 16 + (u32)_u;
             dr->tex_rt[_u] = -1;
@@ -5943,10 +5975,41 @@ static void render_frame(void)
                 fprintf(stderr, "[TEXBIND] null SRV unit=%d raw=0x%X off=0x%X %ux%u fmt=0x%02X%c",
                         _u, dr->tex[_u].raw, dr->tex[_u].off, dr->tex[_u].w,
                         dr->tex[_u].h, dr->tex[_u].fmt, 10); } }
+            srv_null[_u] = 1;
             srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
+        /* [TEX11] ON by default: the first 5 draws of the two Tutorial scene
+         * programs (fp_01569101 / fp_01579B01), units 11 (world irradiance)
+         * plus 6 and 7. One glance answers whether the sampler was enabled,
+         * where it points, what the guest declared, whether the SRV that
+         * actually got bound is real (a NULL SRV renders solid black -- see
+         * TEX_BINDDBG), and what the first texel in guest memory contains
+         * (raw0, big-endian as the PPU reads it). */
+        { static u32 _n11;
+          u32 _f11 = dr->fp_addr;
+          if ((_f11 == 0x01569101u || _f11 == 0x01579B01u) && _n11 < 5u) {
+              extern uint8_t* vm_base;
+              u32 _cm = dr_cube_mask(dr);
+              _n11++;
+              for (int k = 0; k < 3; k++) {
+                  static const int us[3] = { 11, 6, 7 };
+                  int u = us[k];
+                  u32 o = dr->tex[u].off;
+                  u32 raw0 = 0;
+                  if (vm_base && o)
+                      raw0 = ((u32)vm_base[o] << 24) | ((u32)vm_base[o + 1] << 16)
+                           | ((u32)vm_base[o + 2] << 8) | (u32)vm_base[o + 3];
+                  fprintf(stderr,
+                          "[TEX11]%s fp=0x%08X en=%d off=0x%08X fmt=0x%08X %ux%u"
+                          " cube=%d cube_mask=0x%08X srv_ok=%d raw0=0x%08X%c",
+                          k == 0 ? "" : k == 1 ? "  u6" : "  u7",
+                          _f11, dr->tex[u].set, o, dr->tex[u].fmt,
+                          dr->tex[u].w, dr->tex[u].h, dr->tex[u].cube, _cm,
+                          !srv_null[u], raw0, 10);
+              }
+          } }
         double _ps0 = perf_on() ? perf_now() : 0.0;
         if (dr->fp_addr) vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
                                        dr_num_rts(dr),

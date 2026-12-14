@@ -1270,6 +1270,10 @@ static int rsx_fp_decompile_internal(
      * overwrites _out.t0 only (t1 keeps its original NaN-guarded value), so
      * a black t0 names the exact zero with 100% certainty:
      *   tex0 -> float4(rsx_tex[0].Sample(rsx_samp[0], input.tc6.xy).rgb, 1.0)
+     *   tex11 -> float4(rsx_tex[11].Sample(rsx_samp[11],
+     *            normalize(input.tc2.xyz)[.xy]).rgb, 1.0)  world irradiance
+     *           (.xyz direction when cube_mask has bit 11, else .xy of the
+     *           normalized normal -- exactly what the scene shaders sample)
      *   col0 -> float4(saturate(input.col0).rgb, 1.0)    vertex colour
      *   tc8  -> float4(saturate(input.tc8).rgb, 1.0)     VP TEX8 -> FP
      *   lit  -> body only: input.tc8 reads become float4(1,1,1,1), so t0
@@ -1284,6 +1288,23 @@ static int rsx_fp_decompile_internal(
             if (!strcmp(fp_dbg, "lit")) fpdbg_lit = 1;
             else if (!strcmp(fp_dbg, "tex0"))
                 fpdbg_overwrite = "    _out.t0 = float4(rsx_tex[0].Sample(rsx_samp[0], input.tc6.xy).rgb, 1.0);\n";
+            else if (!strcmp(fp_dbg, "tex11")) {
+                /* Mirror the emitter's own naming rule (OP_TEX below): named
+                 * rsx_tex%u whenever any unit is sep (cube/volume), the
+                 * rsx_tex[N] array only in the all-2D legacy bank -- so the
+                 * referenced symbol always exists. The coordinate is the
+                 * scene shaders' own: h[2] = normalize(input.tc2.xyz), then
+                 * rsx_tex[11] sampled at h[2].xy (2D) / h[2] (cube). */
+                if ((tex_cube_mask >> 11) & 1u)
+                    fpdbg_overwrite =
+                        "    _out.t0 = float4(rsx_tex11.Sample(rsx_samp[11], normalize(input.tc2.xyz)).rgb, 1.0);\n";
+                else if (tex_sep_mask)
+                    fpdbg_overwrite =
+                        "    _out.t0 = float4(rsx_tex11.Sample(rsx_samp[11], normalize(input.tc2.xyz).xy).rgb, 1.0);\n";
+                else
+                    fpdbg_overwrite =
+                        "    _out.t0 = float4(rsx_tex[11].Sample(rsx_samp[11], normalize(input.tc2.xyz).xy).rgb, 1.0);\n";
+            }
             else if (!strcmp(fp_dbg, "col0"))
                 fpdbg_overwrite = "    _out.t0 = float4(saturate(input.col0).rgb, 1.0);\n";
             else if (!strcmp(fp_dbg, "tc8"))
