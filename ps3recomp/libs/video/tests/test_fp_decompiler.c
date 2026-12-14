@@ -591,6 +591,37 @@ int main(void)
 
     }
 
+    /* sRGB texture decode (TEXTURE_ADDRESS gamma): rsx_fp_decompile_buffered_color_ex
+     * is the entry the D3D12 vp path calls when a draw's bound textures carry
+     * gamma flags. All-zero masks must be byte-identical to the legacy entry
+     * (gamma-free programs keep their HLSL and cache behaviour); a lane mask on
+     * a fetched unit wraps that sample in _rsx_gamma_input with exactly those
+     * lanes -- RSX decodes flagged lanes on sample (TEXTURE_ADDRESS[23:20]). */
+    {
+        u8 prog[16];
+        u32 nk = 0;
+        put_word(prog + 0, OPC(0x17) | OUTMASK_ALL | INSRC(4) | TEXU(0) | END); /* TEX TC0 */
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+
+        u8 zm[16] = {0};
+        char plain[16384];
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0,
+                                     plain, sizeof plain, &nk);
+        rsx_fp_decompile_buffered_color_ex(prog, sizeof prog, CTRL_32BIT, 0, zm,
+                                           hlsl, sizeof hlsl, &nk);
+        check_true("color_gamma_zero_identical", strcmp(plain, hlsl) == 0);
+
+        u8 gm[16] = {0}; gm[0] = 0x7;   /* R,G,B of the fetched unit */
+        rsx_fp_decompile_buffered_color_ex(prog, sizeof prog, CTRL_32BIT, 0, gm,
+                                           hlsl, sizeof hlsl, &nk);
+        check("color_gamma_decode", hlsl,
+              "_rsx_gamma_input(rsx_tex[0].Sample(rsx_samp[0], ((input.tc0).xyzw).xy), 7u)");
+        check("color_gamma_helper", hlsl, "float4 _rsx_gamma_input(float4 v, uint mask)");
+        check("color_gamma_math", hlsl, "float4 lo = v / 12.92");
+    }
+
     printf("\n===========================================\n");
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

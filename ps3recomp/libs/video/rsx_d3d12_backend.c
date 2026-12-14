@@ -283,6 +283,12 @@ typedef struct {
                              * declares those samplers as TextureCube, so a cube
                              * and a 2D variant of the same program are different
                              * pipelines and must not share a cache entry. */
+    u32 gamma;              /* effective per-unit sRGB-decode mask (PSO key):
+                             * gamma is baked into the HLSL, so two draws of the
+                             * same program whose bound textures differ in
+                             * TEXTURE_ADDRESS gamma flags are different
+                             * pipelines (rsx_fp_texture_gamma_units filters the
+                             * mask to the units the program actually fetches). */
     u64 zs;                 /* depth/stencil state, rsx_zs_key (PSO key) */
     u8  force;              /* FP_FORCE variant of this pipeline (PSO key):
                              * 0 = real colours, 1 = magenta output. Menus and
@@ -456,6 +462,13 @@ typedef struct {
 static D3D12State s_d3d;
 char g_rsx_title_base[128] = "ps3recomp";
 static u32 s_dbg_last_draws = 0;
+/* Flip anchors for the clear-boundary present policy (rsx_present_policy.h).
+ * Defined here (not next to their uses) so render_frame's [FLIP1] flash
+ * diagnostic can read them: s_last_clear_boundary_flip = flip count at the
+ * last clear-boundary present; s_last_clear_presented_flip = the flip that
+ * present most recently considered already rendered. */
+static unsigned s_last_clear_boundary_flip = 0;
+static unsigned s_last_clear_presented_flip = 0;
 static u64 s_req_verts = 0, s_req_draws = 0, s_drop_draws = 0;
 /* Raw bind offset of the duck's texture, identified by CONTENT (duck.tga is
  * overwhelmingly yellow, avg 243,191,23). VRAM offsets move between runs, so a
@@ -591,6 +604,35 @@ static int env_on(const char* name, int* cache)
 {
     if (*cache < 0) *cache = getenv(name) ? 1 : 0;
     return *cache;
+}
+
+/* TEX_DEPTH=1: the u7 follow-up -- accept DEPTH24_D8 (0x90) textures and bind
+ * their depth surface's R24_UNORM_X8 SRV directly. Off by default (des.ini)
+ * so the shadow A/B cannot regress a build that does not ask for it. */
+static int tex_depth_on(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("TEX_DEPTH") ? 1 : 0;
+    return v;
+}
+
+/* One-shot visibility for the two silent geometry caps: MAX_DRAWS records and
+ * the per-frame vertex buffer. A frame that hits either drops its tail --
+ * meshes pop out when the view fills -- so the first events print with no env
+ * switch; FRAME_BUDGET=1 still exists for running totals. */
+static void maxdraws_warn(void)
+{
+    static unsigned n = 0; n++;
+    if (n <= 4)
+        fprintf(stderr, "[MAXDR] draw record dropped at MAX_DRAWS=%u (event %u)%c",
+                (unsigned)MAX_DRAWS, n, 10);
+}
+static void vbfull_warn(unsigned want, unsigned room)
+{
+    static unsigned n = 0; n++;
+    if (n <= 4)
+        fprintf(stderr, "[VBFULL] vertex buffer full: dropped tail (event %u, wanted %u verts, room %u)%c",
+                n, want, room, 10);
 }
 static int s_env_noalphatest = -1, s_env_vp_nofixproj = -1, s_env_vp_fixproj = -1,
            s_env_vp_attrs = -1, s_env_vtx_dump = -1, s_env_movie_bind = -1;
@@ -2872,7 +2914,8 @@ static int fp_force_want(const D3D12DrawRecord* dr)
 
 static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
-                                          u32 cube_mask, u64 zs, int force)
+                                          u32 cube_mask, u64 zs, int force,
+                                          const D3D12DrawRecord* dr)
 {
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2893,6 +2936,29 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     extern u32 cellGcmResolveLocated(int local, u32 offset);
     u32 off = cellGcmResolveLocated((fp_addr & 0x3u) == 1, fp_addr & ~0x3u);
     if (off == 0xFFFFFFFFu) return NULL;
+
+    /* sRGB texture decode (TEXTURE_ADDRESS gamma bits): RSX decodes flagged
+     * lanes on sample; the draw engine and the decompiler's gamma helper do
+     * the same, but this path called the gamma-less entry, so flagged textures
+     * arrived still-encoded and lighting ran on them -- mid-tones darker than
+     * PS3 while shader-added highlights stayed bright. Masks come from the
+     * draw's recorded texture state; only units this program fetches with
+     * gamma matter (rsx_fp_texture_gamma_units, EXP_TEX override included).
+     * All-zero => gamma_key 0 and the byte-identical legacy entry below, so
+     * gamma-free programs keep their exact HLSL and cache behaviour. */
+    u8 gamma_masks[16] = {0};
+    u32 gamma_key = 0;
+    if (dr) {
+        for (u32 gu = 0; gu < 16; gu++)
+            if (dr->tex[gu].set)
+                gamma_masks[gu] = rsx_texture_gamma_mask(dr->tex[gu].fmt,
+                    dr->tex[gu].ctrl1, dr->tex[gu].filter, dr->tex[gu].addr);
+        const u32 fetched = rsx_fp_texture_gamma_units(vm_base + off, 4096, gamma_masks);
+        for (u32 gu = 0; gu < 16; gu++) {
+            if (!(fetched & (1u << gu))) gamma_masks[gu] = 0;
+            gamma_key = gamma_key * 31u + gamma_masks[gu];
+        }
+    }
 
     /* Content hash: inline constants are patched in place per frame (wave's
      * stamp), so identity is the BYTES, not the address. */
@@ -2932,6 +2998,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             s_d3d.vp_fp[i].ucode_hash == uhash && s_d3d.vp_fp[i].cmask == cmask &&
             s_d3d.vp_fp[i].cull == cull &&
             s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs &&
+            s_d3d.vp_fp[i].gamma == gamma_key &&
             s_d3d.vp_fp[i].force == (u8)force) {
             s_d3d.vp_fp[i].last = (u32)s_d3d.frame_count;   /* LRU touch */
             return s_d3d.vp_fp[i].pso;
@@ -3023,7 +3090,12 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * cube units compiled as Texture2D against TEXTURECUBE descriptors
      * (undefined sampling: black/garbage environment maps). The PSO key
      * already carries cube_mask, so cache behavior is unchanged. */
-    int n = rsx_fp_decompile_buffered_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
+    int n;
+    if (gamma_key)
+        n = rsx_fp_decompile_buffered_color_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
+                                               gamma_masks, hlsl, sizeof(hlsl), &fp_const_n);
+    else
+        n = rsx_fp_decompile_buffered_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
                                          hlsl, sizeof(hlsl), &fp_const_n);
     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); goto store; }
     /* FP_LIST=1: every program the title actually compiles, with its size. A
@@ -3460,6 +3532,7 @@ store:   /* fail paths arrive with pso == NULL; the entry below still gets
     s_d3d.vp_fp[s_d3d.vp_fp_n].cmask   = cmask;
     s_d3d.vp_fp[s_d3d.vp_fp_n].cull    = cull;
     s_d3d.vp_fp[s_d3d.vp_fp_n].cube_mask = cube_mask;
+    s_d3d.vp_fp[s_d3d.vp_fp_n].gamma  = gamma_key;
     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
     s_d3d.vp_fp[s_d3d.vp_fp_n].force   = (u8)force;
     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
@@ -5479,6 +5552,39 @@ static void render_frame(void)
     /* Overlay Present may have advanced the chain an odd number of times.
      * Resync BEFORE choosing the allocator, fence or transition resource. */
     if (rsx_d3d12_resync_swapchain() != 0) return;
+
+    /* [FLIP1] flash forensics (task 1): a render pass carrying at most two
+     * records is the signature both dual-presenter paths leave -- the clear
+     * boundary presenting mid-frame, or a display batch of one (HUD) presented
+     * right after a clear present. Log the first 60 events always (counting
+     * repeats); after 60, only while FLIPDBG=1. rec0 = the frame's first record
+     * (kind/rt/fp) tells WHICH of the two presented. */
+    if (s_d3d.draw_count <= 2) {
+        static unsigned s_flip1_n = 0;
+        s_flip1_n++;
+        if (s_flip1_n <= 60 || getenv("FLIPDBG")) {
+            extern unsigned cellGcm_flip_request_count(void);
+            u32 disp = 0, fp0 = 0, rt0 = 0; int kind = -1;
+            for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++) {
+                const D3D12DrawRecord* r = &s_d3d.draws[i];
+                if (kind < 0) {
+                    kind  = r->is_clear ? 0 : 1;
+                    rt0   = r->rt_off;
+                    fp0   = r->is_clear ? 0 : r->fp_addr;
+                }
+                if (!r->is_clear && r->rt_off == 0) disp++;
+            }
+            fprintf(stderr,
+                "[FLIP1] #%u draws=%u present=%d disp=%u fc=%u last_b=%u last_p=%u "
+                "rec0=%s rt=0x%08X fp=0x%08X%c",
+                s_flip1_n, s_d3d.draw_count, s_present_this_frame, disp,
+                cellGcm_flip_request_count(), s_last_clear_boundary_flip,
+                s_last_clear_presented_flip,
+                kind < 0 ? "empty" : (kind == 0 ? "clear" : "draw"),
+                rt0, fp0, 10);
+        }
+    }
+
     double _rf0 = perf_on() ? perf_now() : 0.0;
     u32 fi = s_d3d.frame_index;
 
@@ -5780,6 +5886,11 @@ static void render_frame(void)
         for (int _u = 0; _u < 16 && dr->is_vp && !dr->is_clear; _u++) {
             const int ds = dr->tex[_u].set ? off_ds_find(dr->tex[_u].raw) : -1;
             if (ds < 0) continue;
+            if (tex_depth_on() && (dr->tex[_u].fmt & 0x9F) == 0x90)
+                continue;   /* TEX_DEPTH: u7 binds the surface directly as its
+                             * R24_UNORM_X8 SRV -- a colour copy (0x08) of depth
+                             * pixels is exactly what we are bypassing, and a
+                             * stale copy is worse than none. */
             s_d3d.off_ds[ds].last_frame = s_d3d.frame_count;
             off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, 0x08u);
         }
@@ -5880,6 +5991,29 @@ static void render_frame(void)
         for (int _u = 0; _u < 16; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * 16 + (u32)_u;
             dr->tex_rt[_u] = -1;
+            /* TEX_DEPTH=1: a DEPTH24_D8 (0x90) sample whose guest offset is a
+             * live off_ds surface (u7's shadow map): bind the surface's own
+             * R24_UNORM_X8 SRV directly, remapped through the sampler's
+             * control1 (same semantics the colour-copy path applies via
+             * rsx_remap_to_d3d), and skip the colour copy below. off_ds_get
+             * already transitions it to shader-read; the execute pass moves
+             * it again per-draw if a later draw rebinds it as DSV. When the
+             * offset is not a live surface (TEX_DEPTH off would never get
+             * here; on = stale), fall through to the legacy vp_upload path. */
+            if (tex_depth_on() && dr->tex[_u].set && (dr->tex[_u].fmt & 0x9F) == 0x90) {
+                const int _dsd = off_ds_find(dr->tex[_u].raw);
+                if (_dsd >= 0) {
+                    off_ds_transition(_dsd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    /* srv_write(slot, res, FORMAT, mapping): the off_ds view is
+                     * R24_UNORM_X8_TYPELESS (created in off_ds_get); the
+                     * component crossbar is the mapping argument. */
+                    srv_write(DRAW_SRV_BASE + d * 16 + _u, s_d3d.off_ds[_dsd].srv,
+                              DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                              rsx_remap_to_d3d(dr->tex[_u].ctrl1, 0x90));
+                    continue;
+                }
+            }
+
             /* A depth surface read as a texture: its colour copy (made in the
              * RT pre-pass), refreshed from the depth buffer just before this
              * draw (ds_convert). */
@@ -5942,7 +6076,8 @@ static void render_frame(void)
                 u32 _bf = dr->tex[_u].fmt & 0x9F;
                 if (dr->tex[_u].off &&
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
-                     (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9E)) {
+                     (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9E ||
+                     _bf == 0x9A || _bf == 0x90)) {
                     double _tt = perf_on() ? perf_now() : 0.0;
                     int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
@@ -5961,6 +6096,8 @@ static void render_frame(void)
                             (_bf == 0x86) ? DXGI_FORMAT_BC1_UNORM :
                             (_bf == 0x87) ? DXGI_FORMAT_BC2_UNORM :
                             (_bf == 0x88) ? DXGI_FORMAT_BC3_UNORM :
+                            (_bf == 0x9A) ? DXGI_FORMAT_R16G16B16A16_FLOAT :
+                            (_bf == 0x90) ? DXGI_FORMAT_R32_FLOAT :
                                             DXGI_FORMAT_R8_UNORM;
                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
                                   (_bf == 0x81) ? 0x1000
@@ -6047,7 +6184,7 @@ static void render_frame(void)
                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
                                        dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr),
-                                       dr->zs_key, fp_force_want(dr));
+                                       dr->zs_key, fp_force_want(dr), dr);
         if (perf_on()) s_perf_pso += perf_now() - _ps0;
     }
 
@@ -6262,6 +6399,26 @@ static void render_frame(void)
                     for (int _s = 0; _s < 16; _s++) samp_bound[_s] = -1;
                     force_rebind = 1;
                 }
+                /* TEX_DEPTH=1: setup bound off_ds's R24_UNORM_X8 SRV for
+                 * depth-format units; this draw executes after other draws may
+                 * have written those surfaces (transition back to shader-read).
+                 * If THIS draw writes the surface (it is the pass's DSV), blank
+                 * the slot instead -- a resource bound as DSV cannot also be
+                 * sampled (off_ds_transition handles the state change either
+                 * way; it is a no-op when the state already matches). */
+                if (tex_depth_on()) {
+                    for (int _u = 0; _u < 16; _u++) {
+                        if (!dr->tex[_u].set || (dr->tex[_u].fmt & 0x9F) != 0x90)
+                            continue;
+                        const int _dsd = off_ds_find(dr->tex[_u].raw);
+                        if (_dsd < 0) continue;
+                        off_ds_transition(_dsd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        if (off_ds_find(dr->zeta_off) == _dsd)
+                            srv_write(DRAW_SRV_BASE + d * 16 + _u, NULL,
+                                      DXGI_FORMAT_R8G8B8A8_UNORM,
+                                      D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                    }
+                }
                 /* The reduced-viewport passes (this title's reflection, drawn
                  * into a region of the same target) finish here -- snapshot
                  * before the full-screen scene overwrites them. */
@@ -6431,7 +6588,7 @@ static void render_frame(void)
                                                            : DXGI_FORMAT_R8G8B8A8_UNORM,
                                                 dr->fp_ctrl, dr->cmask, dr->cull,
                                                 dr_cube_mask(dr), dr->zs_key,
-                                                fp_force_want(dr)) : NULL;
+                                                fp_force_want(dr), dr) : NULL;
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
                                                          dpso ? dpso : vpso);
                 s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, dr->stencil_ref & 0xFFu);
@@ -7152,8 +7309,6 @@ static void d3d12_end_frame(void* ud)
 
 static u32 s_dbg_clears_since_present = 0;   /* CELLMARK_BLINKDBG */
 static u32 s_clear_presents = 0;   /* presents issued at clear (frame boundary) */
-static unsigned s_last_clear_boundary_flip = 0;
-static unsigned s_last_clear_presented_flip = 0;
 
 /* FRAME_BUDGET=1: how much geometry a guest frame actually asks for, versus
  * what the per-frame vertex buffer can hold. A frame that overflows is silently
@@ -7204,6 +7359,7 @@ static void d3d12_present(void* ud, u32 buffer_id)
 static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
 {
     (void)ud;
+    if (s_d3d.draw_count >= MAX_DRAWS) maxdraws_warn();   /* frame drops from here */
 
     /* Convert RSX ARGB u32 to float[4] RGBA */
     float cc[4];
@@ -7446,7 +7602,7 @@ static u32 upload_quads_from_rsx(u32 first, u32 count)
     const rsx_state* state = s_d3d.current_rsx_state;
     u32 quads = count / 4;
     u32 max_verts = (MAX_VERTICES * VERTEX_STRIDE - s_d3d.vb_offset) / sizeof(BasicVertex);
-    if (quads * 6 > max_verts) quads = max_verts / 6;
+    if (quads * 6 > max_verts) { s_drop_draws++; vbfull_warn(quads * 6, max_verts); quads = max_verts / 6; }
     BasicVertex* verts = (BasicVertex*)((u8*)s_d3d.vb_mapped + s_d3d.vb_offset);
     u32 o = 0;
     for (u32 q = 0; q < quads; q++) {
@@ -7796,7 +7952,7 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
     vp_attrs_dbg(state);
     u32 quads = count / 4;
     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
-    if (quads * 6 > maxv) quads = maxv / 6;
+    if (quads * 6 > maxv) { s_drop_draws++; vbfull_warn(quads * 6, maxv); quads = maxv / 6; }
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
     u32 o = 0;
@@ -8026,7 +8182,7 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
     if (!state->vertex_attribs[0].enabled) return 0;
     u32 quads = count / 4;
     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
-    if (quads * 6 > maxv) quads = maxv / 6;
+    if (quads * 6 > maxv) { s_drop_draws++; vbfull_warn(quads * 6, maxv); quads = maxv / 6; }
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
     /* Restart: a sentinel inside the corner stream ends the run -- drop the
@@ -8486,6 +8642,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
           if (((++n) % 20000) == 0)
               printf("[backend] arrays callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
     (void)ud;
+    if (s_d3d.draw_count >= MAX_DRAWS) maxdraws_warn();   /* frame drops from here */
     /* Log the first 20 calls in detail, then every 1000th to show liveness
      * without flooding. */
     static u64 s_total = 0;
@@ -8747,6 +8904,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
           if (((++n) % 20000) == 0)
               printf("[backend] indexed callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
     (void)ud;
+    if (s_d3d.draw_count >= MAX_DRAWS) maxdraws_warn();   /* frame drops from here */
     static int log_count = 0;
     if (log_count < 8) {
         printf("[D3D12] draw_indexed(prim=%u, first=%u, count=%u)\n",
@@ -8970,7 +9128,8 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
          base_fmt == 0x9E /* D8R8G8B8: same 4-bpp image as 0x85, alpha opaque
                            * (u11..u14 world irradiance cubemaps; the layout
                            * module already classifies 0x9E with 0x85 and forces
-                           * alpha to 0xFF in rsx_texture_decode) */)) {
+                           * alpha to 0xFF in rsx_texture_decode) */ ||
+         (base_fmt == 0x90 && tex_depth_on())) /* TEX_DEPTH=1 u7 follow-up */ {
         /* TEX_RESOLVE_AUTO=1: resolve through the page tables (local-page map
          * then IO table) instead of trusting the format's location bits. A
          * texture the guest built in main memory but tagged local resolves to
@@ -9029,7 +9188,24 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                 fprintf(stderr, "[TEXFMT] unit=%u fmt=0x%02X %ux%u mips=%u cube=%d off=0x%X%c",
                         unit, (tex->format >> 8) & 0xFFu, width, height,
                         (tex->format>>16)&0xFFFFu, (tex->format&4)?1:0, offset, 10); } }
+        if (base_fmt == 0x90) { static int _tdl = 0;
+            if (PS3_LOG_FIRST(_tdl, 3))
+                fprintf(stderr, "[TEX-DEPTH] unit=%u DEPTH24_D8 %ux%u off=0x%X bound via TEX_DEPTH=1%c",
+                        unit, width, height, offset, 10); }
         s_d3d.cur_texs[unit].set = 1;
+    } else if (unit < 16 && width && height) {
+        /* [TEX-REJ] one-time per (format,unit): anything the accept list above
+         * refuses -- the remaining shader/reflection formats still show up here
+         * on the first draw that offers them, across all 108 fragment programs.
+         * base = fmt & 0x9F is the format the backend's decode/descriptors
+         * branch on (remap bits 6-7 stay in fmt; cube is separate in ctrl1). */
+        static u32 s_rej_seen[16][256];
+        if (!s_rej_seen[unit][base_fmt]) {
+            s_rej_seen[unit][base_fmt] = 1;
+            fprintf(stderr, "[TEX-REJ] fmt=0x%02X base=0x%02X %ux%u cube=%d unit=%u off=0x%X%c",
+                    format, base_fmt, width, height,
+                    (tex->format & 4) ? 1 : 0, unit, offset, 10);
+        }
     }
     if (base_fmt == 0x81 /* B8 */) {
         s_d3d.tex_src_offset = cellGcmResolveLocated((tex->format & 3) == 1, offset);
