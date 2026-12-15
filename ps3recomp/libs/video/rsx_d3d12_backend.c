@@ -523,6 +523,9 @@ static void mark_flip_presented(void)
  *    adopts the new size once the title's frames STAY small across two
  *    flips, so menus and loading screens keep presenting. fc==0 (a title
  *    that never flips, or before the first flip) keeps the old behaviour. */
+#define FLIP_SMALL_STREAK 4
+static unsigned s_small_streak = 0;   /* consecutive flips with a small batch */
+static unsigned s_small_last_fc = 0;  /* flip id the streak last counted */
 static int flip_batch_ready(void)
 {
     extern unsigned cellGcm_flip_request_count(void);
@@ -538,10 +541,24 @@ static int flip_batch_ready(void)
     if (fc == 0)
         return 1;
     if (s_frame_draws_max > 16 && s_d3d.draw_count < s_frame_draws_max / 4) {
-        if (fc - s_last_clear_presented_flip < 2u)
-            return 0;                   /* intermediate: keep accumulating */
+        /* Under load the guest flips twice per slow frame (15 FPS: fc - last_p
+         * == 2), so the old "two flips since the last present" escape let every
+         * post-flip tail (rt=0 fp=0x181, 2 draws) present alone: a partial,
+         * one-frame-stale image between full frames (the white flash and the
+         * ghost). A small batch now waits until it has been small across
+         * FLIP_SMALL_STREAK DISTINCT flips; a real small-frame title (menu,
+         * loading) stays small and adopts the new size, while a gameplay tail
+         * is followed by a full frame and merges into it. Counted per flip, not
+         * per call: this runs from three present paths. */
+        if (fc != s_small_last_fc) {
+            s_small_last_fc = fc;
+            s_small_streak++;
+        }
+        if (s_small_streak < FLIP_SMALL_STREAK)
+            return 0;                   /* keep accumulating */
         s_frame_draws_max = s_d3d.draw_count;   /* frames are small now */
     }
+    s_small_streak = 0;
     return 1;
 }
 static u64 s_req_verts = 0, s_req_draws = 0, s_drop_draws = 0;
@@ -651,6 +668,9 @@ static u32 s_duck_off = 0;   /* as RESOLVED (what the uploader sees)   */
 /* PERF=1: where a frame's CPU time actually goes. Guessing at this is how you
  * spend an afternoon optimising the wrong loop. */
 static double s_perf_tex = 0.0, s_perf_frame = 0.0, s_perf_vtx = 0.0, s_perf_rf = 0.0;
+/* [GUEST-PROF] window (5 s wall clock, never reset by the 20-frame [PERF]). */
+static double g_gp_vtx = 0.0, g_gp_rf = 0.0, g_gp_t0 = 0.0;
+static u32 g_gp_frames = 0;
 static double s_perf_gpu = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_pso = 0.0;
 static int s_perf_pso_calls = 0, s_perf_pso_miss = 0, s_perf_pso_hashbytes = 0;
 static u64    s_perf_nverts = 0;
@@ -3115,7 +3135,24 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             const u8* up = vm_base + off;
             for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
         } else {
-            uhash = rsx_fp_code_hash(vm_base + off, 4096);
+            /* Per-frame memo of the code hash, keyed by the program's guest
+             * offset. The hash covers instruction words only, and a program's
+             * code does not change between two draws of one frame, so the
+             * 4 KB FNV walk runs once per program per frame instead of per
+             * draw (PERF pso 58 MB/s hashed). Direct-mapped, 64 entries; the
+             * stamp is frame+1 so a zeroed entry never matches. FP_HASHMEMO=0
+             * restores the per-draw hash. */
+            static struct { u32 off, stamp, hash; } hm[64];
+            static int hm_on = -1;
+            if (hm_on < 0) { const char* e = getenv("FP_HASHMEMO"); hm_on = (e && e[0] == '0') ? 0 : 1; }
+            const u32 stamp = (u32)s_d3d.frame_count + 1u;
+            const u32 hs = (off >> 4) & 63u;
+            if (hm_on && hm[hs].stamp == stamp && hm[hs].off == off) {
+                uhash = hm[hs].hash;
+            } else {
+                uhash = rsx_fp_code_hash(vm_base + off, 4096);
+                if (hm_on) { hm[hs].off = off; hm[hs].stamp = stamp; hm[hs].hash = uhash; }
+            }
         }
     }
 
@@ -6988,7 +7025,7 @@ static void render_frame(void)
         }
     }
 
-    if (perf_on()) s_perf_rf += perf_now() - _rf0;
+    if (perf_on()) { double _drf = perf_now() - _rf0; s_perf_rf += _drf; g_gp_rf += _drf; }
     /* MEMPEEK=<hex addr>:<n>: n big-endian floats at a guest address each frame,
      * with a min/max so a buffer of constants is distinguishable from real data. */
     { const char* mp = env_str("MEMPEEK", &s_env_mempeek);
@@ -7048,6 +7085,22 @@ static void render_frame(void)
         double now = perf_now();
         if (s_t_prev > 0.0) s_perf_frame += now - s_t_prev;
         s_t_prev = now;
+        /* [GUEST-PROF] once per 5 s of wall clock. Per frame: vertex expansion
+         * (record time, upload_*_vp*), render_frame (execute), and the rest of
+         * the frame = guest CPU outside those two: RSX FIFO decode + PPU/SPU
+         * waits (not split further -- the remainder is the honest number). */
+        g_gp_frames++;
+        if (g_gp_t0 == 0.0) g_gp_t0 = now;
+        if (now - g_gp_t0 >= 5.0) {
+            const double win = now - g_gp_t0, nfr = g_gp_frames ? (double)g_gp_frames : 1.0;
+            const double rest = win - g_gp_vtx - g_gp_rf;
+            fprintf(stderr, "[GUEST-PROF] %.1f fps | per frame: vertex-expand %.2f ms (%.0f%%) | "
+                            "render_frame %.2f ms (%.0f%%) | fifo+ppu/spu-wait %.2f ms (%.0f%%)%c",
+                    g_gp_frames / win, 1000.0 * g_gp_vtx / nfr, 100.0 * g_gp_vtx / win,
+                    1000.0 * g_gp_rf / nfr, 100.0 * g_gp_rf / win,
+                    1000.0 * rest / nfr, 100.0 * rest / win, 10);
+            g_gp_vtx = g_gp_rf = 0.0; g_gp_frames = 0; g_gp_t0 = now;
+        }
         if (++s_n % 20 == 0) {
             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
             fprintf(stderr, "[PERF] %.2f fps | tex %.2fs (%.0f%%, %d calls) | vtx %.2fs"
@@ -8222,7 +8275,7 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     { double _tv = perf_on() ? perf_now() : 0.0;
       for (u32 k = 0; k < count; k++)
           read_vp_vertex(state, first + k, &out[k*16]);
-      if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+      if (perf_on()) { { double _dv = perf_now() - _tv; s_perf_vtx += _dv; g_gp_vtx += _dv; } s_perf_nverts += count; } }
     /* IDXDBG=<hex shader_program>: vertex range for that program's draws. */
     { static const char* ie = (const char*)1; static u32 iw = 0;
       if (ie == (const char*)1) { ie = getenv("IDXDBG");
@@ -8546,7 +8599,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         }
         ib[k] = s_ix_slot[ix];
     }
-    if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+    if (perf_on()) { { double _dv = perf_now() - _tv; s_perf_vtx += _dv; g_gp_vtx += _dv; } s_perf_nverts += count; } }
     s_d3d.vp_vb_offset += (n - s_ix_nverts) * VP_VERT_STRIDE;
     s_ix_nverts = n;
     s_d3d.vp_ib_offset += count;
@@ -8590,7 +8643,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
           count = kept;
           rst_cut_log(RSX_PRIMITIVE_TRIANGLES, first, in_count, cuts);
       }
-      if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+      if (perf_on()) { { double _dv = perf_now() - _tv; s_perf_vtx += _dv; g_gp_vtx += _dv; } s_perf_nverts += count; } }
     /* IDXDBG=<hex shader_program>: index range for that program's draws. An
      * index past the vertex array reads unmapped guest memory as zero, which
      * shows up as a spike triangle with a zero texcoord, not as a missing draw. */
