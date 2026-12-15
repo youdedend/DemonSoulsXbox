@@ -223,6 +223,7 @@ typedef struct {
  * interpolation passes sample 3 units). */
 #define DRAW_SRV_BASE 40
 #define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * 16)
+static void srv_cache_reset(void);   /* defined with srv_write_ex; called by heap creation */
 
 /* Per-frame VP texture slot: a guest texture uploaded for this frame's VP
  * draws (re-uploaded every frame -- gcm/cube's plasma animates in guest
@@ -486,6 +487,7 @@ typedef struct {
 static D3D12State s_d3d;
 char g_rsx_title_base[128] = "ps3recomp";
 static u32 s_dbg_last_draws = 0;
+static u32 s_shc_implicit = 0;   /* implicit first-clear of an off_ds ([SHADCLR]) */
 /* Flip anchors for the clear-boundary present policy (rsx_present_policy.h).
  * Defined here (not next to their uses) so render_frame's [FLIP1] flash
  * diagnostic can read them: s_last_clear_boundary_flip = flip count at the
@@ -1677,6 +1679,7 @@ static int init_d3d12(u32 width, u32 height)
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(
                 s_d3d.device, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.srv_heap);
+            srv_cache_reset();
             if (FAILED(hr)) D3D_LOG("[D3D12] SRV heap creation failed (0x%08lX)\n", hr);
             else {
                 s_d3d.srv_inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
@@ -3139,14 +3142,15 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
              * offset. The hash covers instruction words only, and a program's
              * code does not change between two draws of one frame, so the
              * 4 KB FNV walk runs once per program per frame instead of per
-             * draw (PERF pso 58 MB/s hashed). Direct-mapped, 64 entries; the
+             * draw (PERF pso 58 MB/s hashed). Direct-mapped, 512 entries (64 thrashed
+             * at ~120 live programs: 87 MB/frame still hashed); the
              * stamp is frame+1 so a zeroed entry never matches. FP_HASHMEMO=0
              * restores the per-draw hash. */
-            static struct { u32 off, stamp, hash; } hm[64];
+            static struct { u32 off, stamp, hash; } hm[512];
             static int hm_on = -1;
             if (hm_on < 0) { const char* e = getenv("FP_HASHMEMO"); hm_on = (e && e[0] == '0') ? 0 : 1; }
             const u32 stamp = (u32)s_d3d.frame_count + 1u;
-            const u32 hs = (off >> 4) & 63u;
+            const u32 hs = (off >> 4) & 511u;
             if (hm_on && hm[hs].stamp == stamp && hm[hs].off == off) {
                 uhash = hm[hs].hash;
             } else {
@@ -5087,6 +5091,24 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
 
 /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
  * heap slot. Used to fill per-draw t0-t3 descriptor windows. */
+/* Last descriptor written to each draw-window SRV slot (>= DRAW_SRV_BASE).
+ * Most of the ~30k CreateShaderResourceView calls a frame re-wrote identical
+ * NULL descriptors for the unbound units. An identical rewrite is skipped; the
+ * cache holds a reference on its resource, so the pointer compared cannot be a
+ * freed object's address reused by a new one. Only the draw window is cached:
+ * RT / DS / slot 0 writers go straight to the heap. */
+typedef struct { ID3D12Resource* res; DXGI_FORMAT fmt; UINT mapping; int cube; int valid; } SrvCacheEnt;
+static SrvCacheEnt s_srv_cache[SRV_HEAP_SIZE];
+static u32 s_srv_writes = 0, s_srv_skips = 0;   /* [GUEST-PROF] window */
+
+static void srv_cache_reset(void)
+{
+    /* Heap (re)created: its descriptors are gone, so the cache must be too.
+     * References are dropped without Release -- the old device may already be
+     * torn down, and a leaked reference per slot is bounded and harmless. */
+    memset(s_srv_cache, 0, sizeof s_srv_cache);
+}
+
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
                          UINT mapping, int cube)
 {
@@ -5104,6 +5126,19 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
     h.ptr += (u64)heap_slot * s_d3d.srv_inc;
+    if (heap_slot >= DRAW_SRV_BASE && heap_slot < SRV_HEAP_SIZE) {
+        SrvCacheEnt* c = &s_srv_cache[heap_slot];
+        if (c->valid && c->res == res && c->fmt == fmt && c->mapping == mapping && c->cube == cube) {
+            s_srv_skips++;
+            return;
+        }
+        s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
+        s_srv_writes++;
+        if (res) res->lpVtbl->AddRef(res);
+        if (c->valid && c->res) c->res->lpVtbl->Release(c->res);
+        c->res = res; c->fmt = fmt; c->mapping = mapping; c->cube = cube; c->valid = 1;
+        return;
+    }
     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
 }
 
@@ -5814,6 +5849,50 @@ static void render_frame(void)
                 kind < 0 ? "empty" : (kind == 0 ? "clear" : "draw"),
                 rt0, fp0, 10);
         }
+    }
+
+    /* [SHADCLR] + [BATCH]: once per executed batch, bounded (the first 12, then
+     * every 600th). SHADCLR answers the shadow question directly: how many depth
+     * clears land on the shadow zeta in this batch, how many implicit first
+     * clears have happened in the process, where the shadow-pass draws sit
+     * relative to the main pass (order), and the batch's flip gap. BATCH is the
+     * same line's dfc: flips since the previous batch. */
+    {
+        static unsigned s_shc_n = 0;
+        static unsigned s_shc_last_fc = 0;
+        extern unsigned cellGcm_flip_request_count(void);
+        const unsigned fcn = cellGcm_flip_request_count();
+        s_shc_n++;
+        if (s_shc_n <= 12 || (s_shc_n % 600) == 0) {
+            u32 zcl = 0, zcl_first = 0, zcl_zeta = 0;
+            u32 shd = 0, shd_first = 0, shd_last = 0, shd_zeta = 0;
+            u32 mn = 0, mn_first = 0, mn_last = 0;
+            for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++) {
+                const D3D12DrawRecord* r = &s_d3d.draws[i];
+                if (r->is_clear) {
+                    if ((r->clear_mask & 0x3u) && r->zeta_off) {
+                        if (!zcl) zcl_first = i;
+                        zcl++; zcl_zeta = r->zeta_off;
+                    }
+                } else if (r->is_vp && r->no_color && r->zeta_off) {
+                    if (!shd) shd_first = i;
+                    shd++; shd_last = i; shd_zeta = r->zeta_off;
+                } else if (r->is_vp && !r->no_color && r->rt_off == 0) {
+                    if (!mn) mn_first = i;
+                    mn++; mn_last = i;
+                }
+            }
+            const char* order = (!shd || !mn) ? "n/a"
+                : (shd_last < mn_first ? "shadow-before-main"
+                   : (shd_first > mn_last ? "shadow-after-main" : "interleaved"));
+            fprintf(stderr,
+                "[SHADCLR] batch#%u fc=%u dfc=%u draws=%u | depth-clears=%u (zeta=0x%X @%u) "
+                "implicit-total=%u | shadow-draws=%u (zeta=0x%X @%u..%u) | main=%u (@%u..%u) | order=%s%c",
+                s_shc_n, fcn, fcn - s_shc_last_fc, s_d3d.draw_count,
+                zcl, zcl_zeta, zcl_first, s_shc_implicit,
+                shd, shd_zeta, shd_first, shd_last, mn, mn_first, mn_last, order, 10);
+        }
+        s_shc_last_fc = fcn;
     }
 
     double _rf0 = perf_on() ? perf_now() : 0.0;
@@ -6734,7 +6813,7 @@ static void render_frame(void)
                         if (!s_d3d.off_ds[wantz].cleared) {
                             s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(s_d3d.cmd_list, cur_dsv,
                                 D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, NULL);
-                            s_d3d.off_ds[wantz].cleared = 1;
+                            s_d3d.off_ds[wantz].cleared = 1; s_shc_implicit++;
                             s_d3d.off_ds[wantz].gen++;
                         }
                     } else if (!force_rebind) {
@@ -7099,6 +7178,9 @@ static void render_frame(void)
                     g_gp_frames / win, 1000.0 * g_gp_vtx / nfr, 100.0 * g_gp_vtx / win,
                     1000.0 * g_gp_rf / nfr, 100.0 * g_gp_rf / win,
                     1000.0 * rest / nfr, 100.0 * rest / win, 10);
+            fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
+                    (double)s_srv_writes / nfr, (double)s_srv_skips / nfr, 10);
+            s_srv_writes = s_srv_skips = 0;
             g_gp_vtx = g_gp_rf = 0.0; g_gp_frames = 0; g_gp_t0 = now;
         }
         if (++s_n % 20 == 0) {
@@ -8224,6 +8306,11 @@ static void vp_attrs_dbg(const rsx_state* state)
                   ai, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], nfin, nnan, 10); } } }
 }
 
+/* [GUEST-PROF] vertex expansion, measured where every upload_* is dispatched
+ * (record time, guest thread). Covers all primitive paths, indexed and not. */
+static double gp_now(void) { return perf_on() ? perf_now() : 0.0; }
+static void gp_vtx_add(double t0) { if (t0 > 0.0) g_gp_vtx += perf_now() - t0; }
+
 static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
 {
     extern uint8_t* vm_base;
@@ -8275,7 +8362,7 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     { double _tv = perf_on() ? perf_now() : 0.0;
       for (u32 k = 0; k < count; k++)
           read_vp_vertex(state, first + k, &out[k*16]);
-      if (perf_on()) { { double _dv = perf_now() - _tv; s_perf_vtx += _dv; g_gp_vtx += _dv; } s_perf_nverts += count; } }
+      if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
     /* IDXDBG=<hex shader_program>: vertex range for that program's draws. */
     { static const char* ie = (const char*)1; static u32 iw = 0;
       if (ie == (const char*)1) { ie = getenv("IDXDBG");
@@ -8599,7 +8686,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         }
         ib[k] = s_ix_slot[ix];
     }
-    if (perf_on()) { { double _dv = perf_now() - _tv; s_perf_vtx += _dv; g_gp_vtx += _dv; } s_perf_nverts += count; } }
+    if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
     s_d3d.vp_vb_offset += (n - s_ix_nverts) * VP_VERT_STRIDE;
     s_ix_nverts = n;
     s_d3d.vp_ib_offset += count;
@@ -8643,7 +8730,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
           count = kept;
           rst_cut_log(RSX_PRIMITIVE_TRIANGLES, first, in_count, cuts);
       }
-      if (perf_on()) { { double _dv = perf_now() - _tv; s_perf_vtx += _dv; g_gp_vtx += _dv; } s_perf_nverts += count; } }
+      if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
     /* IDXDBG=<hex shader_program>: index range for that program's draws. An
      * index past the vertex array reads unmapped guest memory as zero, which
      * shows up as a spike triangle with a zero texcoord, not as a missing draw. */
@@ -8949,7 +9036,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
          * off-screen. Untextured VP draws now render via the colour PSO. */
         if (s_d3d.vp_vb_mapped && s_d3d.vp_root_sig) {
             u32 rec = s_d3d.vp_vb_offset;
+            double _gvt = gp_now();
             u32 emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
+            gp_vtx_add(_gvt);
             if (emitted && s_d3d.draw_count < MAX_DRAWS) {
                 D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
                 dr->vb_byte_offset = rec;
@@ -9060,9 +9149,11 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
         s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16) {
         u32 rec = s_d3d.vp_vb_offset;
+        double _gvt = gp_now();
         u32 emitted = (primitive == RSX_PRIMITIVE_TRIANGLES)
             ? upload_tris_vp(s_d3d.current_rsx_state, first, count)
             : upload_strip_vp(s_d3d.current_rsx_state, first, count, primitive == RSX_PRIMITIVE_TRIANGLE_FAN);
+        gp_vtx_add(_gvt);
         /* RSX splits one primitive stream across several DRAW_ARRAYS entries
          * inside a single BEGIN/END (each carries at most 256 vertices), and the
          * hardware concatenates them before assembling primitives. Recording a
@@ -9223,6 +9314,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     u32 emitted = 0;
     u32 rec = s_d3d.vp_vb_offset;
     const long long vs_t0 = vs_begin_indexed(s_d3d.current_rsx_state, primitive, first, count);
+    const double _gvt = gp_now();
     int ix_used = 0, ix_cont = 0;
     const u32 ib0 = s_d3d.vp_ib_offset;
     if (primitive == RSX_PRIMITIVE_TRIANGLES && ix_on()) {
@@ -9241,6 +9333,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
             printf("[D3D12] draw_indexed: skipping prim=%u (not wired)\n", primitive);
         return;
     }
+    gp_vtx_add(_gvt);
     vs_end(vs_t0, emitted);
     if (ix_used && ix_cont) {          /* a batch of the previous record's run */
         D3D12DrawRecord* pv = &s_d3d.draws[s_d3d.draw_count - 1];
