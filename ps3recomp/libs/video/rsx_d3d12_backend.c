@@ -6828,7 +6828,13 @@ static void render_frame(void)
                          * reflections) scales proportionally and keeps its
                          * place. Offscreen targets keep guest pixels: their
                          * surfaces ARE the guest's size. */
-                        if (cur_rt < 0) {
+                        /* Display only: !cur_nc. A depth-only pass (u7's shadow
+                         * map, cur_nc=1) has cur_rt<0 too, but its target is the
+                         * zeta surface at its own size, and its guest viewport is
+                         * already in that surface's pixels. Scaling it by the
+                         * display clip sent the 1024x1024 quadrants to x~1638 /
+                         * y~0..2912 -- off the 2048 map, so casters never landed. */
+                        if (cur_rt < 0 && !cur_nc) {
                             const rsx_state* gst = s_d3d.current_rsx_state;
                             float gw = (gst && gst->surface_clip_w)
                                     ? (float)gst->surface_clip_w : tw;
@@ -6848,6 +6854,29 @@ static void render_frame(void)
                                       (LONG)(dvp.TopLeftY + dvp.Height)};
                     dvp_x = dvp.TopLeftX; dvp_y = dvp.TopLeftY;
                     dvp_w = dvp.Width;    dvp_h = dvp.Height;
+                    /* [SHADPASS] once per process: the first depth-only pass
+                     * (rt=0 / cmask=0 into a zeta surface). Proves the shadow map
+                     * is populated: the depth-only draw count this frame, the
+                     * surface and its size, the viewport the draw really got,
+                     * and the polygon offset it rasterised with (units = the
+                     * integer DepthBias, slope = SlopeScaledDepthBias). */
+                    if (cur_nc && cur_z >= 0) {
+                        static int _shp_done = 0;
+                        if (!_shp_done) {
+                            _shp_done = 1;
+                            u32 _nd = 0;
+                            for (u32 _k = 0; _k < s_d3d.draw_count && _k < MAX_DRAWS; _k++)
+                                if (s_d3d.draws[_k].is_vp && s_d3d.draws[_k].no_color) _nd++;
+                            float _sf = 0.0f, _sb = 0.0f;
+                            { u32 _fw = dr->po_factor, _bw = dr->po_bias;
+                              memcpy(&_sf, &_fw, sizeof _sf); memcpy(&_sb, &_bw, sizeof _sb); }
+                            fprintf(stderr, "[SHADPASS] zeta=0x%X draws=%u w=%u h=%u vp=%.0f,%.0f,%.0f,%.0f bias=%d slope=%g\n",
+                                    dr->zeta_off, (unsigned)_nd,
+                                    (unsigned)s_d3d.off_ds[cur_z].w, (unsigned)s_d3d.off_ds[cur_z].h,
+                                    dvp_x, dvp_y, dvp_w, dvp_h,
+                                    (int)_sb, (double)_sf);
+                        }
+                    }
                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
                 }
