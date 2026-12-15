@@ -3127,13 +3127,16 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * so hashing them made the pipeline key move every draw. */
     u32 uhash;
     {
-        u32 usz = rsx_fp_program_size(vm_base + off, 4096);
-        if (usz == 0) usz = 64;
-        s_perf_pso_hashbytes += (int)usz;
         static int consts_inline = -1;
         if (consts_inline < 0) { const char* e = getenv("FP_CONSTBUF");
                                  consts_inline = (e && e[0] == '0') ? 1 : 0; }
+        /* [PERF] "KB hashed" counts bytes that actually go through a hash. It
+         * used to be added before the memo check, so every memo HIT counted its
+         * full program again -- the 110 MB reading was requested bytes. */
         if (consts_inline) {
+            u32 usz = rsx_fp_program_size(vm_base + off, 4096);
+            if (usz == 0) usz = 64;
+            s_perf_pso_hashbytes += (int)usz;
             uhash = 2166136261u;
             const u8* up = vm_base + off;
             for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
@@ -3142,10 +3145,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
              * offset. The hash covers instruction words only, and a program's
              * code does not change between two draws of one frame, so the
              * 4 KB FNV walk runs once per program per frame instead of per
-             * draw (PERF pso 58 MB/s hashed). Direct-mapped, 512 entries (64 thrashed
-             * at ~120 live programs: 87 MB/frame still hashed); the
-             * stamp is frame+1 so a zeroed entry never matches. FP_HASHMEMO=0
-             * restores the per-draw hash. */
+             * draw. Direct-mapped, 512 entries. FP_HASHMEMO=0 restores the
+             * per-draw hash. */
             static struct { u32 off, stamp, hash; } hm[512];
             static int hm_on = -1;
             if (hm_on < 0) { const char* e = getenv("FP_HASHMEMO"); hm_on = (e && e[0] == '0') ? 0 : 1; }
@@ -3154,6 +3155,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             if (hm_on && hm[hs].stamp == stamp && hm[hs].off == off) {
                 uhash = hm[hs].hash;
             } else {
+                u32 usz = rsx_fp_program_size(vm_base + off, 4096);
+                if (usz == 0) usz = 64;
+                s_perf_pso_hashbytes += (int)usz;
                 uhash = rsx_fp_code_hash(vm_base + off, 4096);
                 if (hm_on) { hm[hs].off = off; hm[hs].stamp = stamp; hm[hs].hash = uhash; }
             }
@@ -8106,15 +8110,27 @@ static void vs_arrays(const rsx_state* st, u32 prim, u32 count)
 
 static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
+    extern uint8_t* vm_base;
     if (s_vs_on > 0) s_vs.conv++;
+    /* Built in a local and copied out once: out16 is write-combined upload
+     * memory (vp_vb), where sixteen separate 4-byte stores are sixteen partial
+     * bursts. A disabled attribute is the constant register -- the same three
+     * conditions as rsx_fetch_attrib's early return -- so it is copied here
+     * without the call. */
+    VPSlot tmp[16];
     for (int i = 0; i < 16; i++) {
-        rsx_fetch_attrib(state, i, vi, out16[i].v);
-        if (i == 0) {
-            const rsx_vertex_attrib* a = &state->vertex_attribs[0];
-            u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
-            rsx_vtx_pos_dbg(state, out16[0].v, n);
-        }
+        const rsx_vertex_attrib* a = &state->vertex_attribs[i];
+        if (!a->enabled || a->stride == 0 || !vm_base)
+            memcpy(tmp[i].v, state->vertex_data4f[i], sizeof(tmp[i].v));
+        else
+            rsx_fetch_attrib(state, i, vi, tmp[i].v);
     }
+    {
+        const rsx_vertex_attrib* a = &state->vertex_attribs[0];
+        u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
+        rsx_vtx_pos_dbg(state, tmp[0].v, n);
+    }
+    memcpy(out16, tmp, sizeof(tmp));
 }
 
 /* Per-draw vertex cache for the paths that expand one guest vertex into
@@ -8943,6 +8959,52 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
     return count;
 }
 
+/* Set by upload_strip_vp_indexed: 1 when the batch went out as an indexed
+ * run (vp_ib), 0 when it took the unindexed expansion. */
+static int s_strip_ix_ok;
+
+/* Indexed strip/fan emit over the corners already in s_rst_out: each distinct
+ * guest vertex is converted ONCE into vp_vb and every corner becomes a 32-bit
+ * index into vp_ib -- the same dedup as upload_tris_vp_ix. The unindexed
+ * expansion wrote 256 bytes per corner, about 3-6 per shared vertex. Returns 0
+ * with nothing written when the batch does not fit the indexed form (index out
+ * of the stamp table, vp_ib full, no corners); the caller then expands. A strip
+ * run never continues into a later batch, so s_ix_run_valid stays 0. */
+static int strip_ix_emit(const rsx_state* state, u32 ncorners)
+{
+    if (!ncorners || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped) return 0;
+    if (s_d3d.vp_ib_offset + ncorners > VP_MAX_INDICES) return 0;
+    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    if (ncorners > maxv) return 0;   /* unique count <= corners <= maxv */
+    for (u32 k = 0; k < ncorners; k++)
+        if (s_rst_out[k] >= (1u << 20)) return 0;
+    if (!s_ix_stamp) {
+        s_ix_stamp = (u32*)calloc(1u << 20, sizeof(u32));
+        s_ix_slot  = (u32*)malloc((1u << 20) * sizeof(u32));
+        if (!s_ix_stamp || !s_ix_slot) return 0;
+    }
+    if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
+    s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
+    VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE);
+    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
+    u32 n = 0;
+    for (u32 k = 0; k < ncorners; k++) {
+        const u32 ix = s_rst_out[k];
+        if (s_ix_stamp[ix] != s_ix_gen) {
+            s_ix_stamp[ix] = s_ix_gen;
+            s_ix_slot[ix] = n;
+            read_vp_vertex(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
+            n++;
+        }
+        ib[k] = s_ix_slot[ix];
+    }
+    s_ix_nverts = n;
+    s_d3d.vp_vb_offset += n * VP_VERT_STRIDE;
+    s_d3d.vp_ib_offset += ncorners;
+    s_ix_run_valid = 0;
+    return 1;
+}
+
 /* Indexed TRIANGLE_STRIP / TRIANGLE_FAN, expanded CPU-side into a triangle
  * list (the whole VP path draws lists). DeferredShading's spline tube meshes
  * -- the octopus tentacles -- are indexed strips. Odd strip triangles swap
@@ -8952,6 +9014,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
 static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count, int fan)
 {
     extern uint8_t* vm_base;
+    s_strip_ix_ok = 0;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     if (!count || count > MAX_VERTICES) return 0;
@@ -8992,14 +9055,6 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
                                           state->restart_index, fan,
                                           &run, s_rst_out, (maxv / 3) * 3);
     s_rst_last_carry = carry;
-    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
-    u32 o = 0;
-    vc_begin_draw();
-    for (u32 k = 0; k < ncorners; k++) {
-        read_vp_vertex_cached(state, s_rst_out[k], &out[o*16]);
-        o++;
-    }
     if (cuts)
         rst_cut_log(fan ? RSX_PRIMITIVE_TRIANGLE_FAN : RSX_PRIMITIVE_TRIANGLE_STRIP,
                     first, count, cuts);
@@ -9013,6 +9068,18 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     cont.idx_off = state->index_array_offset;
     cont.idx_dma = state->index_array_dma;
     cont.run = run;
+
+    /* Indexed form first (vp_ib); otherwise the unindexed expansion below. */
+    if (strip_ix_emit(state, ncorners)) { s_strip_ix_ok = 1; return ncorners; }
+
+    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
+        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+    u32 o = 0;
+    vc_begin_draw();
+    for (u32 k = 0; k < ncorners; k++) {
+        read_vp_vertex_cached(state, s_rst_out[k], &out[o*16]);
+        o++;
+    }
     s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
     return o;
 }
@@ -9343,8 +9410,14 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     if (ix_used) { /* the indexed run took it */ }
     else if (primitive == RSX_PRIMITIVE_QUADS)        emitted = upload_quads_vp_indexed(s_d3d.current_rsx_state, first, count);
     else if (primitive == RSX_PRIMITIVE_TRIANGLES)    emitted = upload_tris_vp_indexed(s_d3d.current_rsx_state, first, count);
-    else if (primitive == RSX_PRIMITIVE_TRIANGLE_STRIP) emitted = upload_strip_vp_indexed(s_d3d.current_rsx_state, first, count, 0);
-    else if (primitive == RSX_PRIMITIVE_TRIANGLE_FAN)   emitted = upload_strip_vp_indexed(s_d3d.current_rsx_state, first, count, 1);
+    else if (primitive == RSX_PRIMITIVE_TRIANGLE_STRIP) {
+        emitted = upload_strip_vp_indexed(s_d3d.current_rsx_state, first, count, 0);
+        ix_used = s_strip_ix_ok;
+    }
+    else if (primitive == RSX_PRIMITIVE_TRIANGLE_FAN) {
+        emitted = upload_strip_vp_indexed(s_d3d.current_rsx_state, first, count, 1);
+        ix_used = s_strip_ix_ok;
+    }
     else {
         static int _skip = 0;
         if (PS3_LOG_FIRST(_skip, 3))
