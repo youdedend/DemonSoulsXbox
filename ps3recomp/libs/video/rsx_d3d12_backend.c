@@ -68,11 +68,11 @@
                                  * ~1.2 GiB -> ~1.5 GiB, under the 2 GiB
                                  * budget. [VBPEAK] reports the high-water. */
 #define VP_MAX_INDICES  (1u << 21)  /* per-frame index buffer of indexed VP draws, x2 parity */
-#define MAX_DRAWS         2048  /* per-frame draw records. Sized from the
-                                 * measured worst case (~1841, FRAME_BUDGET);
-                                 * the per-draw constant buffer is
-                                 * VP_CB_STRIDE * MAX_DRAWS * 2 bytes, so 16384
-                                 * asked for a 264 MB upload allocation. */
+#define MAX_DRAWS         4096  /* per-frame draw records. Raised from 2048: the
+                                 * [SHADCLR] batch in ea10bca reported draws=2048
+                                 * (cap hit, records dropped). Cost at 4096: vp_cb
+                                 * +34.6 MB, vp_fpcb +9.4 MB, SRV heap and srv_cache
+                                 * ~+1 MB each. 16384 asked for a 264 MB upload. */
 /* Per-draw VP constant-buffer slot: vp_c[512] + posscale + posoffset
  * (514 vec4 = 8224 B) rounded up to D3D12's 256-byte CBV alignment.
  * Constants are snapshotted at RECORD time -- wave's passes each set their
@@ -7738,6 +7738,24 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
 {
     (void)ud;
     if (s_d3d.draw_count >= MAX_DRAWS) maxdraws_warn();   /* frame drops from here */
+    /* [CLRDBG]: which branch each guest clear takes. Bounded: one line per
+     * distinct (mask, rt?, color_target, zeta) combination, first 48 only. */
+    { static unsigned nlog = 0, seen_k[64]; static unsigned ns = 0;
+      const rsx_state* cst = s_d3d.current_rsx_state;
+      unsigned ct = cst ? cst->color_target : 0xFFFFu;
+      unsigned zo = cst ? cst->surface_zeta_offset : 0;
+      u32 pw = 0, ph = 0, pm[3] = {0, 0, 0};
+      u32 prt = current_rt_off(&pw, &ph, pm);
+      unsigned key = (flags & 0xFFu) | ((ct & 0xFFu) << 8) | ((zo != 0) << 16)
+                   | ((prt != 0) << 17);
+      unsigned k = 0; while (k < ns && seen_k[k] != key) k++;
+      if (k == ns && ns < 64) {
+          seen_k[ns++] = key;
+          if (nlog++ < 48)
+              fprintf(stderr, "[CLRDBG] mask=0x%X color_target=0x%X zeta=0x%X rt_off=0x%X "
+                      "draws=%u branch=%s%c", flags, ct, zo, prt, s_d3d.draw_count,
+                      (prt != 0 || !(flags & 0xF0u)) ? "record" : "display", 10);
+      } }
 
     /* Convert RSX ARGB u32 to float[4] RGBA */
     float cc[4];
