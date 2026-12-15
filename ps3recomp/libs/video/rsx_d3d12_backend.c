@@ -526,6 +526,22 @@ static void mark_flip_presented(void)
  *    flips, so menus and loading screens keep presenting. fc==0 (a title
  *    that never flips, or before the first flip) keeps the old behaviour. */
 #define FLIP_SMALL_STREAK 4
+/* FLIP_SMALL_STREAK_N=<n> overrides the streak for device A/B (cadence vs the
+ * white-flash guard) without a rebuild. Unset or invalid keeps the default. */
+static unsigned flip_small_streak_n(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("FLIP_SMALL_STREAK_N");
+        int n = e ? atoi(e) : 0;
+        v = (n >= 1 && n <= 16) ? n : FLIP_SMALL_STREAK;
+    }
+    return (unsigned)v;
+}
+static unsigned s_flip_holds = 0;     /* [GUEST-PROF]: small-batch holds this window */
+/* VP_INMASK audit counters (reset per [GUEST-PROF] window): calls, memo hits,
+ * analyses run (memo miss), analyses that came back inexact. */
+static u32 s_vim_calls = 0, s_vim_hit = 0, s_vim_analyze = 0, s_vim_inexact = 0;
 static unsigned s_small_streak = 0;   /* consecutive flips with a small batch */
 static unsigned s_small_last_fc = 0;  /* flip id the streak last counted */
 static int flip_batch_ready(void)
@@ -556,8 +572,10 @@ static int flip_batch_ready(void)
             s_small_last_fc = fc;
             s_small_streak++;
         }
-        if (s_small_streak < FLIP_SMALL_STREAK)
+        if (s_small_streak < flip_small_streak_n()) {
+            s_flip_holds++;
             return 0;                   /* keep accumulating */
+        }
         s_frame_draws_max = s_d3d.draw_count;   /* frames are small now */
     }
     s_small_streak = 0;
@@ -7190,6 +7208,9 @@ static void render_frame(void)
                     1000.0 * rest / nfr, 100.0 * rest / win, 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
                     (double)s_srv_writes / nfr, (double)s_srv_skips / nfr, 10);
+            fprintf(stderr, "[GUEST-PROF] VP_INMASK calls %u hit %u analyze %u inexact %u | flip holds %u per %.1f frames%c",
+                    s_vim_calls, s_vim_hit, s_vim_analyze, s_vim_inexact, s_flip_holds, nfr, 10);
+            s_vim_calls = s_vim_hit = s_vim_analyze = s_vim_inexact = 0; s_flip_holds = 0;
             s_srv_writes = s_srv_skips = 0;
             g_gp_vtx = g_gp_rf = 0.0; g_gp_frames = 0; g_gp_t0 = now;
         }
@@ -8135,10 +8156,15 @@ static u32 vp_input_mask(const rsx_state* st)
     if (on < 0) { const char* e = getenv("VP_INMASK"); on = !(e && e[0] == '0'); }
     if (!on || !st || st->vp_ucode_bytes < 16 || st->vp_ucode_bytes > sizeof(cu))
         return 0xFFFFu;
-    if (cvalid && cb == st->vp_ucode_bytes && memcmp(cu, st->vp_ucode, cb) == 0)
+    s_vim_calls++;
+    if (cvalid && cb == st->vp_ucode_bytes && memcmp(cu, st->vp_ucode, cb) == 0) {
+        s_vim_hit++;
         return cmask;
+    }
+    s_vim_analyze++;
     rsx_vp_input_analysis a = {0xFFFFu, 0};
     const int ni = rsx_vp_analyze_inputs(st->vp_ucode, st->vp_ucode_bytes, &a);
+    if (ni <= 0 || !a.exact) s_vim_inexact++;
     cmask = (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
     memcpy(cu, st->vp_ucode, st->vp_ucode_bytes);
     cb = st->vp_ucode_bytes;
