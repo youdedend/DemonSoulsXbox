@@ -59,8 +59,14 @@
  * -----------------------------------------------------------------------*/
 
 #define FRAME_COUNT         2   /* double buffering */
-#define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
-                                 * ~7.5k verts/frame; leave generous headroom) */
+#define MAX_VERTICES   1048576  /* per-frame vertex buffer. The Tutorial's
+                                 * foliage filled the old 393,216 ([VBFULL]
+                                 * wanted 6 verts, room 0 -- grass/vines/tail
+                                 * dropped at some camera angles). x2 parity at
+                                 * 256 B/vert = 512 MB vp_vb (+36 MB legacy vb,
+                                 * +5 MB strip arrays): Series S commit
+                                 * ~1.2 GiB -> ~1.5 GiB, under the 2 GiB
+                                 * budget. [VBPEAK] reports the high-water. */
 #define VP_MAX_INDICES  (1u << 21)  /* per-frame index buffer of indexed VP draws, x2 parity */
 #define MAX_DRAWS         2048  /* per-frame draw records. Sized from the
                                  * measured worst case (~1841, FRAME_BUDGET);
@@ -469,6 +475,57 @@ static u32 s_dbg_last_draws = 0;
  * present most recently considered already rendered. */
 static unsigned s_last_clear_boundary_flip = 0;
 static unsigned s_last_clear_presented_flip = 0;
+
+/* Flip-present coordination across ALL THREE present paths (d3d12_present at
+ * the flip, the display-clear boundary in d3d12_clear, and
+ * rsx_d3d12_backend_present from the main loop): [FLIP1] showed last_b=0 /
+ * last_p=0 on every event -- neither anchor was ever written by the flip or
+ * submit paths, so nothing stopped the same guest flip reaching the
+ * swapchain twice, and a post-flip tail batch (1-2 records) presented as its
+ * own frame = the draws:1 flash. */
+static u32 s_frame_draws_max = 0;     /* running max batch size (typical frame) */
+static u32 s_any_presents = 0;        /* lifetime presents from every path */
+static int s_seen_content = 0;        /* a batch with records has rendered */
+
+static void mark_flip_presented(void)
+{
+    extern unsigned cellGcm_flip_request_count(void);
+    const unsigned fc = cellGcm_flip_request_count();
+    s_last_clear_boundary_flip = fc;
+    s_last_clear_presented_flip = fc;
+    s_any_presents++;
+}
+
+/* May the accumulated batch go to the swapchain now?
+ *  - the same guest flip never twice (the post-flip tail batch),
+ *  - an empty batch never after content (flip/drain race wipes a frame),
+ *  - a batch far below the title's typical frame size at a fresh flip is an
+ *    incomplete mid-frame slice (an offscreen clear plus the first display
+ *    draw, or a lone tail record) -- keep accumulating; s_frame_draws_max
+ *    adopts the new size once the title's frames STAY small across two
+ *    flips, so menus and loading screens keep presenting. fc==0 (a title
+ *    that never flips, or before the first flip) keeps the old behaviour. */
+static int flip_batch_ready(void)
+{
+    extern unsigned cellGcm_flip_request_count(void);
+    const unsigned fc = cellGcm_flip_request_count();
+    if (s_d3d.draw_count > s_frame_draws_max)
+        s_frame_draws_max = s_d3d.draw_count;
+    if (s_d3d.draw_count > 0)
+        s_seen_content = 1;
+    if (fc != 0 && s_any_presents && s_last_clear_presented_flip == fc)
+        return 0;                       /* this flip is already on screen */
+    if (s_d3d.draw_count == 0)
+        return !s_seen_content;         /* boot/idle empty OK; never re-present */
+    if (fc == 0)
+        return 1;
+    if (s_frame_draws_max > 16 && s_d3d.draw_count < s_frame_draws_max / 4) {
+        if (fc - s_last_clear_presented_flip < 2u)
+            return 0;                   /* intermediate: keep accumulating */
+        s_frame_draws_max = s_d3d.draw_count;   /* frames are small now */
+    }
+    return 1;
+}
 static u64 s_req_verts = 0, s_req_draws = 0, s_drop_draws = 0;
 /* Raw bind offset of the duck's texture, identified by CONTENT (duck.tga is
  * overwhelmingly yellow, avg 243,191,23). VRAM offsets move between runs, so a
@@ -633,6 +690,22 @@ static void vbfull_warn(unsigned want, unsigned room)
     if (n <= 4)
         fprintf(stderr, "[VBFULL] vertex buffer full: dropped tail (event %u, wanted %u verts, room %u)%c",
                 n, want, room, 10);
+}
+
+/* Per-frame vp_vb high-water, sampled right before the offset resets. One
+ * line each time the peak crosses a new 100k-vert bucket: [VBFULL] prints
+ * only its first four events, so a Tutorial frame that merely FILLS the
+ * (now larger) buffer without dropping still shows its true demand here. */
+static void vb_peak_sample(void)
+{
+    static u32 peak = 0;
+    const u32 used = (u32)(s_d3d.vp_vb_offset / 256u);   /* VP_VERT_STRIDE */
+    if (used <= peak) return;
+    const u32 ob = peak / 100000u, nb = used / 100000u;
+    peak = used;
+    if (nb > ob)
+        fprintf(stderr, "[VBPEAK] %u verts used this frame (bucket %uk, cap %u)%c",
+                used, nb * 100u, (unsigned)MAX_VERTICES, 10);
 }
 static int s_env_noalphatest = -1, s_env_vp_nofixproj = -1, s_env_vp_fixproj = -1,
            s_env_vp_attrs = -1, s_env_vtx_dump = -1, s_env_movie_bind = -1;
@@ -5557,12 +5630,13 @@ static void render_frame(void)
      * records is the signature both dual-presenter paths leave -- the clear
      * boundary presenting mid-frame, or a display batch of one (HUD) presented
      * right after a clear present. Log the first 60 events always (counting
-     * repeats); after 60, only while FLIPDBG=1. rec0 = the frame's first record
-     * (kind/rt/fp) tells WHICH of the two presented. */
+     * repeats), then every 100th so the stream survives into gameplay; all
+     * events with FLIPDBG=1. rec0 = the frame's first record (kind/rt/fp)
+     * tells WHICH of the two presented. */
     if (s_d3d.draw_count <= 2) {
         static unsigned s_flip1_n = 0;
         s_flip1_n++;
-        if (s_flip1_n <= 60 || getenv("FLIPDBG")) {
+        if (s_flip1_n <= 60 || (s_flip1_n % 100) == 0 || getenv("FLIPDBG")) {
             extern unsigned cellGcm_flip_request_count(void);
             u32 disp = 0, fp0 = 0, rt0 = 0; int kind = -1;
             for (u32 i = 0; i < s_d3d.draw_count && i < MAX_DRAWS; i++) {
@@ -6070,15 +6144,26 @@ static void render_frame(void)
                 int rt = off_rt_find(dr->tex[_u].raw);
                 if (rt >= 0) {
                     dr->tex_rt[_u] = rt;
+                    /* The HDR luminance chain samples its live R32_FLOAT /
+                     * RGBA32_FLOAT targets here (barrier: the per-draw
+                     * tex_rt loop moves them to PS_RESOURCE). The new float
+                     * formats honour the sampler's RSX component remap
+                     * (identity by default -> .xxxx reads the float channel);
+                     * every existing format keeps the default mapping it has
+                     * always rendered with. */
+                    const u32 _rbf = dr->tex[_u].fmt & 0x9F;
                     srv_write(wslot, s_d3d.off_rt[rt].res, (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi,
-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                              (_rbf == 0x9C || _rbf == 0x9B)
+                                  ? rsx_remap_to_d3d(dr->tex[_u].ctrl1, _rbf)
+                                  : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                     continue;
                 }
                 u32 _bf = dr->tex[_u].fmt & 0x9F;
                 if (dr->tex[_u].off &&
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
                      (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9E ||
-                     _bf == 0x9A || _bf == 0x90)) {
+                     _bf == 0x9A || _bf == 0x90 ||
+                     _bf == 0x9C || _bf == 0x9B)) {
                     double _tt = perf_on() ? perf_now() : 0.0;
                     int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
@@ -6099,6 +6184,8 @@ static void render_frame(void)
                             (_bf == 0x88) ? DXGI_FORMAT_BC3_UNORM :
                             (_bf == 0x9A) ? DXGI_FORMAT_R16G16B16A16_FLOAT :
                             (_bf == 0x90) ? DXGI_FORMAT_R32_FLOAT :
+                            (_bf == 0x9C) ? DXGI_FORMAT_R32_FLOAT :
+                            (_bf == 0x9B) ? DXGI_FORMAT_R32G32B32A32_FLOAT :
                                             DXGI_FORMAT_R8_UNORM;
                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
                                   (_bf == 0x81) ? 0x1000
@@ -6862,6 +6949,7 @@ static void render_frame(void)
         s_lock_sx = s_lock_sy = 0.0; s_lock_n = 0;
     }
     s_dbg_last_draws = s_d3d.draw_count;
+    vb_peak_sample();
     s_d3d.vb_offset  = 0; /* reset for next frame */
     s_d3d.vp_vb_offset = 0;
     s_d3d.vp_ib_offset = 0;
@@ -7345,8 +7433,13 @@ static void d3d12_present(void* ud, u32 buffer_id)
             break;
         }
 
-    if (s_d3d.initialized && flip_has_display)
+    if (s_d3d.initialized && flip_has_display && flip_batch_ready()) {
         render_frame();
+        /* A full run resets draw_count; a device-lost early return leaves the
+         * batch pending, so only then is this flip actually on screen. */
+        if (s_d3d.draw_count == 0)
+            mark_flip_presented();
+    }
 
     /* FPS tracking */
     ULONGLONG now = GetTickCount64();
@@ -7431,38 +7524,20 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
      * per frame (wave/cellmark/gcmcube) are unaffected -- their single
      * display clear still follows their single flip. Fall back to the old
      * clear-only heuristic for titles that never flip (fc stays 0). */
-    static u32 s_frame_draws_max = 0;   /* running max frame size (typical full frame) */
-    if (s_d3d.draw_count > s_frame_draws_max) s_frame_draws_max = s_d3d.draw_count;
-    {
-        extern unsigned cellGcm_flip_request_count(void);
-        unsigned fc = cellGcm_flip_request_count();
-        if (fc != 0) {
-            if (fc == s_last_clear_boundary_flip)
-                return;   /* no flip since last present -> not a real boundary */
-            /* A double-buffered title issues several display clears per flip
-             * (DeferredShading: clear back-buffer, HUD pass, ...). They can
-             * arrive in either order, so a small batch here may be an
-             * intermediate that precedes the full frame's clear. Don't present
-             * (or consume the flip) until the batch is a substantial fraction
-             * of a full frame -- keep accumulating so the complete frame lands
-             * in one present. Gauged against the running MAX frame size (not
-             * the last, which a leaked tiny batch would poison), so it
-             * self-scales per title with no fixed threshold. */
-            if (s_frame_draws_max > 16 && s_d3d.draw_count < s_frame_draws_max / 4) {
-                /* A second flip with the batch still small, though, is not an
-                 * intermediate: the title's frames have become small. God of
-                 * War HD plays a movie inside the game as one quad a frame
-                 * after hundreds of draws of game, and holding those back until
-                 * a quarter of the game's size had piled up presented one frame
-                 * every four seconds or so while the movie's sound played on.
-                 * Take the new size as the title's frame size. */
-                if (fc - s_last_clear_boundary_flip < 2u)
-                    return;   /* intermediate: keep accumulating, flip stays pending */
-                s_frame_draws_max = s_d3d.draw_count;
-            }
-            s_last_clear_boundary_flip = fc;
-        }
-    }
+    { extern unsigned cellGcm_flip_request_count(void);
+      unsigned fc = cellGcm_flip_request_count();
+      /* One rule set for every present path (flip_batch_ready, defined with
+       * the flip anchors): never send the same guest flip to the swapchain
+       * twice, never present an incomplete mid-frame slice, and let
+       * s_frame_draws_max adopt a title whose frames stay small across two
+       * flips -- the God of War movie rule this block used to carry alone,
+       * now shared with d3d12_present and rsx_d3d12_backend_present, which
+       * [FLIP1] showed never updating the anchors (last_b=0 / last_p=0 on
+       * every event). */
+      if (!flip_batch_ready())
+          return;
+      if (fc != 0)
+          s_last_clear_boundary_flip = fc; }
 
     /* RSX_ACCUM_FRAME=1: never present at a clear boundary, so every draw in a
      * guest frame accumulates into one image. A title that clears several times
@@ -7478,11 +7553,13 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
                    s_d3d.draw_count);
         render_frame();
         s_clear_presents++;
-        s_last_clear_presented_flip = s_last_clear_boundary_flip;
+        if (s_d3d.draw_count == 0)
+            mark_flip_presented();   /* full run consumed the batch */
     }
     s_dbg_clears_since_present++;
     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++) s_d3d.draws[_i].indexed = 0;
     s_ix_run_valid = 0;
+    vb_peak_sample();
     s_d3d.draw_count   = 0;
     s_d3d.vb_offset    = 0;
     s_d3d.vp_vb_offset = 0;
@@ -9130,7 +9207,9 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                            * (u11..u14 world irradiance cubemaps; the layout
                            * module already classifies 0x9E with 0x85 and forces
                            * alpha to 0xFF in rsx_texture_decode) */ ||
-         base_fmt == 0x90 && tex_depth_on())) /* TEX_DEPTH=1 u7 follow-up */ {
+         base_fmt == 0x90 && tex_depth_on() ||  /* TEX_DEPTH=1 u7 follow-up */
+         base_fmt == 0x9C || base_fmt == 0x9B))  /* X32_FLOAT / W32Z32Y32X32:
+                                                  * HDR luminance chain targets */ {
         /* TEX_RESOLVE_AUTO=1: resolve through the page tables (local-page map
          * then IO table) instead of trusting the format's location bits. A
          * texture the guest built in main memory but tagged local resolves to
@@ -9555,7 +9634,7 @@ void rsx_d3d12_backend_present(void)
     {
         extern unsigned cellGcm_flip_request_count(void);
         if (rsx_present_flip_already_rendered(
-                s_clear_presents, s_last_clear_presented_flip,
+                s_any_presents, s_last_clear_presented_flip,
                 cellGcm_flip_request_count()))
             return;
     }
@@ -9565,7 +9644,6 @@ void rsx_d3d12_backend_present(void)
      * Empty batches present only until the first real frame -- after that an
      * empty present is a flip/drain race and wipes the screen for a frame
      * (wave: black flashes and layout flicker between frames). */
-    static int s_seen_content = 0;
     int has_display = (s_d3d.draw_count == 0 && !s_seen_content);
     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++)
         if (!s_d3d.draws[_i].is_clear && s_d3d.draws[_i].rt_off == 0) {
@@ -9628,9 +9706,13 @@ void rsx_d3d12_backend_present(void)
           static int remap = -1;
           if (remap < 0) { const char* e = getenv("TEX_REMAP"); remap = e ? atoi(e) : 0; }
           if (remap) rsx_reset_upload_claims(); }
+        if (has_display && !flip_batch_ready())
+            return;   /* incomplete mid-frame slice: keep accumulating */
         s_present_this_frame = has_display;
         render_frame();
         s_present_this_frame = 1;
+        if (has_display && s_d3d.draw_count == 0)
+            mark_flip_presented();   /* full run consumed the batch */
     }
 }
 
