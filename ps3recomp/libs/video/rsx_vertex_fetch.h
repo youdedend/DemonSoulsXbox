@@ -68,6 +68,14 @@ float rsx_rd_half_be(const u8* p);  /* 2-byte IEEE half -> float  */
  */
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4]);
 
+/* One attribute's memo of its last resolved 1 MB guest page: key is
+ * (dma_main << 12) | (offset >> 20), base is the page's effective address
+ * minus its low 20 bits. Start with key = RSX_VF_PAGE_INVALID. Owned by the
+ * caller; reset it whenever the IO mapping can change (per draw). */
+typedef struct rsx_vf_page { u32 key; u32 base; } rsx_vf_page;
+#define RSX_VF_PAGE_INVALID 0xFFFFFFFFu
+void rsx_fetch_attrib_pc(const rsx_state* st, int idx, u32 vi, float out[4], rsx_vf_page* pc);
+
 #ifdef __cplusplus
 }
 #endif

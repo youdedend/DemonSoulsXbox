@@ -28,6 +28,11 @@ float rsx_rd_half_be(const u8* p)
 
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
 {
+    rsx_fetch_attrib_pc(st, idx, vi, out, NULL);
+}
+
+void rsx_fetch_attrib_pc(const rsx_state* st, int idx, u32 vi, float out[4], rsx_vf_page* pc)
+{
     /* A disabled attribute array feeds the CONSTANT vertex attribute register
      * (NV4097_SET_VERTEX_DATA4F_M), not zero -- same rule as glColor4f with
      * the colour array off. Defaulting these to black multiplied Rubber
@@ -72,9 +77,28 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
      * collapsed to the origin, while non-indexed geometry whose arrays lie
      * outside the shadowed pages drew fine. */
     u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
-    const u8* p = vm_base + ((a->offset & 0x80000000u)
-        ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
-        : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
+    /* Resolution is linear inside one 1 MB page: every resolver here is a page
+     * lookup plus (offset & 0xFFFFF) -- IO: (ea_page << 20) | low bits; LOCAL:
+     * localAddress + offset. So the effective address of any offset in a page
+     * the caller has already resolved is that page's base + its low 20 bits,
+     * and the caller's memo skips the resolver calls. Byte-identical result. */
+    const u32 dma_main = (a->offset & 0x80000000u) ? 1u : 0u;
+    u32 ea;
+    if (pc) {
+        const u32 key = (dma_main << 12) | (off >> 20);
+        if (pc->key == key) {
+            ea = pc->base + (off & 0xFFFFFu);
+        } else {
+            ea = dma_main ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
+                          : cellGcmResolveLocated(1, off);  /* LOCAL: VRAM, never the IO table */
+            pc->key  = key;
+            pc->base = ea - (off & 0xFFFFFu);
+        }
+    } else {
+        ea = dma_main ? cellGcmResolveLocated(0, off)
+                      : cellGcmResolveLocated(1, off);
+    }
+    const u8* p = vm_base + ea;
 
     u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
     switch (a->type) {

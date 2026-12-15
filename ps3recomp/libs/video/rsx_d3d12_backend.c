@@ -2187,6 +2187,7 @@ static void cap_readback_write(ID3D12Resource* res, u32 w, u32 h, u32 dxgi,
 }
 
 static int off_rt_find(u32 off);   /* RT-chain summary resolves tex offsets */
+static u32 fp_sample_mask(u32 fp_addr);   /* texture units a program fetches (memo) */
 
 static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
 {
@@ -2596,6 +2597,7 @@ static void compile_vp(void)
  * hardcoded pixel shaders for draws whose FP we can translate -- e.g.
  * gcm/cube's plasma FP `c = tex2D(t0, uv).x; out = (c, 0, c, 1)`. */
 #include "rsx_fp_decompiler.h"
+#include "rsx_vp_decompiler.h"
 
 /* Hash + compile the CURRENT rsx_state vertex program into the VS cache;
  * returns the cache slot (or -1). Called at draw-record time so each draw
@@ -6301,10 +6303,14 @@ static void render_frame(void)
          * guest texture, or a null SRV. Units 4-15 exist because the
          * character-maker shader samples unit 4 (log-7 tex-units=0x1B). */
         double _sv0 = perf_on() ? perf_now() : 0.0;
+        /* Units this program fetches; the rest get no descriptor, upload or
+         * colour copy (nothing reads them). Non-VP draws keep all 16. */
+        const u32 samp_mask = dr->is_vp ? fp_sample_mask(dr->fp_addr) : 0xFFFFu;
         int srv_null[16] = {0};   /* set below when a unit binds a NULL SRV */
         for (int _u = 0; _u < 16; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * 16 + (u32)_u;
             dr->tex_rt[_u] = -1;
+            if (!(samp_mask & (1u << _u))) continue;
             /* TEX_DEPTH=1: a DEPTH24_D8 (0x90) sample whose guest offset is a
              * live off_ds surface (u7's shadow map): bind the surface's own
              * R24_UNORM_X8 SRV directly, remapped through the sampler's
@@ -8108,6 +8114,64 @@ static void vs_arrays(const rsx_state* st, u32 prim, u32 count)
     vs_attrs(st);
 }
 
+/* Per-draw vertex-fetch context, set by vf_begin_draw at every draw entry:
+ *  attr_mask -- ATTRn inputs the vertex program statically reads
+ *               (rsx_vp_analyze_inputs, exact only); others take the constant
+ *               register, which the program never reads.
+ *  page[n]   -- attribute n's memo of its last resolved 1 MB guest page
+ *               (rsx_fetch_attrib_pc). Reset per draw: the IO map may change
+ *               between draws. */
+static struct { u32 attr_mask; rsx_vf_page page[16]; } s_vf = { 0xFFFFu, {{0}} };
+
+/* Input mask of the current vertex program. Memoised on the ucode bytes
+ * (memcmp against the last analysed copy). VP_INMASK=0 disables. Any doubt
+ * (not exact, no instructions, oversize) returns 0xFFFF: every attribute. */
+static u32 vp_input_mask(const rsx_state* st)
+{
+    static int on = -1;
+    static u8 cu[1024 * 16];
+    static u32 cb = 0, cmask = 0xFFFFu;
+    static int cvalid = 0;
+    if (on < 0) { const char* e = getenv("VP_INMASK"); on = !(e && e[0] == '0'); }
+    if (!on || !st || st->vp_ucode_bytes < 16 || st->vp_ucode_bytes > sizeof(cu))
+        return 0xFFFFu;
+    if (cvalid && cb == st->vp_ucode_bytes && memcmp(cu, st->vp_ucode, cb) == 0)
+        return cmask;
+    rsx_vp_input_analysis a = {0xFFFFu, 0};
+    const int ni = rsx_vp_analyze_inputs(st->vp_ucode, st->vp_ucode_bytes, &a);
+    cmask = (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
+    memcpy(cu, st->vp_ucode, st->vp_ucode_bytes);
+    cb = st->vp_ucode_bytes;
+    cvalid = 1;
+    return cmask;
+}
+
+static void vf_begin_draw(const rsx_state* st)
+{
+    s_vf.attr_mask = vp_input_mask(st);
+    for (int i = 0; i < 16; i++) s_vf.page[i].key = RSX_VF_PAGE_INVALID;
+}
+
+/* Texture units the fragment program at fp_addr fetches (rsx_fp_texture_units),
+ * memoised per frame like the code hash. 0xFFFF (every unit, the old loop)
+ * when the mask is empty or FP_SAMPLEMASK=0. */
+static u32 fp_sample_mask(u32 fp_addr)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("FP_SAMPLEMASK"); on = !(e && e[0] == '0'); }
+    if (!on) return 0xFFFFu;
+    extern uint8_t* vm_base;
+    const u32 off = cellGcmResolveLocated((fp_addr & 3u) == 1, fp_addr & ~3u);
+    static struct { u32 off, stamp, mask; } m[256];
+    const u32 stamp = (u32)s_d3d.frame_count + 1u;
+    const u32 hs = (off >> 4) & 255u;
+    if (m[hs].stamp == stamp && m[hs].off == off) return m[hs].mask;
+    u32 mk = rsx_fp_texture_units(vm_base + off, 4096);
+    if (!mk) mk = 0xFFFFu;
+    m[hs].off = off; m[hs].stamp = stamp; m[hs].mask = mk;
+    return mk;
+}
+
 static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     extern uint8_t* vm_base;
@@ -8120,10 +8184,10 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
     VPSlot tmp[16];
     for (int i = 0; i < 16; i++) {
         const rsx_vertex_attrib* a = &state->vertex_attribs[i];
-        if (!a->enabled || a->stride == 0 || !vm_base)
+        if (!a->enabled || a->stride == 0 || !vm_base || !((s_vf.attr_mask >> i) & 1u))
             memcpy(tmp[i].v, state->vertex_data4f[i], sizeof(tmp[i].v));
         else
-            rsx_fetch_attrib(state, i, vi, tmp[i].v);
+            rsx_fetch_attrib_pc(state, i, vi, tmp[i].v, &s_vf.page[i]);
     }
     {
         const rsx_vertex_attrib* a = &state->vertex_attribs[0];
@@ -9086,6 +9150,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
 
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
+    vf_begin_draw(s_d3d.current_rsx_state);
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
      * to draw" in the same run. */
@@ -9374,6 +9439,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 
 static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
+    vf_begin_draw(s_d3d.current_rsx_state);
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
      * to draw" in the same run. */
