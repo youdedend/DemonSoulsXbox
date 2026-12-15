@@ -101,6 +101,9 @@ typedef struct {
     u32 fp_addr;        /* SET_SHADER_PROGRAM value (guest FP ucode location)   */
     u32 fp_ctrl;        /* SET_SHADER_CONTROL export bits at draw time (FP_CTRL_BITS) */
     u32 alpha_ctl;      /* alpha test: enable<<16 | (func&0xFF)<<8 | ref */
+    u32 po_factor, po_bias; /* polygon offset float bits at draw time (0 = off:
+                             * the enable is selected by topology when the
+                             * record is filled, like rsx_draw_engine.c:4844) */
     u32 begin_epoch;    /* SET_BEGIN_END generation, for batch concatenation */
     u32 cull;           /* packed face culling: bit0 enable, bit1 cull FRONT
                          * (else BACK), bit2 front face is CCW. RSX culls back
@@ -118,6 +121,9 @@ typedef struct {
         u32 off;        /* resolved vm offset (guest upload source), 0 = none */
         u32 raw;        /* raw RSX offset (offscreen-RT matching) */
         u32 w, h, fmt;  /* dims + RSX base format */
+        u32 dim;        /* SET_TEXTURE_FORMAT bits 7..4: texture dimension
+                         * (2 = 2D); rsx_fp_shadow_desc_from_texture rejects
+                         * anything else, so the shadow desc needs it. */
         u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
         u32 mips;       /* SET_TEXTURE_FORMAT bits 16..31: mipmap level count.
                          * Cube faces sit one whole mip pyramid apart, so this
@@ -295,6 +301,18 @@ typedef struct {
                              * TEXTURE_ADDRESS gamma flags are different
                              * pipelines (rsx_fp_texture_gamma_units filters the
                              * mask to the units the program actually fetches). */
+    u32 alpha;              /* alpha-test enable+func, effective only when the
+                             * patch actually rewrites the HLSL (PSO key): the
+                             * compare is baked in, the ref is fp_alpha.x per
+                             * draw (vp_record_cb). */
+    u64 po;                 /* polygon offset factor<<32 | bias (float bits),
+                             * 0 = offset off (PSO key): DepthBias and
+                             * SlopeScaledDepthBias live in the rasterizer
+                             * state, so a bias change is a new pipeline. */
+    u8  shp[16];            /* packed shadow descriptors, one byte per unit:
+                             * enabled<<6 | func<<2 | linear<<1 | unnorm (PSO
+                             * key): func/linear bake into the HLSL, so a u7
+                             * comparison change must not share the entry. */
     u64 zs;                 /* depth/stencil state, rsx_zs_key (PSO key) */
     u8  force;              /* FP_FORCE variant of this pipeline (PSO key):
                              * 0 = real colours, 1 = magenta output. Menus and
@@ -418,7 +436,7 @@ typedef struct {
     u32                   srv_inc;              /* CBV_SRV_UAV descriptor size   */
     /* VP path: latest texture bound per unit (t0-t15; the game's character
      * maker samples unit 4 -- log-7 tex-units=0x1B). */
-    struct { u32 off, raw, w, h, fmt, ctrl1, mips; int cube; int set;
+    struct { u32 off, raw, w, h, fmt, ctrl1, mips; u32 dim; int cube; int set;
              u32 addr, filter, ctrl0, border; } cur_texs[16];
     /* Guest sampler states, one shader-visible descriptor each (samp_key[i]
      * describes descriptor i; 0 and 1 are the defaults for units with none). */
@@ -663,13 +681,21 @@ static int env_on(const char* name, int* cache)
     return *cache;
 }
 
-/* TEX_DEPTH=1: the u7 follow-up -- accept DEPTH24_D8 (0x90) textures and bind
- * their depth surface's R24_UNORM_X8 SRV directly. Off by default (des.ini)
- * so the shadow A/B cannot regress a build that does not ask for it. */
+/* TEX_DEPTH: accept DEPTH24_D8 (0x90) textures and bind their depth surface's
+ * R24_UNORM_X8 SRV directly -- the u7 shadow map needs this to sample at all.
+ * ON by default since the combined graphics pass; TEX_DEPTH=0 is the des.ini
+ * A/B opt-out (it used to be presence-based, so "TEX_DEPTH=0" read as on). */
 static int tex_depth_on(void)
 {
     static int v = -1;
-    if (v < 0) v = getenv("TEX_DEPTH") ? 1 : 0;
+    if (v < 0) {
+        /* ON by default: the game's2048^2 shadow map lives in a depth format
+         * (u7, base 0x90) that only samples correctly through the direct depth
+         * SRV path. TEX_DEPTH=0 is the des.ini A/B opt-out (presence no longer
+         * means on -- "TEX_DEPTH=0" used to read as enabled). */
+        const char* e = getenv("TEX_DEPTH");
+        v = e ? atoi(e) : 1;
+    }
     return v;
 }
 
@@ -3033,6 +3059,44 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         }
     }
 
+    /* Shadow-comparison descriptors (real2048^2 PCF on u7): built from the
+     * draw's recorded sampler state with the same inputs the draw engine uses
+     * (rsx_draw_engine.c:2920), for the units THIS program fetches
+     * (rsx_fp_texture_units). from_texture returns enabled=0 for a plain
+     * fetch,1 for a supported comparison,2 for a rejected one -- both1 and2
+     * stay in the mask so the decompiler sees the rejection and keeps the
+     * plain fetch (header rsx_fp_decompiler.h:237-243). shp[] packs the
+     * descriptor bits the HLSL bakes (func/linear/unorm) into the PSO key:
+     * a u7 comparison change is a different pipeline, not a stale hit. */
+    rsx_fp_shadow_desc shadow[16];
+    u8 shp[16] = {0};
+    u32 shadow_mask = 0;
+    memset(shadow, 0, sizeof(shadow));
+    if (dr) {
+        const u32 sactive = rsx_fp_texture_units(vm_base + off, 4096);
+        for (u32 su = 0; su < 16; su++) {
+            if (!(sactive & (1u << su)) || !dr->tex[su].set) continue;
+            rsx_fp_shadow_desc_from_texture(&shadow[su], dr->tex[su].fmt, dr->tex[su].dim,
+                (u32)dr->tex[su].cube, dr->tex[su].mips, dr->tex[su].filter,
+                dr->tex[su].addr, dr->tex[su].ctrl0);
+            if (shadow[su].enabled) shadow_mask |= 1u << su;
+            shp[su] = (u8)(((u32)shadow[su].enabled << 6) | ((shadow[su].func & 15u) << 2) |
+                           ((u32)shadow[su].linear << 1) | (u32)shadow[su].unnormalized);
+        }
+    }
+    /* Alpha-test key: enable+func only when the patch would actually rewrite
+     * the HLSL (rsx_fp_apply_alpha_test_buffered no-ops cmp7/ALWAYS and any
+     * out-of-range func, so those draws share the unpatched entry). The ref
+     * stays out: fp_alpha.x is written per draw in vp_record_cb. */
+    const u32 alpha_key =
+        (dr && (dr->alpha_ctl >> 16 & 1u) && ((dr->alpha_ctl >> 8) & 0xFFu) <= 6u)
+        ? (dr->alpha_ctl & 0x00FF00u) : 0u;
+    /* Polygon-offset key: float bits packed factor<<32|bias; both zero while
+     * the topology's enable is off (recorded as0), which shares the entry with
+     * draws that never asked for an offset. */
+    const u64 po_key = (dr && (dr->po_factor | dr->po_bias))
+                     ? (((u64)dr->po_factor << 32) | (u64)dr->po_bias) : 0u;
+
     /* Content hash: inline constants are patched in place per frame (wave's
      * stamp), so identity is the BYTES, not the address. */
     /* Hash the CODE, not the constants: with fp_k[] hoisted into the per-draw
@@ -3072,6 +3136,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             s_d3d.vp_fp[i].cull == cull &&
             s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs &&
             s_d3d.vp_fp[i].gamma == gamma_key &&
+            s_d3d.vp_fp[i].alpha == alpha_key &&
+            s_d3d.vp_fp[i].po == po_key &&
+            memcmp(s_d3d.vp_fp[i].shp, shp, sizeof(shp)) == 0 &&
             s_d3d.vp_fp[i].force == (u8)force) {
             s_d3d.vp_fp[i].last = (u32)s_d3d.frame_count;   /* LRU touch */
             return s_d3d.vp_fp[i].pso;
@@ -3164,7 +3231,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * (undefined sampling: black/garbage environment maps). The PSO key
      * already carries cube_mask, so cache behavior is unchanged. */
     int n;
-    if (gamma_key)
+    if (shadow_mask)
+        /* Shadow compare + gamma in one pass (priority: shadow > gamma >
+         * plain); with no active comparison this branch is not taken and the
+         * two branches below are byte-identical to the pre-shadow build. */
+        n = rsx_fp_decompile_buffered_shadow_color_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
+                                                      shadow, gamma_masks, hlsl, sizeof(hlsl),
+                                                      &fp_const_n);
+    else if (gamma_key)
         n = rsx_fp_decompile_buffered_color_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
                                                gamma_masks, hlsl, sizeof(hlsl), &fp_const_n);
     else
@@ -3415,6 +3489,31 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                         fp_addr, 10);
         }
     }
+    /* Alpha test (foliage/grass punch-through): patch the guest's compare into
+     * the HLSL as the LAST transform, right before compile, so it wraps the
+     * final return whatever FP_FORCE/FP_DBG did to it -- both the single-RT
+     * (float4) and MRT (PSOutput, tests on _rsx_out.t0) forms are handled by
+     * rsx_fp_apply_alpha_test_buffered. The ref is fp_alpha.x, written per
+     * draw in vp_record_cb; enable+func ride the PSO key (alpha_key).
+     * NO_ALPHATEST present (any value, same switch as the [ALPHATEST] log)
+     * keeps the byte-identical unpatched shader (A/B). */
+    if (dr && (dr->alpha_ctl >> 16 & 1u) && !env_on("NO_ALPHATEST", &s_env_noalphatest)) {
+        const u32 af = 0x0200u | ((dr->alpha_ctl >> 8) & 0xFFu);
+        if (rsx_fp_apply_alpha_test_buffered(hlsl, sizeof(hlsl), af) == 1) {
+            static int _ae = 0;
+            if (PS3_LOG_FIRST(_ae, 1))
+                printf("[ATEST] fp=0x%08X func=0x%03X patched (ref=fp_alpha.x)%c",
+                       fp_addr, af, 10);
+        }
+    }
+    /* [SHADOW]: once per compiled shadow-sampling program (cache misses only),
+     * naming every unit whose comparison the HLSL now bakes. */
+    if (shadow_mask)
+        for (u32 su = 0; su < 16; su++)
+            if (shadow_mask & (1u << su))
+                fprintf(stderr, "[SHADOW] fp=0x%08X u%u func=%u linear=%u unorm=%u%c",
+                        fp_addr, su, shadow[su].func, shadow[su].linear,
+                        shadow[su].unnormalized, 10);
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
     HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_fp", NULL, NULL,
                             "main", "ps_5_0", 0, 0, &pb, &e);
@@ -3466,6 +3565,24 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
       static int _cfl = -1; if (_cfl < 0) _cfl = getenv("CULL_FLIP") ? 1 : 0;
       pd.RasterizerState.FrontCounterClockwise =
           (((cull & 4u) ? 1 : 0) ^ _cfl) ? FALSE : TRUE; }
+    /* Polygon offset -> rasterizer (shadow acne / coplanar decal z-fight).
+     * D3D12's integer DepthBias counts the depth format's own smallest
+     * resolvable step -- the same unit RSX/GCM bias is written in (Z24), so
+     * the guest's units cast straight across; the factor becomes
+     * SlopeScaledDepthBias as a full float (no quantisation, unlike packing
+     * into a narrow key). po_key==0 = the topology's enable was off: both
+     * fields keep their zero-init = offset disabled, byte-identical PSO.
+     * NaN terms read0, matching the draw engine (rsx_draw_engine.c:4853). */
+    if (po_key) {
+        u32 _fw = (u32)(po_key >> 32), _bw = (u32)po_key;
+        float _f, _b;
+        memcpy(&_f, &_fw, sizeof _f);
+        memcpy(&_b, &_bw, sizeof _b);
+        if (_f != _f) _f = 0.0f;
+        if (_b != _b) _b = 0.0f;
+        pd.RasterizerState.DepthBias = (INT)_b;
+        pd.RasterizerState.SlopeScaledDepthBias = _f;
+    }
     /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
      * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
      * light accumulation is additive ONE,ONE. */
@@ -3606,6 +3723,9 @@ store:   /* fail paths arrive with pso == NULL; the entry below still gets
     s_d3d.vp_fp[s_d3d.vp_fp_n].cull    = cull;
     s_d3d.vp_fp[s_d3d.vp_fp_n].cube_mask = cube_mask;
     s_d3d.vp_fp[s_d3d.vp_fp_n].gamma  = gamma_key;
+    s_d3d.vp_fp[s_d3d.vp_fp_n].alpha  = alpha_key;
+    s_d3d.vp_fp[s_d3d.vp_fp_n].po     = po_key;
+    memcpy(s_d3d.vp_fp[s_d3d.vp_fp_n].shp, shp, sizeof(shp));
     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
     s_d3d.vp_fp[s_d3d.vp_fp_n].force   = (u8)force;
     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
@@ -8774,12 +8894,23 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                     dr->alpha_ctl = ((s_d3d.current_rsx_state->alpha_test_enable ? 1u : 0u) << 16)
                                   | ((s_d3d.current_rsx_state->alpha_func & 0xFFu) << 8)
                                   | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
+                dr->po_factor = 0; dr->po_bias = 0;
+                if (s_d3d.current_rsx_state) {
+                    const rsx_state* _st = s_d3d.current_rsx_state;
+                    const u32 _poen =
+                        (dr->topology == RSX_TOPOLOGY_POINTS) ? (u32)_st->po_point_en :
+                        (dr->topology == RSX_TOPOLOGY_LINES ||
+                         dr->topology == RSX_TOPOLOGY_LINE_STRIP) ? (u32)_st->po_line_en
+                                                                 : (u32)_st->po_fill_en;
+                    if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
+                }
                 for (int _u = 0; _u < 16; _u++) {
                     dr->tex[_u].off = s_d3d.cur_texs[_u].off;
                     dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
                     dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
                     dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
                     dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
+                    dr->tex[_u].dim = s_d3d.cur_texs[_u].dim;
                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
                     dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
                     dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
@@ -8903,12 +9034,23 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->alpha_ctl = ((s_d3d.current_rsx_state->alpha_test_enable ? 1u : 0u) << 16)
                               | ((s_d3d.current_rsx_state->alpha_func & 0xFFu) << 8)
                               | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
+            dr->po_factor = 0; dr->po_bias = 0;
+            if (s_d3d.current_rsx_state) {
+                const rsx_state* _st = s_d3d.current_rsx_state;
+                const u32 _poen =
+                    (dr->topology == RSX_TOPOLOGY_POINTS) ? (u32)_st->po_point_en :
+                    (dr->topology == RSX_TOPOLOGY_LINES ||
+                     dr->topology == RSX_TOPOLOGY_LINE_STRIP) ? (u32)_st->po_line_en
+                                                             : (u32)_st->po_fill_en;
+                if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
+            }
             for (int _u = 0; _u < 16; _u++) {
                 dr->tex[_u].off = s_d3d.cur_texs[_u].off;
                 dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
                 dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
                 dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
                 dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
+                dr->tex[_u].dim = s_d3d.cur_texs[_u].dim;
                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
                     dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
                     dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
@@ -9078,12 +9220,23 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
             dr->alpha_ctl = ((s_d3d.current_rsx_state->alpha_test_enable ? 1u : 0u) << 16)
                           | ((s_d3d.current_rsx_state->alpha_func & 0xFFu) << 8)
                           | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
+        dr->po_factor = 0; dr->po_bias = 0;
+        if (s_d3d.current_rsx_state) {
+            const rsx_state* _st = s_d3d.current_rsx_state;
+            const u32 _poen =
+                (dr->topology == RSX_TOPOLOGY_POINTS) ? (u32)_st->po_point_en :
+                (dr->topology == RSX_TOPOLOGY_LINES ||
+                 dr->topology == RSX_TOPOLOGY_LINE_STRIP) ? (u32)_st->po_line_en
+                                                         : (u32)_st->po_fill_en;
+            if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
+        }
         for (int _u = 0; _u < 16; _u++) {
             dr->tex[_u].off = s_d3d.cur_texs[_u].off;
             dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
             dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
             dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
             dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
+            dr->tex[_u].dim = s_d3d.cur_texs[_u].dim;
                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
                     dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
                     dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
@@ -9185,6 +9338,7 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
         s_d3d.cur_texs[unit].fmt = format;
         s_d3d.cur_texs[unit].cube  = (tex->format & 4) ? 1 : 0;
         s_d3d.cur_texs[unit].mips  = (tex->format >> 16) & 0xFFFFu;
+        s_d3d.cur_texs[unit].dim   = (tex->format >> 4) & 0xFu;
     }
 
     if (!vm_base || width == 0 || height == 0) return;
@@ -9257,6 +9411,7 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
         s_d3d.cur_texs[unit].ctrl1 = tex->control1;
         s_d3d.cur_texs[unit].cube  = (tex->format & 4) ? 1 : 0;
         s_d3d.cur_texs[unit].mips  = (tex->format >> 16) & 0xFFFFu;
+        s_d3d.cur_texs[unit].dim   = (tex->format >> 4) & 0xFu;
         s_d3d.cur_texs[unit].addr   = tex->address;
         s_d3d.cur_texs[unit].filter = tex->filter;
         s_d3d.cur_texs[unit].ctrl0  = tex->control0;

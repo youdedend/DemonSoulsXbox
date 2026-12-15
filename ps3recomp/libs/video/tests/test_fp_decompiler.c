@@ -254,11 +254,36 @@ int main(void)
         check("mrt_alpha_type", hlsl, "PSOutput _rsx_out = _out;");
         check("mrt_alpha_cmp",  hlsl, "if (!(_rsx_out.t0.a > _rsx_alpha_ref)) discard;");
 
+        /* The buffered form rsx_d3d12_backend.c calls takes no ref: it reads
+         * fp_alpha.x (written per draw in vp_record_cb) and patches the same
+         * MRT return. Re-decompile first so the patch applies to clean HLSL. */
+        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+        check_true("mrt_alpha_buf_patched",
+                   rsx_fp_apply_alpha_test_buffered(hlsl, sizeof(hlsl), 0x204u) == 1);
+        check("mrt_alpha_buf_ref",  hlsl, "const float _rsx_alpha_ref = fp_alpha.x;");
+        check("mrt_alpha_buf_cmp",  hlsl, "if (!(_rsx_out.t0.a > _rsx_alpha_ref)) discard;");
+        check("mrt_alpha_buf_type", hlsl, "PSOutput _rsx_out = ");
+
+        /* ALWAYS (0x0207) must be a byte-identical no-op: returns0, nothing
+         * to compile differently, so the backend's alpha_key keeps those
+         * draws on the unpatched entry. */
+        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+        check_true("alpha_buf_always_noop",
+                   rsx_fp_apply_alpha_test_buffered(hlsl, sizeof(hlsl), 0x207u) == 0);
+        check_absent("alpha_buf_always_untouched", hlsl, "_rsx_out");
+
         /* The same program under 16-bit exports: r2 is a plain temp there, so
          * the colour is h0 alone and nothing about the output changes. */
         rsx_fp_decompile(prog, sizeof(prog), CTRL_16BIT, hlsl, sizeof(hlsl));
         check_absent("mrt_16bit_single", hlsl, "PSOutput");
         check("mrt_16bit_h0", hlsl, "float4 _o = h[0];");
+
+        /* ...and the single-RT (float4) form of the buffered patch. */
+        check_true("single_alpha_buf_patched",
+                   rsx_fp_apply_alpha_test_buffered(hlsl, sizeof(hlsl), 0x204u) == 1);
+        check("single_alpha_buf_type", hlsl, "float4 _rsx_out = ");
+        check("single_alpha_buf_cmp",  hlsl, "if (!(_rsx_out.a > _rsx_alpha_ref)) discard;");
+        check_absent("single_alpha_buf_notmrt", hlsl, "_rsx_out.t0");
     }
 
     /* Test 8: all four exports, and the highest written one decides how many
@@ -358,6 +383,47 @@ int main(void)
         rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(prog, sizeof prog, CTRL_32BIT, 0, 0,
                                                              NULL, NULL, NULL, hlsl, sizeof hlsl, &nk);
         check("vol_none", hlsl, "rsx_tex[0].Sample(rsx_samp[0], ((input.tc0).xyzw).xy)");
+    }
+
+    /* Shadow-descriptor classification -- what the D3D12 backend builds for
+     * u7 (base 0x90 D24, the game's 2048^2 shadow map) before packing it into
+     * the PSO key and the shadow decompiler. Mirror cases from
+     * rsx_fp_shadow_desc_from_texture's own rules. */
+    {
+        rsx_fp_shadow_desc d;
+        /* Point-sampled LEQUAL compare on an enabled depth unit -> supported. */
+        rsx_fp_shadow_desc_from_texture(&d, 0x90u, 2u, 0u, 1u,
+            (1u << 16) | (1u << 24), 3u << 28, 0x80000000u);
+        check_true("shdesc_ok", d.enabled == 1 && d.func == 3 &&
+                                d.linear == 0 && d.unnormalized == 0);
+        /* zfunc7 (ALWAYS) and zfunc0 (NEVER) carry no comparison at all. */
+        rsx_fp_shadow_desc_from_texture(&d, 0x90u, 2u, 0u, 1u,
+            (1u << 16) | (1u << 24), 7u << 28, 0x80000000u);
+        check_true("shdesc_always_off", d.enabled == 0);
+        rsx_fp_shadow_desc_from_texture(&d, 0x90u, 2u, 0u, 1u,
+            (1u << 16) | (1u << 24), 0u, 0x80000000u);
+        check_true("shdesc_never_off", d.enabled == 0);
+        /* Dimension 3 (volume) with an active compare: rejected but flagged
+         * (enabled=2) so the decompiler keeps it in the mask. */
+        rsx_fp_shadow_desc_from_texture(&d, 0x90u, 3u, 0u, 1u,
+            (1u << 16) | (1u << 24), 3u << 28, 0x80000000u);
+        check_true("shdesc_vol_rejected", d.enabled == 2 && d.func == 3);
+        /* A non-depth base (0x85 colour) is never a shadow unit. */
+        rsx_fp_shadow_desc_from_texture(&d, 0x85u, 2u, 0u, 1u,
+            (1u << 16) | (1u << 24), 3u << 28, 0x80000000u);
+        check_true("shdesc_base_off", d.enabled == 0);
+        /* min=linear(2) mag=linear(2): PCF path flags linear. */
+        rsx_fp_shadow_desc_from_texture(&d, 0x90u, 2u, 0u, 1u,
+            (2u << 16) | (2u << 24), 3u << 28, 0x80000000u);
+        check_true("shdesc_linear", d.enabled == 1 && d.linear == 1);
+        /* Unnormalized (TEXTURE_UN flag, format bit 0x40) is surfaced. */
+        rsx_fp_shadow_desc_from_texture(&d, 0xD0u, 2u, 0u, 1u,
+            (1u << 16) | (1u << 24), 3u << 28, 0x80000000u);
+        check_true("shdesc_unnorm", d.enabled == 1 && d.unnormalized == 1);
+        /* Unit not enabled in CONTROL0: nothing. */
+        rsx_fp_shadow_desc_from_texture(&d, 0x90u, 2u, 0u, 1u,
+            (1u << 16) | (1u << 24), 3u << 28, 0u);
+        check_true("shdesc_unbound", d.enabled == 0);
     }
 
     /* A 4096-byte program fits the D3D12 caller's input bound, but its

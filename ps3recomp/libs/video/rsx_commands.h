@@ -181,6 +181,14 @@ extern "C" {
 #define NV4097_SET_ALPHA_FUNC                   0x00000308
 #define NV4097_SET_ALPHA_REF                    0x0000030C
 
+/* Polygon offset (rsxfifo.txt0x0A60-0x0A7C): per-primitive enable plus the
+ * two glPolygonOffset-style float terms. */
+#define NV4097_SET_POLYGON_OFFSET_POINT_ENABLE  0x00000A60
+#define NV4097_SET_POLYGON_OFFSET_LINE_ENABLE   0x00000A64
+#define NV4097_SET_POLYGON_OFFSET_FILL_ENABLE   0x00000A68
+#define NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR  0x00000A78
+#define NV4097_SET_POLYGON_OFFSET_BIAS          0x00000A7C
+
 /* Blending */
 #define NV4097_SET_BLEND_ENABLE                 0x00000310
 #define NV4097_SET_BLEND_FUNC_SFACTOR           0x00000314
@@ -319,6 +327,13 @@ typedef struct rsx_state {
     u32 alpha_func;
     u32 alpha_ref;
     int alpha_dirty;
+
+    /* Polygon offset: factor/bias as the raw float bits the method carries;
+     * the enable that applies depends on the primitive being rasterised
+     * (POINT/LINE/FILL, same select as rsx_draw_engine.c:4844). */
+    u32 po_factor;
+    u32 po_bias;
+    int po_point_en, po_line_en, po_fill_en;
 
     /* Textures */
     rsx_texture_state textures[RSX_MAX_TEXTURES];

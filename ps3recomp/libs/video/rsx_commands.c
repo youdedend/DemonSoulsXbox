@@ -665,6 +665,30 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
 
+    /* Polygon offset: shadow passes and decals set factor/bias every frame;
+     * leaving the methods undecoded made the D3D12 path draw them without the
+     * offset the title asked for (z-fighting coplanar layers). */
+    if (method == NV4097_SET_POLYGON_OFFSET_POINT_ENABLE) {
+        state->po_point_en = data ? 1 : 0;
+        return 0;
+    }
+    if (method == NV4097_SET_POLYGON_OFFSET_LINE_ENABLE) {
+        state->po_line_en = data ? 1 : 0;
+        return 0;
+    }
+    if (method == NV4097_SET_POLYGON_OFFSET_FILL_ENABLE) {
+        state->po_fill_en = data ? 1 : 0;
+        return 0;
+    }
+    if (method == NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR) {
+        state->po_factor = data;
+        return 0;
+    }
+    if (method == NV4097_SET_POLYGON_OFFSET_BIAS) {
+        state->po_bias = data;
+        return 0;
+    }
+
     /* Clear */
     if (method == NV4097_SET_COLOR_CLEAR_VALUE) {
         state->color_clear_value = data;
