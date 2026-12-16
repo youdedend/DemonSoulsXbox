@@ -529,6 +529,12 @@ static void mark_flip_presented(void)
 static LONG s_sc_hits = 0, s_sc_misses = 0;
 /* [VTXDEC] per-window counters (read_vp_vertex). */
 static u64 s_vtx_fills = 0, s_vtx_fetch = 0, s_vc_look = 0, s_vc_hit = 0;
+/* [SHADDIAG] (diagnostic, no behaviour change): the shadow surface is the
+ * zeta of the first depth-only pass ([SHADPASS]). Counts, per GUEST-PROF
+ * window: depth-only binds, colour binds onto that same zeta (a colour draw
+ * writing the shadow map), and draws that sample it as a texture. */
+static u32 s_shd_zeta = 0xFFFFFFFFu;
+static u32 s_shd_depth_binds = 0, s_shd_col_binds = 0, s_shd_samples = 0;
 
 static u64 sc_fnv(const void* p, size_t n, u64 h)
 {
@@ -6357,6 +6363,7 @@ static void render_frame(void)
                              * pixels is exactly what we are bypassing, and a
                              * stale copy is worse than none. */
             s_d3d.off_ds[ds].last_frame = s_d3d.frame_count;
+            if (dr->tex[_u].raw == s_shd_zeta) s_shd_samples++;
             off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, 0x08u);
         }
     }
@@ -6472,6 +6479,7 @@ static void render_frame(void)
             if (tex_depth_on() && dr->tex[_u].set && (dr->tex[_u].fmt & 0x9F) == 0x90) {
                 const int _dsd = off_ds_find(dr->tex[_u].raw);
                 if (_dsd >= 0) {
+                    if (dr->tex[_u].raw == s_shd_zeta) s_shd_samples++;
                     off_ds_transition(_dsd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                     /* srv_write(slot, res, FORMAT, mapping): the off_ds view is
                      * R24_UNORM_X8_TYPELESS (created in off_ds_get); the
@@ -6980,6 +6988,10 @@ static void render_frame(void)
                             D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, NULL);
                     }
                     cur_z = wantz; cur_nc = dr->no_color; force_rebind = 0;
+                    if (cur_z >= 0 && dr->zeta_off == s_shd_zeta) {
+                        if (dr->no_color) s_shd_depth_binds++;
+                        else              s_shd_col_binds++;
+                    }
                     /* RT_CLEARDBG=2: magenta-clear the surface the DRAWS bind,
                      * at the moment they bind it. The guest's own clears may go
                      * to a different surface entirely (they do here: clears to
@@ -7138,6 +7150,7 @@ static void render_frame(void)
                      * integer DepthBias, slope = SlopeScaledDepthBias). */
                     if (cur_nc && cur_z >= 0) {
                         static int _shp_done = 0;
+                        if (s_shd_zeta == 0xFFFFFFFFu) s_shd_zeta = dr->zeta_off;
                         if (!_shp_done) {
                             _shp_done = 1;
                             u32 _nd = 0;
@@ -7364,6 +7377,9 @@ static void render_frame(void)
             s_vim_calls = s_vim_hit = s_vim_analyze = s_vim_inexact = 0; s_flip_holds = 0;
             s_srv_writes = s_srv_skips = 0;
             s_vtx_fills = s_vtx_fetch = s_vc_look = s_vc_hit = 0;
+            fprintf(stderr, "[SHADDIAG] shadow zeta=0x%X depth-only binds %u, colour binds onto it %u, texture samples of it %u%c",
+                    s_shd_zeta, s_shd_depth_binds, s_shd_col_binds, s_shd_samples, 10);
+            s_shd_depth_binds = s_shd_col_binds = s_shd_samples = 0;
             g_gp_vtx = g_gp_rf = g_gp_fence = 0.0; g_gp_frames = 0; g_gp_t0 = now;
         }
         if (++s_n % 20 == 0) {
