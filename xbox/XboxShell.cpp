@@ -1146,7 +1146,47 @@ void XboxShell::load_persisted_preferences() {
     }
     m_ui.SetSettings(std::move(settings));
     m_ui.SetCustomGameFolder(m_customGameFolder);
+    load_des_ini();
     persist_preferences(); /* normalize values and consume one-shot safe-mode flag */
+}
+
+/* LocalState\des.ini is what apply_ini reads at launch. The page only shows it;
+ * nothing is written until the user presses B (save_des_ini). */
+void XboxShell::load_des_ini() {
+    if (m_localRoot.empty()) return;
+    const std::string path = m_localRoot + "\\des.ini";
+    std::vector<uint8_t> bytes;
+    if (!app_file_exists(s2w(path))) { m_ui.SetDesFile({}); return; }
+    if (!app_read_bytes(s2w(path), bytes, 1u << 20)) {
+        bootlog("ds_boot: des.ini unreadable (GetLastError=%lu); Game settings show defaults", (unsigned long)GetLastError());
+        m_ui.SetDesFile({});
+        return;
+    }
+    m_ui.SetDesFile(xbox::ui::DesIniValues(bytes_to_string(bytes)));
+}
+
+/* Merges the page's changes into des.ini: unknown keys, comments and the order
+ * of the other lines are kept. An existing file that cannot be read is not
+ * overwritten, so no user line is lost. */
+void XboxShell::save_des_ini() {
+    if (m_localRoot.empty() || m_ui.DesDirty().empty()) return;
+    const std::string path = m_localRoot + "\\des.ini";
+    std::string existing;
+    if (app_file_exists(s2w(path))) {
+        std::vector<uint8_t> bytes;
+        if (!app_read_bytes(s2w(path), bytes, 1u << 20)) {
+            bootlog("ds_boot: des.ini save aborted: existing file unreadable (GetLastError=%lu)", (unsigned long)GetLastError());
+            return;
+        }
+        existing = bytes_to_string(bytes);
+    }
+    const size_t changed = m_ui.DesDirty().size();
+    if (!app_write_text_atomic(s2w(path), xbox::ui::DesIniMerge(existing, m_ui.DesDirty()))) {
+        bootlog("ds_boot: des.ini save failed (GetLastError=%lu)", (unsigned long)GetLastError());
+        return;
+    }
+    m_ui.MarkDesSaved();
+    bootlog("ds_boot: des.ini saved (%u key(s) changed)", (unsigned)changed);
 }
 
 void XboxShell::persist_preferences() {
@@ -1732,6 +1772,8 @@ void XboxShell::Run() {
                     export_boot_log();
                 } else if (effect == Effect::SettingsChanged) {
                     persist_preferences();
+                } else if (effect == Effect::SaveDesIni) {
+                    save_des_ini();
                 }
                 if (m_ui.screenRevision() != screenBefore) {
                     /* Do not replay another held edge from this frame on the

@@ -693,7 +693,8 @@ void DrawHint(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
     ButtonIcon(I, "xbox_x", 816.0f, y + 1.0f);
     Text(I, "Rescan", 858.0f, y + 8.0f, 82.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     ButtonIcon(I, "xbox_y", 952.0f, y + 1.0f);
-    const char* yHint = m.browserMode() ? "Choose folder" : m.tab() == Tab::Logs ? "Flush / export" : "Open browser";
+    const char* yHint = m.browserMode() ? "Choose folder" : m.tab() == Tab::Logs ? "Flush / export"
+        : m.tab() == Tab::Settings ? "Game settings" : "Open browser";
     Text(I, yHint, 994.0f, y + 8.0f, 164.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     ButtonPill(I, 1174.0f, y, 54.0f, "xbox_view", th);
     Text(I, "Browser", 1234.0f, y + 8.0f, 86.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
@@ -875,11 +876,45 @@ std::string CompactPath(std::string path, size_t cap = 46) {
     return path.substr(0, cap / 2 - 2) + "..." + path.substr(path.size() - cap / 2);
 }
 
+/* Options > Game settings: the des.ini page. Same panels and row geometry as
+ * Options; the right panel explains the focused setting. */
+void DrawGameSettingsPage(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
+    Text(I, "GAME SETTINGS  /  des.ini", 124.0f, 236.0f, 760.0f, 34.0f, 28.0f,
+         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
+    Text(I, "Saved when you press B. Shadows and Cutscenes apply at the next launch.", 124.0f, 264.0f, 800.0f, 22.0f, 17.0f,
+         DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    Text(I, "FOCUSED SETTING", 988.0f, 236.0f, 780.0f, 34.0f, 28.0f,
+         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
+    const auto& fields = DesFields();
+    const int focus = m.settingsFocus();
+    if (focus >= 0 && focus < (int)fields.size()) {
+        const DesField& fd = fields[(size_t)focus];
+        Text(I, fd.note, 988.0f, 286.0f, 790.0f, 64.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+        Text(I, fd.live ? "Read by this build." : "Stored now. Read by the next build.",
+             988.0f, 366.0f, 790.0f, 26.0f, 18.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    }
+    const auto rows = m.SettingsRows();
+    for (int i = 0; i < (int)rows.size(); ++i) {
+        const Rect rc = SettingRect(i);
+        if (i == m.settingsFocus()) {
+            FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
+            Outline(I, rc, 7.0f, th.focusRing, 2.0f);
+        }
+        Text(I, rows[(size_t)i].label, rc.l + 22.0f, rc.t + 7.0f, 340.0f, 42.0f, 24.0f,
+             i == m.settingsFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+             th.textPrimary);
+        const std::string value = CompactPath(rows[(size_t)i].value, 52);
+        Text(I, value, rc.l + 368.0f, rc.t + 8.0f, rc.r - rc.l - 390.0f, 42.0f, 23.0f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, i == m.settingsFocus() ? th.accent : th.textPrimary, false, true);
+    }
+}
+
 void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
     const Rect left = { 96.0f, 220.0f, 940.0f, 940.0f };
     const Rect right = { 960.0f, 220.0f, 1824.0f, 940.0f };
     FillRound(I, left, 8.0f, th.surface); Outline(I, left, 8.0f, th.border, 1.0f);
     FillRound(I, right, 8.0f, th.surface); Outline(I, right, 8.0f, th.border, 1.0f);
+    if (m.desPage()) { DrawGameSettingsPage(I, m, th); return; }
     Text(I, "DISPLAY  /  AUDIO", 124.0f, 236.0f, 760.0f, 34.0f, 28.0f,
          DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
     Text(I, "Demon's Souls start point: Balanced  /  30 FPS  /  VSync on", 124.0f, 264.0f, 780.0f, 22.0f, 17.0f,

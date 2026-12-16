@@ -517,15 +517,19 @@ static void mark_flip_presented(void)
 }
 
 /* May the accumulated batch go to the swapchain now?
- *  - the same guest flip never twice (the post-flip tail batch),
+ *  - the same guest flip never twice,
  *  - an empty batch never after content (flip/drain race wipes a frame),
- *  - a batch far below the title's typical frame size at a fresh flip is an
- *    incomplete mid-frame slice (an offscreen clear plus the first display
- *    draw, or a lone tail record) -- keep accumulating; s_frame_draws_max
- *    adopts the new size once the title's frames STAY small across two
- *    flips, so menus and loading screens keep presenting. fc==0 (a title
- *    that never flips, or before the first flip) keeps the old behaviour. */
-#define FLIP_SMALL_STREAK 4
+ *  - fc==0 (a title that never flips, or before the first flip): present,
+ *  - a batch of FLIP_TAIL_MAX+1 draws or more is never held (real frames, and
+ *    the first slice of one, present at once),
+ *  - only the 1-2 draw post-flip tail is absorbed: it waits for the next flip
+ *    so it merges into that flip's full frame instead of showing alone (the
+ *    white flash). A tail still held after FLIP_SMALL_STREAK_N distinct flips
+ *    means the title's frames are small (menu, loading): adopt that size and
+ *    present. Holds count one per flip, not one per call (three present paths
+ *    ask). */
+#define FLIP_TAIL_MAX 2
+#define FLIP_SMALL_STREAK 2   /* device A/B 2026-12-15: 2 = dfc 1, 4 = dfc 2 (half rate) */
 /* FLIP_SMALL_STREAK_N=<n> overrides the streak for device A/B (cadence vs the
  * white-flash guard) without a rebuild. Unset or invalid keeps the default. */
 static unsigned flip_small_streak_n(void)
@@ -558,26 +562,22 @@ static int flip_batch_ready(void)
         return !s_seen_content;         /* boot/idle empty OK; never re-present */
     if (fc == 0)
         return 1;
-    if (s_frame_draws_max > 16 && s_d3d.draw_count < s_frame_draws_max / 4) {
-        /* Under load the guest flips twice per slow frame (15 FPS: fc - last_p
-         * == 2), so the old "two flips since the last present" escape let every
-         * post-flip tail (rt=0 fp=0x181, 2 draws) present alone: a partial,
-         * one-frame-stale image between full frames (the white flash and the
-         * ghost). A small batch now waits until it has been small across
-         * FLIP_SMALL_STREAK DISTINCT flips; a real small-frame title (menu,
-         * loading) stays small and adopts the new size, while a gameplay tail
-         * is followed by a full frame and merges into it. Counted per flip, not
-         * per call: this runs from three present paths. */
-        if (fc != s_small_last_fc) {
-            s_small_last_fc = fc;
-            s_small_streak++;
-        }
-        if (s_small_streak < flip_small_streak_n()) {
-            s_flip_holds++;
-            return 0;                   /* keep accumulating */
-        }
-        s_frame_draws_max = s_d3d.draw_count;   /* frames are small now */
+    if (s_frame_draws_max <= 16) return 1;   /* title never had a frame to merge into */
+    if (s_d3d.draw_count > FLIP_TAIL_MAX) {
+        /* A full frame (>= FLIP_TAIL_MAX+1 draws) presents at once and ends any
+         * tail streak; a gameplay frame is never held. */
+        s_small_streak = 0;
+        return 1;
     }
+    if (fc != s_small_last_fc) {
+        s_small_last_fc = fc;
+        s_small_streak++;
+        if (s_small_streak < flip_small_streak_n())
+            s_flip_holds++;             /* one hold per flip */
+    }
+    if (s_small_streak < flip_small_streak_n())
+        return 0;                       /* keep the tail for the next flip */
+    s_frame_draws_max = s_d3d.draw_count;   /* small across N flips: frames are small */
     s_small_streak = 0;
     return 1;
 }
@@ -690,6 +690,13 @@ static u32 s_duck_off = 0;   /* as RESOLVED (what the uploader sees)   */
 static double s_perf_tex = 0.0, s_perf_frame = 0.0, s_perf_vtx = 0.0, s_perf_rf = 0.0;
 /* [GUEST-PROF] window (5 s wall clock, never reset by the 20-frame [PERF]). */
 static double g_gp_vtx = 0.0, g_gp_rf = 0.0, g_gp_t0 = 0.0;
+/* [GUEST-PROF] split (cellGcmSys.c): nested leaf adds, the FIFO walker's own
+ * time, flip-wait time; g_gp_fence = GPU fence waits outside render_frame;
+ * s_gp_in_rf is set while render_frame runs (its fence waits are already in rf). */
+extern void cellGcm_gpx_nested_add(double s);
+extern void cellGcm_gpx_read(double* nested, double* fifo, double* flipw);
+static double g_gp_fence = 0.0, s_gpx_l_fifo = 0.0, s_gpx_l_flipw = 0.0;
+static int s_gp_in_rf = 0;
 static u32 g_gp_frames = 0;
 static double s_perf_gpu = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_pso = 0.0;
 static int s_perf_pso_calls = 0, s_perf_pso_miss = 0, s_perf_pso_hashbytes = 0;
@@ -1929,7 +1936,15 @@ static int fence_completed(u64 *completed)
     return 1;
 }
 
+static void wait_for_gpu_body(void);
 static void wait_for_gpu(void)
+{
+    if (!perf_on()) { wait_for_gpu_body(); return; }
+    const double _t0 = perf_now();
+    wait_for_gpu_body();
+    if (!s_gp_in_rf) { const double _d = perf_now() - _t0; g_gp_fence += _d; cellGcm_gpx_nested_add(_d); }
+}
+static void wait_for_gpu_body(void)
 {
     u64 completed;
     u32 fi = s_d3d.frame_index;
@@ -5920,6 +5935,7 @@ static void render_frame(void)
     }
 
     double _rf0 = perf_on() ? perf_now() : 0.0;
+    s_gp_in_rf = 1;
     u32 fi = s_d3d.frame_index;
 
     /* Drain the GPU before touching shared upload resources (vp_vb vertices,
@@ -7132,7 +7148,8 @@ static void render_frame(void)
         }
     }
 
-    if (perf_on()) { double _drf = perf_now() - _rf0; s_perf_rf += _drf; g_gp_rf += _drf; }
+    if (perf_on()) { double _drf = perf_now() - _rf0; s_perf_rf += _drf; g_gp_rf += _drf; cellGcm_gpx_nested_add(_drf); }
+    s_gp_in_rf = 0;
     /* MEMPEEK=<hex addr>:<n>: n big-endian floats at a guest address each frame,
      * with a min/max so a buffer of constants is distinguishable from real data. */
     { const char* mp = env_str("MEMPEEK", &s_env_mempeek);
@@ -7201,18 +7218,25 @@ static void render_frame(void)
         if (now - g_gp_t0 >= 5.0) {
             const double win = now - g_gp_t0, nfr = g_gp_frames ? (double)g_gp_frames : 1.0;
             const double rest = win - g_gp_vtx - g_gp_rf;
+            double _gn = 0.0, _gf = 0.0, _gw = 0.0; cellGcm_gpx_read(&_gn, &_gf, &_gw); (void)_gn;
+            const double fifo_w = _gf - s_gpx_l_fifo, flipw_w = _gw - s_gpx_l_flipw;
+            s_gpx_l_fifo = _gf; s_gpx_l_flipw = _gw;
+            double ppu_w = rest - fifo_w - flipw_w - g_gp_fence;
+            if (ppu_w < 0.0) { fprintf(stderr, "[GUEST-PROF] split residual %.2f ms (overlap, not clamped away)%c", 1000.0 * ppu_w / nfr, 10); }
             fprintf(stderr, "[GUEST-PROF] %.1f fps | per frame: vertex-expand %.2f ms (%.0f%%) | "
                             "render_frame %.2f ms (%.0f%%) | fifo+ppu/spu-wait %.2f ms (%.0f%%)%c",
                     g_gp_frames / win, 1000.0 * g_gp_vtx / nfr, 100.0 * g_gp_vtx / win,
                     1000.0 * g_gp_rf / nfr, 100.0 * g_gp_rf / win,
                     1000.0 * rest / nfr, 100.0 * rest / win, 10);
+            fprintf(stderr, "[GUEST-PROF] split per frame: rsx-fifo-work %.2f ms | vblank/flip-wait %.2f ms | gpu-fence-wait %.2f ms | ppu/spu %.2f ms%c",
+                    1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
                     (double)s_srv_writes / nfr, (double)s_srv_skips / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] VP_INMASK calls %u hit %u analyze %u inexact %u | flip holds %u per %.1f frames%c",
                     s_vim_calls, s_vim_hit, s_vim_analyze, s_vim_inexact, s_flip_holds, nfr, 10);
             s_vim_calls = s_vim_hit = s_vim_analyze = s_vim_inexact = 0; s_flip_holds = 0;
             s_srv_writes = s_srv_skips = 0;
-            g_gp_vtx = g_gp_rf = 0.0; g_gp_frames = 0; g_gp_t0 = now;
+            g_gp_vtx = g_gp_rf = g_gp_fence = 0.0; g_gp_frames = 0; g_gp_t0 = now;
         }
         if (++s_n % 20 == 0) {
             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
@@ -8433,7 +8457,7 @@ static void vp_attrs_dbg(const rsx_state* state)
 /* [GUEST-PROF] vertex expansion, measured where every upload_* is dispatched
  * (record time, guest thread). Covers all primitive paths, indexed and not. */
 static double gp_now(void) { return perf_on() ? perf_now() : 0.0; }
-static void gp_vtx_add(double t0) { if (t0 > 0.0) g_gp_vtx += perf_now() - t0; }
+static void gp_vtx_add(double t0) { if (t0 > 0.0) { const double _d = perf_now() - t0; g_gp_vtx += _d; cellGcm_gpx_nested_add(_d); } }
 
 static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
 {

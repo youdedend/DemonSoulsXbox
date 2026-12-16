@@ -727,6 +727,19 @@ void cellGcmSetFlipMode(u32 mode)
     s_flip_mode = mode;
 }
 
+/* [GUEST-PROF] split counters (seconds), read by the video backend. Leaf
+ * regions (draw record time, render_frame, out-of-frame GPU fence waits, flip
+ * waits) add into g_gpx_nested_s, so the FIFO walker's own time excludes them.
+ * Same single-guest-thread assumption as the existing vertex/render split. */
+unsigned long long ps3_qpc_us(void);
+static double gpx_now(void) { return (double)ps3_qpc_us() * 1e-6; }
+double g_gpx_nested_s = 0.0, g_gpx_fifo_s = 0.0, g_gpx_flipw_s = 0.0;
+void cellGcm_gpx_nested_add(double s) { g_gpx_nested_s += s; }
+void cellGcm_gpx_read(double* nested, double* fifo, double* flipw)
+{
+    *nested = g_gpx_nested_s; *fifo = g_gpx_fifo_s; *flipw = g_gpx_flipw_s;
+}
+
 /* NID: 0xC44D8F34 */
 void cellGcmSetWaitFlip(void)
 {
@@ -737,8 +750,10 @@ void cellGcmSetWaitFlip(void)
 #ifdef _WIN32
     __declspec(dllimport) void __stdcall Sleep(unsigned long);
 #endif  /* elsewhere: runtime/platform/win32_compat.h */
+    const double _fw0 = gpx_now();
     for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++)
         Sleep(1);
+    { const double _fwd = gpx_now() - _fw0; g_gpx_flipw_s += _fwd; g_gpx_nested_s += _fwd; }
     /* A flip still WAITING after the bound is left to the tick. Forcing DONE
      * here skipped its completion: the tick only completes WAITING flips, so
      * the flip handler never ran for it, and inFAMOUS 2, whose handler writes
@@ -2326,7 +2341,16 @@ static void gcm_vflip_fire(const char* how)
 /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
  * on every semaphore method. getenv walks the whole environment and showed in
  * RSX-thread profiles, so each is read once and cached, like the other knobs. */
+static void gcm_rsx_process_fifo_unlocked_body(void);
+/* The walker's own time: total minus the leaf regions nested inside it. */
 static void gcm_rsx_process_fifo_unlocked(void)
+{
+    const double _w0 = gpx_now(), _n0 = g_gpx_nested_s;
+    gcm_rsx_process_fifo_unlocked_body();
+    const double _self = (gpx_now() - _w0) - (g_gpx_nested_s - _n0);
+    g_gpx_fifo_s += _self > 0.0 ? _self : 0.0;
+}
+static void gcm_rsx_process_fifo_unlocked_body(void)
 {
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
       extern unsigned long long ps3_ms_now(void);

@@ -120,6 +120,8 @@ private:
     void refresh_browser(std::string path);
     void refresh_hardware();
     void load_persisted_preferences();
+    void load_des_ini();   /* LocalState\des.ini -> Options > Game settings */
+    void save_des_ini();   /* the page's changes, merged into des.ini atomically */
     void persist_preferences();
     void apply_quality_settings();
     void persist_game_path(std::string const& path);

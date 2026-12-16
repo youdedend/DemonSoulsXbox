@@ -1098,10 +1098,12 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
      * "no video" path instead of deadlocking during setup. No decoder on this
      * machine (PS3_SAIL_DECODER=none, or no MPEG-2 decoder in Windows) is the
      * same answer when the title supplies an allocator, i.e. means to play. */
-    if (getenv("PS3_NO_SAIL")) {
+    /* Read by value, not presence: des.ini's Cutscenes=Enable writes
+     * PS3_NO_SAIL=0, and that must not skip the movies. */
+    { const char* _ns = getenv("PS3_NO_SAIL"); if (_ns && _ns[0] != '0') {
         printf("[cellSail] PS3_NO_SAIL -- reporting player creation failure\n");
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    }
+    } }
 
     sail_zero_guest(pSelf, SAIL_PLAYER_CLEAR);
 

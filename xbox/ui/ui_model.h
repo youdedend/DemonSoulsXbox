@@ -14,11 +14,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "ui_guide.h"
+#include "des_ini.h"
 
 namespace xbox::ui {
 
@@ -509,7 +511,7 @@ class UiModel {
 public:
     enum class Effect {
         None, Launch, Rescan, BrowserOpen, BrowserEnter, BrowserUp, ChooseFolder,
-        ClearSavedPath, ExportLogs, HardwareDryRun, SettingsChanged
+        ClearSavedPath, ExportLogs, HardwareDryRun, SettingsChanged, SaveDesIni
     };
 
     Tab tab() const { return tab_; }
@@ -641,7 +643,40 @@ public:
 
     std::vector<Row> ScannerRows() const { return BuildScannerRows(scan_); }
     std::vector<Row> SystemRows() const { return BuildSystemRows(hw_); }
-    std::vector<SettingRow> SettingsRows() const { return BuildSettingsRows(settings_, hw_.width, hw_.height); }
+    std::vector<SettingRow> SettingsRows() const {
+        return desPage_ ? DesRows() : BuildSettingsRows(settings_, hw_.width, hw_.height);
+    }
+
+    /* Options > Game settings (des.ini). Y opens the page; B saves what changed
+     * and goes back. Values come from the file, else the table default. */
+    bool desPage() const { return desPage_; }
+    int desFocusField() const { return settingsFocus_; }
+    std::map<std::string, std::string> const& DesDirty() const { return desDirty_; }
+    void SetDesFile(std::map<std::string, std::string> values) {
+        desFile_ = std::move(values);
+        desDirty_.clear();
+        focusRev_++;
+        screenRev_++;
+    }
+    /* After the shell has written the changes: they are now the file's values. */
+    void MarkDesSaved() {
+        for (auto const& kv : desDirty_) desFile_[kv.first] = kv.second;
+        desDirty_.clear();
+        focusRev_++;
+    }
+    std::string DesValueOf(DesField const& f) const {
+        auto d = desDirty_.find(f.key);
+        if (d != desDirty_.end() && DesOptionIndex(f, d->second) >= 0) return d->second;
+        auto v = desFile_.find(f.key);
+        if (v != desFile_.end() && DesOptionIndex(f, v->second) >= 0) return v->second;
+        return f.defaultValue;
+    }
+    std::vector<SettingRow> DesRows() const {
+        std::vector<SettingRow> rows;
+        for (auto const& f : DesFields())
+            rows.push_back({f.label, DesOptionLabel(f, DesValueOf(f)), false});
+        return rows;
+    }
     /* In-game L3+R3 menu action: turn direct boot off. Returns true only
      * when the setting actually changed so the shell persists exactly once. */
     bool DisableDirectBoot() {
@@ -667,17 +702,40 @@ public:
 
     Effect Apply(Action a) {
         switch (a) {
-        case Action::TabPrev: CloseBrowserForTabSwitch(); SetTab(Tab(((int)tab_ + kTabCount - 1) % kTabCount)); break;
-        case Action::TabNext: CloseBrowserForTabSwitch(); SetTab(Tab(((int)tab_ + 1) % kTabCount)); break;
+        case Action::TabPrev: {
+            CloseBrowserForTabSwitch();
+            const Effect e = LeaveDesPage();
+            SetTab(Tab(((int)tab_ + kTabCount - 1) % kTabCount));
+            if (e != Effect::None) return e;
+            break;
+        }
+        case Action::TabNext: {
+            CloseBrowserForTabSwitch();
+            const Effect e = LeaveDesPage();
+            SetTab(Tab(((int)tab_ + 1) % kTabCount));
+            if (e != Effect::None) return e;
+            break;
+        }
         case Action::Back:
             if (tab_ == Tab::Scanner && browserMode_) {
                 if (browserPath_.empty()) CloseBrowser();
                 else return Effect::BrowserUp;
+            } else if (tab_ == Tab::Settings && desPage_) {
+                return LeaveDesPage();
             } else if (tab_ != Tab::Home) SetTab(Tab::Home);
             break;
         case Action::Rescan: return Effect::Rescan;
         case Action::SelectFolder:
         case Action::ExportLogs:
+            if (tab_ == Tab::Settings && a == Action::SelectFolder) {
+                if (!desPage_) {
+                    desPage_ = true;
+                    settingsFocus_ = 0;
+                    focusRev_++;
+                    screenRev_++;
+                }
+                break;
+            }
             if (tab_ == Tab::Scanner) return browserMode_ ? Effect::ChooseFolder : OpenBrowser();
             if (tab_ == Tab::Logs) return Effect::ExportLogs;
             return OpenBrowser();
@@ -759,7 +817,8 @@ private:
             const int v = std::max(0, std::min(4, chapter_ + d));
             if (v != chapter_) { chapter_ = v; focusRev_++; scroll_[(int)Tab::Guide] = 0; }
         } else if (tab_ == Tab::Settings) {
-            const int v = std::max(0, std::min(17, settingsFocus_ + d));
+            const int last = desPage_ ? (int)DesFields().size() - 1 : 17;
+            const int v = std::max(0, std::min(last, settingsFocus_ + d));
             if (v != settingsFocus_) { settingsFocus_ = v; focusRev_++; }
         } else if (tab_ == Tab::Logs && debugColumn_ == 0) {
             const int v = std::max(0, std::min(3, debugFocus_ + d));
@@ -772,7 +831,31 @@ private:
             if (v != browserFocus_) { browserFocus_ = v; focusRev_++; }
         } else Scroll(tab_, d);
     }
+    Effect LeaveDesPage() {
+        if (!(tab_ == Tab::Settings && desPage_)) return Effect::None;
+        desPage_ = false;
+        settingsFocus_ = 0;
+        focusRev_++;
+        screenRev_++;
+        return desDirty_.empty() ? Effect::None : Effect::SaveDesIni;
+    }
+    /* Left/Right or A on a game row: step through its options. Staged in
+     * desDirty_; nothing is written until B (LeaveDesPage). */
+    Effect AdjustDes(int d) {
+        const auto& fields = DesFields();
+        const int i = settingsFocus_;
+        if (i < 0 || i >= (int)fields.size()) return Effect::None;
+        const DesField& f = fields[(size_t)i];
+        const int cur = DesOptionIndex(f, DesValueOf(f));
+        const int n = (int)f.options.size();
+        const int next = std::max(0, std::min(n - 1, (cur < 0 ? 0 : cur) + d));
+        if (next == cur) return Effect::None;
+        desDirty_[f.key] = f.options[(size_t)next].value;
+        focusRev_++;
+        return Effect::None;
+    }
     Effect AdjustSetting(int d) {
+        if (desPage_) return AdjustDes(d);
         const int i = settingsFocus_;
         bool changed = true;
         switch (i) {
@@ -815,6 +898,7 @@ private:
         } else if (tab_ == Tab::Scanner) {
             return browserMode_ ? Effect::BrowserEnter : OpenBrowser();
         } else if (tab_ == Tab::Settings) {
+            if (desPage_) return AdjustDes(+1);
             if (settingsFocus_ == 14) return OpenBrowser();
             if (settingsFocus_ == 15) return Effect::ClearSavedPath;
             return AdjustSetting(+1);
@@ -843,6 +927,9 @@ private:
     int chapter_ = 0;
     int guideColumn_ = 0;
     int settingsFocus_ = 0;
+    bool desPage_ = false;                      /* Options > Game settings open */
+    std::map<std::string, std::string> desFile_;   /* des.ini values as read */
+    std::map<std::string, std::string> desDirty_;  /* changed on the page, not yet saved */
     int debugFocus_ = 0;
     int debugColumn_ = 0;
     int browserFocus_ = 0;

@@ -548,6 +548,61 @@ static void TestGuide() {
     CHECK(true, "every guide line fits a 78-column panel");
 }
 
+/* des.ini: parse, merge (comments and unknown keys kept), and the Options >
+ * Game settings page: open with Y, stage with Left/Right, save on B. */
+static void TestDesIni() {
+    using namespace xbox::ui;
+    auto v = DesIniValues("# c\nTEX_DEPTH = 0 \nPS3_NO_SAIL=0\r\nFOO=bar\n");
+    CHECK(v["TEX_DEPTH"] == "0" && v["PS3_NO_SAIL"] == "0" && v["FOO"] == "bar" && v.size() == 3,
+          "des.ini parses KEY=VALUE, trims, and ignores comments");
+
+    const std::string merged = DesIniMerge("\xEF\xBB\xBF# mine\nFOO=bar\nTEX_DEPTH=1\n",
+                                           {{"TEX_DEPTH", "0"}, {"DES_HUD", "2"}});
+    CHECK(merged == "# mine\nFOO=bar\nTEX_DEPTH=0\nDES_HUD=2\n",
+          "des.ini merge keeps comments and unknown keys, drops the BOM, replaces and appends");
+    CHECK(DesIniMerge("", {{"PS3_NO_SAIL", "0"}}) == "PS3_NO_SAIL=0\n",
+          "des.ini created from nothing has one KEY=VALUE per line, LF endings");
+    CHECK(DesIniMerge("A=1\r\nB=2", {{"A", "9"}}) == "A=9\nB=2\n",
+          "des.ini merge normalises CRLF to LF and keeps a last line without newline");
+
+    const auto& f = DesFields();
+    CHECK(f.size() == 8 && f[5].key == "DES_GAMMA" && f[5].options.size() == 13 &&
+          f[5].options.front().value == "0.80" && f[5].options.back().value == "1.40",
+          "des.ini table: 8 settings, gamma 0.80..1.40 in 0.05 steps");
+
+    UiModel m;
+    m.SetDesFile(DesIniValues("TEX_DEPTH=7\nPS3_NO_SAIL=0\n"));
+    for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
+    CHECK(m.Apply(Action::SelectFolder) == UiModel::Effect::None && m.desPage(),
+          "Y on Options opens Game settings");
+    CHECK(m.SettingsRows().size() == 8, "Game settings lists the eight des.ini settings");
+    CHECK(m.SettingsRows()[0].value == "ON (2048px PCF)",
+          "an invalid value in des.ini shows the default, not the raw text");
+    CHECK(m.SettingsRows()[7].value == "Enable", "PS3_NO_SAIL=0 shows Enable");
+    CHECK(m.Apply(Action::Left) == UiModel::Effect::None && m.DesDirty().empty(),
+          "Left at the first option of TEX_DEPTH changes nothing (the value clamps)");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::None && m.DesDirty().count("TEX_DEPTH") == 1 &&
+          m.DesDirty().at("TEX_DEPTH") == "0", "Right stages TEX_DEPTH=0 without writing");
+    CHECK(m.SettingsRows()[0].value == "OFF (Faster)", "the staged value shows at once");
+    CHECK(m.Apply(Action::Back) == UiModel::Effect::SaveDesIni && !m.desPage() && m.tab() == Tab::Settings,
+          "B saves the page and returns to Options");
+    m.MarkDesSaved();
+    CHECK(m.DesDirty().empty(), "after the write the staged values are the file's values");
+    m.Apply(Action::SelectFolder);
+    CHECK(m.Apply(Action::Back) == UiModel::Effect::None && !m.desPage(),
+          "leaving the page with no changes writes nothing");
+    m.Apply(Action::SelectFolder);
+    m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 3, "D-Pad moves between game rows");
+    CHECK(m.Apply(Action::TabPrev) == UiModel::Effect::None && m.tab() == Tab::Scanner && !m.desPage(),
+          "LB from the page with no changes leaves the page and writes nothing");
+    m.Apply(Action::TabNext);
+    m.Apply(Action::SelectFolder); m.Apply(Action::Left);
+    CHECK(m.Apply(Action::TabNext) == UiModel::Effect::SaveDesIni && m.tab() == Tab::Logs,
+          "RB from the page with a staged change saves it on the way out");
+}
+
+
 int main() {
     TestTabs();
     TestHomeFocusAndSelect();
@@ -597,6 +652,7 @@ int main() {
     TestGate2SettingsAndBrowser();
     TestGate2DebugControls();
     TestGuide();
+    TestDesIni();
 
     if (failures) {
         std::printf("\nUI MODEL TEST FAILED (%d of %d)\n", failures, checks);
