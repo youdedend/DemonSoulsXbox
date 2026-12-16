@@ -43,7 +43,7 @@ inline const std::vector<DesField>& DesFields() {
             "30 FPS is the original pacing. 60 FPS is experimental.", false,
             {{"0", "30 FPS (Original)"}, {"1", "60 FPS (Experimental)"}}});
         f.push_back({"DES_RES", "Resolution", "auto",
-            "Internal render resolution (16:9). Auto keeps today's choice.", false,
+            "Not applied in this build yet: the console output mode is fixed. Auto keeps today's choice.", false,
             {{"auto", "Auto (today)"}, {"720p", "720p"}, {"1080p", "1080p"},
              {"1440p", "1440p"}, {"4k", "4K"}}});
         f.push_back({"DES_VSYNC", "VSync", "1",
@@ -53,15 +53,15 @@ inline const std::vector<DesField>& DesFields() {
             "Texture filtering quality at oblique angles. Auto keeps today's choice.", false,
             {{"auto", "Auto"}, {"1", "1x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"}}});
         DesField gamma{"DES_GAMMA", "Brightness / Gamma", "1.00",
-            "Display gamma, 0.80 (darker) to 1.40 (brighter), steps of 0.05.", false, {}};
+            "Not applied in this build yet: needs a final shader pass. 0.80 darker to 1.40 brighter.", false, {}};
         for (int i = 0; i <= 12; i++) {
             char buf[16];
             std::snprintf(buf, sizeof buf, "%.2f", 0.80 + 0.05 * i);
             gamma.options.push_back({buf, buf});
         }
         f.push_back(gamma);
-        f.push_back({"DES_HUD", "Performance HUD", "0",
-            "OFF hides it. FPS Only shows the frame rate. Full Debug shows the timing breakdown.", false,
+        f.push_back({"DES_HUD", "Performance HUD", "2",
+            "OFF hides it. FPS Only shows the frame rate. Full Debug (the default) shows the timing breakdown.", false,
             {{"0", "OFF"}, {"1", "FPS Only"}, {"2", "Full Debug"}}});
         f.push_back({"PS3_NO_SAIL", "Cutscenes", "1",
             "Skip plays the game without its movies. Enable plays them.", true,

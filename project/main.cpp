@@ -129,6 +129,8 @@ uint64_t ppu_guest_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
 /* The GCM half of the frame clock. */
 void     cellGcmTickVBlank(void);
 void     cellGcmTickFlip(void);
+unsigned long long ps3_qpc_us(void);                 /* cellGcmSys.c */
+void     cellGcm_gpx_loop_add(double sleep_s, double pump_s);   /* [GUEST-PROF] split */
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 unsigned cellGcm_flip_request_count(void);
@@ -226,7 +228,9 @@ static DWORD WINAPI frame_clock(LPVOID)
     ULONGLONG next_tick = GetTickCount64();
 
     for (;;) {
-        Sleep(4);
+        { const unsigned long long _s0 = ps3_qpc_us();
+          Sleep(4);
+          cellGcm_gpx_loop_add((double)(ps3_qpc_us() - _s0) * 1e-6, 0.0); }
         ULONGLONG now = GetTickCount64();
 
         int fired = 0;
@@ -262,7 +266,10 @@ static DWORD WINAPI frame_clock(LPVOID)
             }
             cellGcm_rsx_process_fifo();
 
-            if (rsx_backend_pump() != 0) {
+            const unsigned long long _pu0 = ps3_qpc_us();
+            const int _pr = rsx_backend_pump();
+            cellGcm_gpx_loop_add(0.0, (double)(ps3_qpc_us() - _pu0) * 1e-6);
+            if (_pr != 0) {
                 rsx_ok = 0;              /* window closed */
                 /* ...so quit, as the console's Quit Game does, instead of
                  * leaving the game running with no window. */

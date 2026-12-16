@@ -739,6 +739,18 @@ void cellGcm_gpx_read(double* nested, double* fifo, double* flipw)
 {
     *nested = g_gpx_nested_s; *fifo = g_gpx_fifo_s; *flipw = g_gpx_flipw_s;
 }
+/* Main thread present loop (project/main.cpp): its Sleep(4) idle wait and the
+ * window message pump. Both run outside the FIFO walker and render_frame, so
+ * the [GUEST-PROF] split subtracts them from the residual bucket. */
+double g_gpx_loop_sleep_s = 0.0, g_gpx_loop_pump_s = 0.0;
+void cellGcm_gpx_loop_add(double sleep_s, double pump_s)
+{
+    g_gpx_loop_sleep_s += sleep_s; g_gpx_loop_pump_s += pump_s;
+}
+void cellGcm_gpx_loop_read(double* sleep_s, double* pump_s)
+{
+    *sleep_s = g_gpx_loop_sleep_s; *pump_s = g_gpx_loop_pump_s;
+}
 
 /* NID: 0xC44D8F34 */
 void cellGcmSetWaitFlip(void)

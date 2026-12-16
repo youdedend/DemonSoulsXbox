@@ -696,6 +696,8 @@ static double g_gp_vtx = 0.0, g_gp_rf = 0.0, g_gp_t0 = 0.0;
 extern void cellGcm_gpx_nested_add(double s);
 extern void cellGcm_gpx_read(double* nested, double* fifo, double* flipw);
 static double g_gp_fence = 0.0, s_gpx_l_fifo = 0.0, s_gpx_l_flipw = 0.0;
+extern void cellGcm_gpx_loop_read(double* sleep_s, double* pump_s);
+static double s_gpx_l_lsleep = 0.0, s_gpx_l_lpump = 0.0;
 static int s_gp_in_rf = 0;
 static u32 g_gp_frames = 0;
 static double s_perf_gpu = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_pso = 0.0;
@@ -1043,7 +1045,9 @@ void rsx_d3d12_backend_trim(void)
 static int d3d12_vsync_off(void)
 {
     static int off = -1;
-    if (off < 0) { const char* e = getenv("D3D12_VSYNC"); off = e && *e == '0'; }
+    if (off < 0) { const char* e = getenv("D3D12_VSYNC");
+                   if (!e || !*e) e = getenv("DES_VSYNC");   /* des.ini; D3D12_VSYNC wins */
+                   off = e && *e == '0'; }
     return off;
 }
 
@@ -2848,6 +2852,15 @@ static D3D12_TEXTURE_ADDRESS_MODE rsx_wrap(u32 w)
 /* Sampler from the guest's TEXTURE_ADDRESS (wrap S [3:0], T [11:8], R [19:16]),
  * TEXTURE_FILTER (LOD bias [12:0] signed x/256, min [18:16], mag [26:24]) and
  * TEXTURE_CONTROL0 (max anisotropy [6:4]) and BORDER_COLOR (ARGB). */
+/* des.ini DES_ANISO: 1, 4, 8 or 16 overrides the guest's TEXTURE_CONTROL0
+ * anisotropy on every linear-filtered sampler; auto (absent) keeps it. */
+static int des_aniso_override(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DES_ANISO"); const int n = e ? atoi(e) : 0;
+                 v = (n == 1 || n == 4 || n == 8 || n == 16) ? n : 0; }
+    return v;
+}
 static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
 {
     const u32 addr = k[0], filter = k[1], ctrl0 = k[2], border = k[3];
@@ -2857,9 +2870,10 @@ static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
     const int mag_lin = magf == 2 || magf == 4;
     static const u8 aniso[8] = { 1, 2, 4, 6, 8, 10, 12, 16 };
     memset(s, 0, sizeof *s);
-    if (aniso[(ctrl0 >> 4) & 7u] > 1 && min_lin && mag_lin) {
+    const u32 want = des_aniso_override() ? (u32)des_aniso_override() : aniso[(ctrl0 >> 4) & 7u];
+    if (want > 1 && min_lin && mag_lin) {
         s->Filter = D3D12_FILTER_ANISOTROPIC;
-        s->MaxAnisotropy = aniso[(ctrl0 >> 4) & 7u];
+        s->MaxAnisotropy = want;
     } else {
         s->Filter = (D3D12_FILTER)((min_lin << 4) | (mag_lin << 2) | mip_lin);
         s->MaxAnisotropy = 1;
@@ -7221,7 +7235,10 @@ static void render_frame(void)
             double _gn = 0.0, _gf = 0.0, _gw = 0.0; cellGcm_gpx_read(&_gn, &_gf, &_gw); (void)_gn;
             const double fifo_w = _gf - s_gpx_l_fifo, flipw_w = _gw - s_gpx_l_flipw;
             s_gpx_l_fifo = _gf; s_gpx_l_flipw = _gw;
-            double ppu_w = rest - fifo_w - flipw_w - g_gp_fence;
+            double _ls = 0.0, _lp = 0.0; cellGcm_gpx_loop_read(&_ls, &_lp);
+            const double lsleep_w = _ls - s_gpx_l_lsleep, lpump_w = _lp - s_gpx_l_lpump;
+            s_gpx_l_lsleep = _ls; s_gpx_l_lpump = _lp;
+            double ppu_w = rest - fifo_w - flipw_w - g_gp_fence - lsleep_w - lpump_w;
             if (ppu_w < 0.0) { fprintf(stderr, "[GUEST-PROF] split residual %.2f ms (overlap, not clamped away)%c", 1000.0 * ppu_w / nfr, 10); }
             fprintf(stderr, "[GUEST-PROF] %.1f fps | per frame: vertex-expand %.2f ms (%.0f%%) | "
                             "render_frame %.2f ms (%.0f%%) | fifo+ppu/spu-wait %.2f ms (%.0f%%)%c",
@@ -7230,6 +7247,8 @@ static void render_frame(void)
                     1000.0 * rest / nfr, 100.0 * rest / win, 10);
             fprintf(stderr, "[GUEST-PROF] split per frame: rsx-fifo-work %.2f ms | vblank/flip-wait %.2f ms | gpu-fence-wait %.2f ms | ppu/spu %.2f ms%c",
                     1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
+            fprintf(stderr, "[GUEST-PROF] loop split per frame: main-loop-sleep %.2f ms | window-pump %.2f ms%c",
+                    1000.0 * lsleep_w / nfr, 1000.0 * lpump_w / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
                     (double)s_srv_writes / nfr, (double)s_srv_skips / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] VP_INMASK calls %u hit %u analyze %u inexact %u | flip holds %u per %.1f frames%c",
@@ -7392,7 +7411,9 @@ skip_dump_consider: ;
      * still RENDER_TARGET, before the end-of-frame PRESENT barrier. HUD=0
      * disables it; default is on (user ask: "show performance on screen"). */
     { static int hud = -1;
-      if (hud < 0) { const char* e = getenv("HUD"); hud = e ? atoi(e) : 1; }
+      if (hud < 0) { const char* e = getenv("DES_HUD");   /* des.ini: 0 off, 1 FPS only, 2 full */
+                     if (e && *e) hud = atoi(e) != 0;
+                     else { e = getenv("HUD"); hud = e ? atoi(e) : 1; } }
       if (hud && s_d3d.rtv_heap && s_d3d.cmd_list) {
           D3D12_CPU_DESCRIPTOR_HANDLE hrtv = {0};
           s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &hrtv);

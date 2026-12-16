@@ -400,6 +400,9 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
                  1000.0 / g_rsx_hud.fps);
     else
         snprintf(l0, sizeof l0, "FPS   --.-");
+    /* des.ini DES_HUD=1: FPS line only. 2 (or absent) keeps the full block. */
+    static int fps_only = -1;
+    if (fps_only < 0) { const char* e = getenv("DES_HUD"); fps_only = (e && *e == '1'); }
     snprintf(l1, sizeof l1, "guest %.0f%%   pso %.2fs   miss %d   fp %d",
              g_rsx_hud.guest_pct, g_rsx_hud.pso_s, g_rsx_hud.miss,
              g_rsx_hud.fp_n);
@@ -408,13 +411,15 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
              g_rsx_hud.nverts / 1000.0);
     snprintf(l3, sizeof l3, "render %.2fs   %ux%u", g_rsx_hud.rf_s, w, h);
     n = hud_line(v, n, l0, HUD_X0, HUD_Y0, (float)w, (float)h, NULL);
-    n = hud_line(v, n, l1, HUD_X0, HUD_Y0 + HUD_LINE_H, (float)w, (float)h, NULL);
-    n = hud_line(v, n, l2, HUD_X0, HUD_Y0 + 2 * HUD_LINE_H, (float)w, (float)h, NULL);
-    n = hud_line(v, n, l3, HUD_X0, HUD_Y0 + 3 * HUD_LINE_H, (float)w, (float)h, NULL);
+    if (!fps_only) {
+        n = hud_line(v, n, l1, HUD_X0, HUD_Y0 + HUD_LINE_H, (float)w, (float)h, NULL);
+        n = hud_line(v, n, l2, HUD_X0, HUD_Y0 + 2 * HUD_LINE_H, (float)w, (float)h, NULL);
+        n = hud_line(v, n, l3, HUD_X0, HUD_Y0 + 3 * HUD_LINE_H, (float)w, (float)h, NULL);
+    }
     /* L3+R3 menu (owner request 2026-12-12): two rows under the stats.
      * cellPad owns the state; row 0 turns direct boot off (the shell
      * persists it, effective next launch), row 1 / B closes. */
-    if (g_rsx_menu.open) {
+    if (g_rsx_menu.open && !fps_only) {
         char m0[64], m1[80], m2[48];
         snprintf(m0, sizeof m0, "MENU   hold L3+R3 to reopen");
         snprintf(m1, sizeof m1, "%c Turn off direct boot%s",
