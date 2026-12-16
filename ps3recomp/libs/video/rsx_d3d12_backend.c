@@ -24,6 +24,7 @@
 #include "rsx_present_policy.h"
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
+#include "rsx_vertex_formats.h"
 #include "rsx_texture_layout.h"
 #include "rsx_strip_restart.h"
 #include <stdio.h>
@@ -80,15 +81,14 @@
  * with the LAST pass's constants. */
 #define VP_CB_STRIDE      8448
 /* b1 per-draw FP slot: fp_constants[N] + fp_alpha, N = the program's inline
- * constant count (min 1). The walk is capped by construction at 128 slots
- * (4096-byte ucode / 32 bytes per instruction+slot), so the worst case is
- * (128+1) float4 = 2064 B, rounded up to D3D12's 256-byte CBV alignment.
- * The old 1280-byte stride covered only N <= 79: fp=0x014A3C81 (>64 consts)
- * pushed fp_alpha past the end of its slot, and the 64-slot declaration cap
- * made the emitter's fp_constants[i>=64] reads fail D3DCompile with
- * X3504 array-index-out-of-bounds, 1048 cache misses, 15.25 s of pso time
- * and a 0.64 FPS Tutorial. */
-#define VP_FPCB_STRIDE    2304
+ * constant count (min 1). Walk cap raised from 4096 B (128 consts) to 16384 B
+ * (512 consts): Demon's Souls tunnel/camera-fade character shaders
+ * (fp=0x014A5881, fp=0x01474C01) exceeded 4096 B, failed decompile, and fell
+ * back to vpso (wrong VS -> giant unskinned black silhouette). Worst-case b1
+ * size is (512+1) float4 = 8208 B, rounded up to 256-byte CBV alignment. */
+#define D3D12_FP_MAX_BYTES  16384u
+#define D3D12_FP_MAX_CONSTS 512u
+#define VP_FPCB_STRIDE      8448
 #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
 
 typedef struct {
@@ -510,10 +510,12 @@ static int s_seen_content = 0;        /* a batch with records has rendered */
 static void mark_flip_presented(void)
 {
     extern unsigned cellGcm_flip_request_count(void);
+    extern void cellGcm_des60_on_flip(void);
     const unsigned fc = cellGcm_flip_request_count();
     s_last_clear_boundary_flip = fc;
     s_last_clear_presented_flip = fc;
     s_any_presents++;
+    cellGcm_des60_on_flip();
 }
 
 /* ---- Persistent DXBC cache for the guest VP/FP compiles -------------------------
@@ -3225,7 +3227,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             if (dr->tex[gu].set)
                 gamma_masks[gu] = rsx_texture_gamma_mask(dr->tex[gu].fmt,
                     dr->tex[gu].ctrl1, dr->tex[gu].filter, dr->tex[gu].addr);
-        const u32 fetched = rsx_fp_texture_gamma_units(vm_base + off, 4096, gamma_masks);
+        const u32 fetched = rsx_fp_texture_gamma_units(vm_base + off, D3D12_FP_MAX_BYTES, gamma_masks);
         for (u32 gu = 0; gu < 16; gu++) {
             if (!(fetched & (1u << gu))) gamma_masks[gu] = 0;
             gamma_key = gamma_key * 31u + gamma_masks[gu];
@@ -3246,7 +3248,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     u32 shadow_mask = 0;
     memset(shadow, 0, sizeof(shadow));
     if (dr) {
-        const u32 sactive = rsx_fp_texture_units(vm_base + off, 4096);
+        const u32 sactive = rsx_fp_texture_units(vm_base + off, D3D12_FP_MAX_BYTES);
         for (u32 su = 0; su < 16; su++) {
             if (!(sactive & (1u << su)) || !dr->tex[su].set) continue;
             rsx_fp_shadow_desc_from_texture(&shadow[su], dr->tex[su].fmt, dr->tex[su].dim,
@@ -3284,7 +3286,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
          * used to be added before the memo check, so every memo HIT counted its
          * full program again -- the 110 MB reading was requested bytes. */
         if (consts_inline) {
-            u32 usz = rsx_fp_program_size(vm_base + off, 4096);
+            u32 usz = rsx_fp_program_size(vm_base + off, D3D12_FP_MAX_BYTES);
             if (usz == 0) usz = 64;
             s_perf_pso_hashbytes += (int)usz;
             uhash = 2166136261u;
@@ -3294,7 +3296,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             /* Per-frame memo of the code hash, keyed by the program's guest
              * offset. The hash covers instruction words only, and a program's
              * code does not change between two draws of one frame, so the
-             * 4 KB FNV walk runs once per program per frame instead of per
+             * FNV walk runs once per program per frame instead of per
              * draw. Direct-mapped, 512 entries. FP_HASHMEMO=0 restores the
              * per-draw hash. */
             static struct { u32 off, stamp, hash; } hm[512];
@@ -3305,10 +3307,10 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             if (hm_on && hm[hs].stamp == stamp && hm[hs].off == off) {
                 uhash = hm[hs].hash;
             } else {
-                u32 usz = rsx_fp_program_size(vm_base + off, 4096);
+                u32 usz = rsx_fp_program_size(vm_base + off, D3D12_FP_MAX_BYTES);
                 if (usz == 0) usz = 64;
                 s_perf_pso_hashbytes += (int)usz;
-                uhash = rsx_fp_code_hash(vm_base + off, 4096);
+                uhash = rsx_fp_code_hash(vm_base + off, D3D12_FP_MAX_BYTES);
                 if (hm_on) { hm[hs].off = off; hm[hs].stamp = stamp; hm[hs].hash = uhash; }
             }
         }
@@ -3430,16 +3432,16 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         /* Shadow compare + gamma in one pass (priority: shadow > gamma >
          * plain); with no active comparison this branch is not taken and the
          * two branches below are byte-identical to the pre-shadow build. */
-        n = rsx_fp_decompile_buffered_shadow_color_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
+        n = rsx_fp_decompile_buffered_shadow_color_ex(vm_base + off, D3D12_FP_MAX_BYTES, fp_ctrl, cube_mask,
                                                       shadow, gamma_masks, hlsl, sizeof(hlsl),
                                                       &fp_const_n);
     else if (gamma_key)
-        n = rsx_fp_decompile_buffered_color_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
+        n = rsx_fp_decompile_buffered_color_ex(vm_base + off, D3D12_FP_MAX_BYTES, fp_ctrl, cube_mask,
                                                gamma_masks, hlsl, sizeof(hlsl), &fp_const_n);
     else
-        n = rsx_fp_decompile_buffered_ex(vm_base + off, 4096, fp_ctrl, cube_mask,
+        n = rsx_fp_decompile_buffered_ex(vm_base + off, D3D12_FP_MAX_BYTES, fp_ctrl, cube_mask,
                                          hlsl, sizeof(hlsl), &fp_const_n);
-    if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); goto store; }
+    if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X n=%d sz=%u)\n", fp_addr, n, (unsigned)rsx_fp_program_size(vm_base + off, 65536u)); goto store; }
     /* FP_LIST=1: every program the title actually compiles, with its size. A
      * fragment program that hangs the GPU shows up here as an implausible
      * instruction count long before it shows up as a TDR. */
@@ -4658,10 +4660,10 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             extern u32 cellGcmResolveLocated(int, u32);
             u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1,
                                              dr->fp_addr & ~0x3u);
-            /* 128 = the walk maximum (4096/32), matching the declared
-             * fp_constants[] length so fp_alpha lands at float 4*N. */
+            /* D3D12_FP_MAX_CONSTS = walk maximum (16384/32 = 512), matching
+             * the declared fp_constants[] length so fp_alpha lands at 4*N. */
             if (vm_base && foff != 0xFFFFFFFFu)
-                fp_n = (u32)rsx_fp_extract_consts(vm_base + foff, 4096, ts, 128);
+                fp_n = (u32)rsx_fp_extract_consts(vm_base + foff, D3D12_FP_MAX_BYTES, ts, D3D12_FP_MAX_CONSTS);
             /* FPK_DBG=1: the fragment constants as the shader will see them.
              * A program whose only output is fp_k[0].xxxx renders black if
              * those constants never arrive, which looks identical from the
@@ -7071,6 +7073,7 @@ static void render_frame(void)
                                                 dr->fp_ctrl, dr->cmask, dr->cull,
                                                 dr_cube_mask(dr), dr->zs_key,
                                                 fp_force_want(dr), dr) : NULL;
+                if (dr->fp_addr && !dpso) continue;
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
                                                          dpso ? dpso : vpso);
                 s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, dr->stencil_ref & 0xFFu);
@@ -8294,7 +8297,63 @@ static void vs_arrays(const rsx_state* st, u32 prim, u32 count)
  *  page[n]   -- attribute n's memo of its last resolved 1 MB guest page
  *               (rsx_fetch_attrib_pc). Reset per draw: the IO map may change
  *               between draws. */
-static struct { u32 attr_mask; rsx_vf_page page[16]; } s_vf = { 0xFFFFu, {{0}} };
+typedef struct {
+    u32 off_base;
+    u32 stride;
+    u32 freq;
+    u32 page_key;
+    u32 page_base;
+    u8  idx;
+    u8  type;
+    u8  size;
+    u8  dma_main;
+    u8  freq_mode;   /* 0 = plain, 1 = divide (vi / freq), 2 = modulo (vi % freq) */
+} VFActiveAttr;
+
+static struct {
+    u32 attr_mask;
+    u32 nactive;
+    int pos_dbg_pending;
+    VPSlot base[16];
+    VFActiveAttr active[16];
+    rsx_vf_page page[16];
+} s_vf = { 0xFFFFu, 0, 0, {{{0}}}, {{0}}, {{0}} };
+
+static float s_vf_half_lut[65536];
+static float s_vf_s1_lut[65536];
+static float s_vf_ub_lut[256];
+static int   s_vf_luts_ready = 0;
+
+static void vf_init_luts(void)
+{
+    if (s_vf_luts_ready) return;
+    for (u32 h = 0; h < 65536u; h++) {
+        u32 sgn = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;
+        if (exp == 0)        f = sgn << 31;
+        else if (exp == 31)  f = (sgn << 31) | 0x7F800000u | (man << 13);
+        else                 f = (sgn << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+        memcpy(&s_vf_half_lut[h], &f, 4);
+        s_vf_s1_lut[h] = rsx_s1_to_float((s16)(u16)h);
+    }
+    for (u32 b = 0; b < 256u; b++)
+        s_vf_ub_lut[b] = (float)b / 255.0f;
+    s_vf_luts_ready = 1;
+}
+
+static inline float vf_rd_bef(const u8* p)
+{
+    u32 w;
+    memcpy(&w, p, 4);
+#ifdef _MSC_VER
+    w = (u32)_byteswap_ulong((unsigned long)w);
+#else
+    w = ((w >> 24) & 0xFFu) | ((w >> 8) & 0xFF00u) |
+        ((w << 8) & 0xFF0000u) | ((w << 24) & 0xFF000000u);
+#endif
+    float f;
+    memcpy(&f, &w, 4);
+    return f;
+}
 
 /* Input mask of the current vertex program. Memoised on the ucode bytes
  * (memcmp against the last analysed copy). VP_INMASK=0 disables. Any doubt
@@ -8326,8 +8385,35 @@ static u32 vp_input_mask(const rsx_state* st)
 
 static void vf_begin_draw(const rsx_state* st)
 {
+    if (!s_vf_luts_ready) vf_init_luts();
     s_vf.attr_mask = vp_input_mask(st);
-    for (int i = 0; i < 16; i++) s_vf.page[i].key = RSX_VF_PAGE_INVALID;
+    s_vf.nactive = 0;
+    s_vf.pos_dbg_pending = 1;
+    if (!st) return;
+    memcpy(s_vf.base, st->vertex_data4f, sizeof(s_vf.base));
+    static int nofreq = -1;
+    if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
+    for (int i = 0; i < 16; i++) {
+        s_vf.page[i].key = RSX_VF_PAGE_INVALID;
+        const rsx_vertex_attrib* a = &st->vertex_attribs[i];
+        if (!a->enabled || a->stride == 0 || !((s_vf.attr_mask >> i) & 1u))
+            continue;
+        VFActiveAttr* e = &s_vf.active[s_vf.nactive++];
+        e->idx = (u8)i;
+        e->type = (u8)a->type;
+        e->size = (u8)(a->size ? (a->size > 4 ? 4 : a->size) : 4);
+        e->dma_main = (a->offset & 0x80000000u) ? 1u : 0u;
+        e->off_base = a->offset & 0x7FFFFFFFu;
+        e->stride = a->stride;
+        e->freq = a->frequency;
+        e->page_key = RSX_VF_PAGE_INVALID;
+        e->page_base = 0;
+        const u32 mod = (st->frequency_divider_op >> i) & 1u;
+        if (nofreq || rsx_vertex_freq_plain(a->frequency, mod))
+            e->freq_mode = 0;
+        else
+            e->freq_mode = mod ? 2u : 1u;
+    }
 }
 
 /* Texture units the fragment program at fp_addr fetches (rsx_fp_texture_units),
@@ -8344,7 +8430,7 @@ static u32 fp_sample_mask(u32 fp_addr)
     const u32 stamp = (u32)s_d3d.frame_count + 1u;
     const u32 hs = (off >> 4) & 255u;
     if (m[hs].stamp == stamp && m[hs].off == off) return m[hs].mask;
-    u32 mk = rsx_fp_texture_units(vm_base + off, 4096);
+    u32 mk = rsx_fp_texture_units(vm_base + off, D3D12_FP_MAX_BYTES);
     if (!mk) mk = 0xFFFFu;
     m[hs].off = off; m[hs].stamp = stamp; m[hs].mask = mk;
     return mk;
@@ -8356,19 +8442,74 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
     s_vtx_fills++;
     if (s_vs_on > 0) s_vs.conv++;
     /* Built in a local and copied out once: out16 is write-combined upload
-     * memory (vp_vb), where sixteen separate 4-byte stores are sixteen partial
-     * bursts. A disabled attribute is the constant register -- the same three
-     * conditions as rsx_fetch_attrib's early return -- so it is copied here
-     * without the call. */
+     * memory (vp_vb). Pre-copied constant template + compact active-attribute
+     * list + inlined LUT/bswap decoders eliminate ~560k cross-TU calls/frame. */
     VPSlot tmp[16];
-    for (int i = 0; i < 16; i++) {
-        const rsx_vertex_attrib* a = &state->vertex_attribs[i];
-        if (!a->enabled || a->stride == 0 || !vm_base || !((s_vf.attr_mask >> i) & 1u))
-            memcpy(tmp[i].v, state->vertex_data4f[i], sizeof(tmp[i].v));
-        else
-        { s_vtx_fetch++; rsx_fetch_attrib_pc(state, i, vi, tmp[i].v, &s_vf.page[i]); }
+    memcpy(tmp, s_vf.base, sizeof(tmp));
+    if (vm_base) {
+        const u32 na = s_vf.nactive;
+        s_vtx_fetch += na;
+        for (u32 ai = 0; ai < na; ai++) {
+            VFActiveAttr* e = &s_vf.active[ai];
+            u32 ei = vi;
+            if (e->freq_mode != 0)
+                ei = (e->freq_mode == 2u) ? (vi % e->freq) : (vi / e->freq);
+            const u32 off = e->off_base + ei * e->stride;
+            const u32 key = ((u32)e->dma_main << 12) | (off >> 20);
+            u32 ea;
+            if (e->page_key == key) {
+                ea = e->page_base + (off & 0xFFFFFu);
+            } else {
+                ea = e->dma_main ? cellGcmResolveLocated(0, off)
+                                 : cellGcmResolveLocated(1, off);
+                e->page_key  = key;
+                e->page_base = ea - (off & 0xFFFFFu);
+            }
+            const u8* p = vm_base + ea;
+            float* dst = tmp[e->idx].v;
+            const u32 n = e->size;
+            switch (e->type) {
+            case 2: /* CELL_GCM_VERTEX_F: float32 BE */
+                for (u32 k = 0; k < n; k++) dst[k] = vf_rd_bef(p + k * 4);
+                break;
+            case 3: /* SF: half float BE */
+                for (u32 k = 0; k < n; k++)
+                    dst[k] = s_vf_half_lut[((u32)p[k * 2] << 8) | (u32)p[k * 2 + 1]];
+                break;
+            case 4: /* UB: u8 normalized [0,1] */
+                for (u32 k = 0; k < n; k++) dst[k] = s_vf_ub_lut[p[k]];
+                break;
+            case 1: /* S1: s16 normalized [-1,1] */
+                for (u32 k = 0; k < n; k++)
+                    dst[k] = s_vf_s1_lut[((u32)p[k * 2] << 8) | (u32)p[k * 2 + 1]];
+                break;
+            case 5: /* S32K: s16 integer */
+                for (u32 k = 0; k < n; k++)
+                    dst[k] = (float)(s16)(((u32)p[k * 2] << 8) | (u32)p[k * 2 + 1]);
+                break;
+            case 6: /* CMP: 11-11-10 packed signed normalized BE */
+                {
+                    const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+                    s32 x = (s32)(w & 0x7FFu);          if (x & 0x400) x -= 0x800;
+                    s32 y = (s32)((w >> 11) & 0x7FFu); if (y & 0x400) y -= 0x800;
+                    s32 z = (s32)((w >> 22) & 0x3FFu); if (z & 0x200) z -= 0x400;
+                    dst[0] = (float)x * (1.0f / 1023.0f);
+                    dst[1] = (float)y * (1.0f / 1023.0f);
+                    dst[2] = (float)z * (1.0f / 511.0f);
+                    dst[3] = 1.0f;
+                }
+                break;
+            case 7: /* UB256: u8 unnormalized */
+                for (u32 k = 0; k < n; k++) dst[k] = (float)p[k];
+                break;
+            default:
+                for (u32 k = 0; k < n; k++) dst[k] = vf_rd_bef(p + k * 4);
+                break;
+            }
+        }
     }
-    {
+    if (s_vf.pos_dbg_pending) {
+        s_vf.pos_dbg_pending = 0;
         const rsx_vertex_attrib* a = &state->vertex_attribs[0];
         u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
         rsx_vtx_pos_dbg(state, tmp[0].v, n);

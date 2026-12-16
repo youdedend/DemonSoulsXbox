@@ -1982,6 +1982,9 @@ static double s_des60_ring[24];
 static unsigned s_des60_n = 0, s_des60_i = 0, s_des60_writes = 0;
 void cellGcm_des60_on_flip(void)
 {
+    static int s_des60_on = -1;
+    if (s_des60_on < 0) { const char* e = getenv("DES_60FPS"); s_des60_on = (e && e[0] == '1') ? 1 : 0; }
+    if (!s_des60_on) return;
     if (s_des60_state == 2) return;
     const unsigned long long now = ps3_qpc_us();
     const unsigned long long prev = s_des60_prev_us;

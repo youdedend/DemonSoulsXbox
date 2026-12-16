@@ -987,6 +987,12 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     const double period = (double)CELL_AUDIO_BLOCK_SAMPLES * (double)qf.QuadPart / CELL_AUDIO_SAMPLE_RATE;
     double due = (double)q0.QuadPart;
     const int device_paced = getenv("AUDIO_DEVICE_PACED") ? 1 : 0;
+    /* High-resolution waitable timer: on Xbox UWP timeBeginPeriod(1) is
+     * unavailable, so Sleep(1) sleeps ~15.6 ms (3 audio blocks) and wakes in
+     * 3-block bursts that starve/desync Demon's Souls' cellSurMixer. */
+    HANDLE mix_timer = CreateWaitableTimerExW(
+        NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+        TIMER_ALL_ACCESS);
 #if AUDIO_BACKEND_WASAPI
     /* The queue level the clock steers to. Every frame queued is that much later at the speaker:
      * the old half-full 60 ms buffer (~30 ms, drifting to its 3/4 edge = 45 ms within minutes -- the
@@ -1010,6 +1016,19 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         for (UINT32 f = 0; f + CELL_AUDIO_BLOCK_SAMPLES <= q_target; f += CELL_AUDIO_BLOCK_SAMPLES)
             audio_backend_submit(silence, CELL_AUDIO_BLOCK_SAMPLES);
     }
+#elif AUDIO_BACKEND_XAUDIO2
+    /* Hold XAudio2 around 3 blocks (16 ms) +/- 1 block inside its 8-block ring:
+     * prefill at startup so initial jitter does not run the voice dry, and steer
+     * the QPC period by +/- 1/16 if the audio DAC drifts against QPC. */
+    UINT32 xa_target = 3u * CELL_AUDIO_BLOCK_SAMPLES;
+    UINT32 xa_lo     = 2u * CELL_AUDIO_BLOCK_SAMPLES;
+    UINT32 xa_hi     = 4u * CELL_AUDIO_BLOCK_SAMPLES;
+    unsigned long long xa_underruns = 0;
+    if (!device_paced && s_xa_source) {
+        static float silence[CELL_AUDIO_BLOCK_SAMPLES * 2];
+        for (UINT32 f = 0; f + CELL_AUDIO_BLOCK_SAMPLES <= xa_target; f += CELL_AUDIO_BLOCK_SAMPLES)
+            audio_backend_submit(silence, CELL_AUDIO_BLOCK_SAMPLES);
+    }
 #endif
     unsigned long long blocks = 0;
     while (s_mix_thread_running) {
@@ -1027,13 +1046,39 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                 fprintf(stderr, "[cellAudio] device ran dry: queue now held at %.1f ms\n", q_target / 48.0);
             }
         }
+#elif AUDIO_BACKEND_XAUDIO2
+        if (s_xa_source && blocks > 64 &&
+            InterlockedCompareExchange(&s_xa_busy, 0, 0) == 0) {
+            g_audio_underruns++;
+            if (g_audio_underruns != xa_underruns) {
+                xa_underruns = g_audio_underruns;
+                if (xa_target + CELL_AUDIO_BLOCK_SAMPLES <= (XA_NUM_BUFFERS - 2u) * CELL_AUDIO_BLOCK_SAMPLES) {
+                    xa_target += CELL_AUDIO_BLOCK_SAMPLES;
+                    xa_hi += CELL_AUDIO_BLOCK_SAMPLES;
+                    xa_lo += CELL_AUDIO_BLOCK_SAMPLES;
+                    fprintf(stderr, "[cellAudio] XAudio2 ran dry: queue now held at %.1f ms\n", xa_target / 48.0);
+                }
+            }
+        }
 #endif
         if (!device_paced || room < 0) {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const double left = due - (double)now.QuadPart;
             if (left > 0) {
-                /* 1 ms sleeps (the process runs timeBeginPeriod(1)), then yield to the mark */
-                if (left > (double)qf.QuadPart / 667) Sleep(1); else SwitchToThread();
+                if (mix_timer && left > (double)qf.QuadPart / 2000.0) {
+                    /* Sleep until ~0.4 ms before due using hi-res timer, then yield. */
+                    LONGLONG wait_100ns = (LONGLONG)((left * 1e7 / (double)qf.QuadPart) - 4000.0);
+                    if (wait_100ns < 1000) wait_100ns = 1000;
+                    LARGE_INTEGER dt; dt.QuadPart = -wait_100ns;
+                    if (SetWaitableTimer(mix_timer, &dt, 0, NULL, NULL, FALSE))
+                        WaitForSingleObject(mix_timer, 20);
+                    else
+                        SwitchToThread();
+                } else if (!mix_timer && left > (double)qf.QuadPart / 667) {
+                    Sleep(1);
+                } else {
+                    SwitchToThread();
+                }
                 continue;
             }
             /* More than 50 ms behind (a hitch, a debugger stop, the device
@@ -1045,6 +1090,13 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                 const UINT32 queued = s_wasapi_buf_frames - (UINT32)room;
                 if (queued > q_hi) step += period / 16;       /* device slower than QPC */
                 else if (queued < q_lo) step -= period / 16;  /* device faster */
+                g_audio_q_sum += queued; g_audio_q_n++; if (queued < g_audio_q_min) g_audio_q_min = queued;
+            }
+#elif AUDIO_BACKEND_XAUDIO2
+            if (s_xa_source) {
+                const UINT32 queued = (UINT32)InterlockedCompareExchange(&s_xa_busy, 0, 0) * CELL_AUDIO_BLOCK_SAMPLES;
+                if (queued > xa_hi) step += period / 16;
+                else if (queued < xa_lo) step -= period / 16;
                 g_audio_q_sum += queued; g_audio_q_n++; if (queued < g_audio_q_min) g_audio_q_min = queued;
             }
 #endif
@@ -1102,17 +1154,23 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                         (unsigned)s_wasapi_buf_frames,
                         g_an_push_ok, g_an_push_full, g_an_push_miss, g_an_ring_nz,
                         (unsigned long long)rn, (unsigned long long)rto, (double)pk, 10);
-#else
+                #elif AUDIO_BACKEND_XAUDIO2
+                        (unsigned)(XA_NUM_BUFFERS * CELL_AUDIO_BLOCK_SAMPLES),
+                        g_an_push_ok, g_an_push_full, g_an_push_miss, g_an_ring_nz,
+                        (unsigned long long)rn, (unsigned long long)rto, (double)pk, 10);
+                #else
                         0u,
                         g_an_push_ok, g_an_push_full, g_an_push_miss, g_an_ring_nz,
                         (unsigned long long)rn, (unsigned long long)rto, (double)pk, 10);
-#endif
+                #endif
                 n = z = 0; pk = 0.0f; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now;
                 g_audio_q_sum = g_audio_q_n = 0; g_audio_q_min = 0xFFFFFFFFu; } } }
 
         /* Notify event queues */
         audio_notify_event_queues();
     }
+
+    if (mix_timer) CloseHandle(mix_timer);
 
     printf("[cellAudio] Mixing thread stopped\n");
     return 0;
