@@ -1964,6 +1964,43 @@ void cellGcm_fifo_kick_wait(unsigned ms)
     else    Sleep(ms);
 }
 
+/* UWP present loop idle wait (project/main.cpp). Replaces its Sleep(4): on UWP
+ * timeBeginPeriod is skipped, so Sleep(4) waited ~21 ms per pass (device
+ * [GUEST-PROF] loop split, a0a62a6). Returns without waiting when a guest flip
+ * is pending, or when the walker moved on its last pass and still has put ahead
+ * (real work). A walker that is stuck (put ahead, get not moving) still waits,
+ * so this cannot spin. */
+static u32 s_idle_prev_get = 0xFFFFFFFFu;
+static int fifo_idle_check(void)   /* 1 = nothing to do, wait */
+{
+    const u32 g = s_fifo_getoff;
+    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+    const int moved = g != s_idle_prev_get;
+    s_idle_prev_get = g;
+    if (s_flip_pending) return 0;
+    if (put != g && moved) return 0;
+    return 1;
+}
+static int s_loop_hires = -1;
+static HANDLE s_loop_timer = NULL;
+void cellGcm_present_loop_wait(int rsx_ok)
+{
+    /* rsx_ok 0: nothing consumes the flip flag, so always wait. */
+    if (rsx_ok && !fifo_idle_check()) return;
+    if (s_loop_hires < 0) {
+        s_loop_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        s_loop_hires = s_loop_timer != NULL;
+    }
+    LARGE_INTEGER due; due.QuadPart = -5000;   /* 0.5 ms, relative, 100 ns units */
+    if (!s_loop_hires || !SetWaitableTimer(s_loop_timer, &due, 0, NULL, NULL, FALSE)) {
+        Sleep(1);                              /* no hi-res timer: the old behaviour, minus the 4 ms */
+        return;
+    }
+    HANDLE ev = (HANDLE)cellGcm_fifo_kick_event();
+    HANDLE hs[2] = { s_loop_timer, ev };
+    WaitForMultipleObjects(ev ? 2 : 1, hs, FALSE, 2);
+}
+
 /* The same wait in microseconds (Demon's Souls NOTES fix 55). With whole milliseconds the ticker
  * waited 0 for the last fraction of a millisecond before every tick and spun through its loop --
  * ~50,000 passes a second, each pumping window messages and polling the FIFO (2 ms of the render

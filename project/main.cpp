@@ -131,6 +131,7 @@ void     cellGcmTickVBlank(void);
 void     cellGcmTickFlip(void);
 unsigned long long ps3_qpc_us(void);                 /* cellGcmSys.c */
 void     cellGcm_gpx_loop_add(double sleep_s, double pump_s);   /* [GUEST-PROF] split */
+void     cellGcm_present_loop_wait(int rsx_ok);                  /* cellGcmSys.c: event + 0.5 ms wait */
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 unsigned cellGcm_flip_request_count(void);
@@ -229,7 +230,7 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     for (;;) {
         { const unsigned long long _s0 = ps3_qpc_us();
-          Sleep(4);
+          cellGcm_present_loop_wait(rsx_ok);
           cellGcm_gpx_loop_add((double)(ps3_qpc_us() - _s0) * 1e-6, 0.0); }
         ULONGLONG now = GetTickCount64();
 
