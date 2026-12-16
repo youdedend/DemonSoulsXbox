@@ -1964,6 +1964,56 @@ void cellGcm_fifo_kick_wait(unsigned ms)
     else    Sleep(ms);
 }
 
+/* DES_60FPS=1 (project/main.cpp runs 120 Hz vblank and PS3_CLOCK_SCALE=200 is set
+ * at boot). The game's fixed step float at 0x018C8DB4 is 1/30 s at 30 fps. Step 1:
+ * each flip reads it and logs [DES60]; the first read equal to 1/30 (within 0.001)
+ * verifies it. Step 2: only after that, each flip writes the mean real frame time
+ * of the last 24 flips (stalls over 100 ms ignored), clamped to [1/60, 1/30].
+ * A failed check never writes, but the clock scale and 120 Hz vblank stay on for
+ * the session, so the game runs at 2x speed until restarted with DES_60FPS=0.
+ * Runs on the present thread; the write is a single aligned 32-bit store. */
+#define DES60_STEP_ADDR 0x018C8DB4u
+static int s_des60_state = 0;          /* 0 checking, 1 verified, 2 rejected */
+static int s_des60_logs = 0;
+static unsigned long long s_des60_prev_us = 0;
+static double s_des60_ring[24];
+static unsigned s_des60_n = 0, s_des60_i = 0;
+void cellGcm_des60_on_flip(void)
+{
+    if (s_des60_state == 2) return;
+    const unsigned long long now = ps3_qpc_us();
+    const unsigned long long prev = s_des60_prev_us;
+    s_des60_prev_us = now;
+    union { float f; uint32_t u; } cv;
+    cv.u = vm_read32(DES60_STEP_ADDR);
+    if (s_des60_state == 0) {
+        if (s_des60_logs < 8) {
+            s_des60_logs++;
+            fprintf(stderr, "[DES60] 0x%08X=%.8f (bits 0x%08X)\n", DES60_STEP_ADDR, (double)cv.f, cv.u);
+        }
+        double d = (double)cv.f - 1.0 / 30.0;
+        if (d < 0.0) d = -d;
+        if (d >= 0.001) return;
+        s_des60_state = 1;
+        fprintf(stderr, "[DES60] step verified at 1/30; adaptive step on\n");
+    }
+    if (!prev || now <= prev) return;
+    const double dt = (double)(now - prev) * 1e-6;
+    if (dt > 0.1) return;                       /* a stall, not a frame */
+    s_des60_ring[s_des60_i] = dt;
+    s_des60_i = (s_des60_i + 1) % 24;
+    if (s_des60_n < 24) s_des60_n++;
+    if (s_des60_n < 24) return;
+    double sum = 0.0;
+    for (unsigned k = 0; k < 24; k++) sum += s_des60_ring[k];
+    double mean = sum / 24.0;
+    if (mean < 1.0 / 60.0) mean = 1.0 / 60.0;
+    if (mean > 1.0 / 30.0) mean = 1.0 / 30.0;
+    union { float f; uint32_t u; } wv;
+    wv.f = (float)mean;
+    vm_write32(DES60_STEP_ADDR, wv.u);
+}
+
 /* UWP present loop idle wait (project/main.cpp). Replaces its Sleep(4): on UWP
  * timeBeginPeriod is skipped, so Sleep(4) waited ~21 ms per pass (device
  * [GUEST-PROF] loop split, a0a62a6). Returns without waiting when a guest flip

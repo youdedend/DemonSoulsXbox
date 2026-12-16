@@ -132,6 +132,7 @@ void     cellGcmTickFlip(void);
 unsigned long long ps3_qpc_us(void);                 /* cellGcmSys.c */
 void     cellGcm_gpx_loop_add(double sleep_s, double pump_s);   /* [GUEST-PROF] split */
 void     cellGcm_present_loop_wait(int rsx_ok);                  /* cellGcmSys.c: event + 0.5 ms wait */
+void     cellGcm_des60_on_flip(void);                            /* cellGcmSys.c: DES_60FPS step */
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 unsigned cellGcm_flip_request_count(void);
@@ -205,10 +206,13 @@ extern "C" unsigned ppu_boot_frames_presented(void)
     return (unsigned)g_frames_presented;
 }
 
+static int g_des60 = 0;   /* DES_60FPS=1: set by frame_clock before the first flip */
+
 static void present_guest_frame(void)
 {
     if (!g_frames_presented) ds_boot_log_c("[boot] first RSX flip -> present");
     rsx_backend_present();
+    if (g_des60) cellGcm_des60_on_flip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -226,13 +230,20 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     ds_boot_log_c("[boot] RSX backend init result=%d", rsx_ok);
     unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    /* DES_60FPS=1: 120 Hz vblank ticks on the QPC clock; otherwise the 60 Hz
+     * GetTickCount64 clock, unchanged. */
+    const char* _d60 = getenv("DES_60FPS");
+    const bool des60 = _d60 && _d60[0] == '1';
+    g_des60 = des60 ? 1 : 0;
+    auto clk = [des60]() -> ULONGLONG { return des60 ? (ULONGLONG)ps3_qpc_us() : GetTickCount64(); };
+    const ULONGLONG tick_step = des60 ? 8333ull : 16ull;
+    ULONGLONG next_tick = clk();
 
     for (;;) {
         { const unsigned long long _s0 = ps3_qpc_us();
           cellGcm_present_loop_wait(rsx_ok);
           cellGcm_gpx_loop_add((double)(ps3_qpc_us() - _s0) * 1e-6, 0.0); }
-        ULONGLONG now = GetTickCount64();
+        ULONGLONG now = clk();
 
         int fired = 0;
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
@@ -251,7 +262,7 @@ static DWORD WINAPI frame_clock(LPVOID)
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
             if (rsx_ok) cellGcm_rsx_process_fifo();
-            next_tick += 16;             /* ~60 Hz */
+            next_tick += tick_step;      /* 60 Hz, 120 with DES_60FPS */
             fired++;
         }
         if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */

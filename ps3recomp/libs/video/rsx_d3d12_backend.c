@@ -516,6 +516,109 @@ static void mark_flip_presented(void)
     s_any_presents++;
 }
 
+/* ---- Persistent DXBC cache for the guest VP/FP compiles -------------------------
+ * DES_SHADER_CACHE_DIR (XboxShell sets LocalState\shader_cache) holds <key16>.dxbc:
+ * header {u32 'DSSC', u32 version, u64 key, u32 size, u64 check (FNV-1a of the DXBC)}
+ * then the DXBC. key = FNV-1a 64 over version, target profile, NUL, HLSL source.
+ * A hit skips D3DCompile. A miss compiles, writes <file>.tmp and renames it over
+ * the final name (MoveFileEx). Any read, check or write error falls back to
+ * D3DCompile; the cache is off when the variable is unset. */
+#define SC_MAGIC   0x43535344u
+#define SC_VERSION 1u
+static LONG s_sc_hits = 0, s_sc_misses = 0;
+/* [VTXDEC] per-window counters (read_vp_vertex). */
+static u64 s_vtx_fills = 0, s_vtx_fetch = 0;
+
+static u64 sc_fnv(const void* p, size_t n, u64 h)
+{
+    const unsigned char* b = (const unsigned char*)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+static int sc_make_path(char* out, size_t cap, const char* dir, const char* target,
+                        const char* src, size_t len, u64* key)
+{
+    const u32 ver = SC_VERSION;
+    u64 h = 14695981039346656037ull;
+    h = sc_fnv(&ver, sizeof ver, h);
+    h = sc_fnv(target, strlen(target) + 1, h);
+    h = sc_fnv(src, len, h);
+    *key = h;
+    const int n = snprintf(out, cap, "%s\\%016llx.dxbc", dir, (unsigned long long)h);
+    return n > 0 && (size_t)n < cap;
+}
+
+static ID3DBlob* sc_load(const char* path, u64 key)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    u32 magic = 0, ver = 0, size = 0;
+    u64 k = 0, check = 0;
+    ID3DBlob* blob = NULL;
+    int ok = fread(&magic, 4, 1, f) == 1 && fread(&ver, 4, 1, f) == 1 &&
+             fread(&k, 8, 1, f) == 1 && fread(&size, 4, 1, f) == 1 &&
+             fread(&check, 8, 1, f) == 1 &&
+             magic == SC_MAGIC && ver == SC_VERSION && k == key &&
+             size > 0 && size < (64u << 20);
+    if (ok && SUCCEEDED(D3DCreateBlob((SIZE_T)size, &blob)) && blob) {
+        void* data = blob->lpVtbl->GetBufferPointer(blob);
+        if (fread(data, 1, size, f) == size &&
+            sc_fnv(data, size, 14695981039346656037ull) == check) {
+            fclose(f);
+            return blob;
+        }
+    }
+    if (blob) blob->lpVtbl->Release(blob);
+    fclose(f);
+    return NULL;
+}
+
+static void sc_save(const char* path, u64 key, ID3DBlob* blob)
+{
+    char tmp[600];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) <= 0) return;
+    const SIZE_T sz = blob->lpVtbl->GetBufferSize(blob);
+    if (sz == 0 || sz >= (SIZE_T)(64u << 20)) return;
+    FILE* f = fopen(tmp, "wb");
+    if (!f) return;
+    const void* data = blob->lpVtbl->GetBufferPointer(blob);
+    const u32 magic = SC_MAGIC, ver = SC_VERSION, size = (u32)sz;
+    const u64 check = sc_fnv(data, sz, 14695981039346656037ull);
+    int ok = fwrite(&magic, 4, 1, f) == 1 && fwrite(&ver, 4, 1, f) == 1 &&
+             fwrite(&key, 8, 1, f) == 1 && fwrite(&size, 4, 1, f) == 1 &&
+             fwrite(&check, 8, 1, f) == 1 && fwrite(data, 1, sz, f) == sz;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        remove(tmp);
+}
+
+/* D3DCompile with the disk cache in front. Same contract as D3DCompile for the
+ * caller: S_OK with *out, or the failing HRESULT with *err. */
+static HRESULT sc_compile(const char* src, size_t len, const char* name, const char* target,
+                          ID3DBlob** out, ID3DBlob** err)
+{
+    const char* dir = getenv("DES_SHADER_CACHE_DIR");
+    char path[512];
+    u64 key = 0;
+    const int cached = dir && *dir && sc_make_path(path, sizeof path, dir, target, src, len, &key);
+    if (cached) {
+        ID3DBlob* hit = sc_load(path, key);
+        if (hit) {
+            InterlockedIncrement(&s_sc_hits);
+            *out = hit;
+            if (err) *err = NULL;
+            return S_OK;
+        }
+    }
+    const HRESULT hr = D3DCompile(src, len, name, NULL, NULL, "main", target, 0, 0, out, err);
+    if (cached) {
+        InterlockedIncrement(&s_sc_misses);
+        if (SUCCEEDED(hr) && out && *out) sc_save(path, key, *out);
+    }
+    return hr;
+}
+
 /* May the accumulated batch go to the swapchain now?
  *  - the same guest flip never twice,
  *  - an empty batch never after content (flip/drain race wipes a frame),
@@ -2522,9 +2625,9 @@ static void compile_vp(void)
                       fprintf(stderr, "[VSTPASS] base fp=0x%08X%c", st->shader_program, 10); } }
     }
     ID3DBlob *vb=NULL,*pb=NULL,*e=NULL;
-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "vp", NULL, NULL, "main", "vs_5_0", 0, 0, &vb, &e);
+    HRESULT hr = sc_compile(hlsl, strlen(hlsl), "vp", "vs_5_0", &vb, &e);
     if (FAILED(hr)) { printf("[VP] VS compile FAIL: %s\n", e?(const char*)e->lpVtbl->GetBufferPointer(e):"?"); if(e)e->lpVtbl->Release(e); s_d3d.vp_compiled_bytes=st->vp_ucode_bytes; return; }
-    hr = D3DCompile(ps, sizeof(ps)-1, "vpps", NULL, NULL, "main", "ps_5_0", 0, 0, &pb, &e);
+    hr = sc_compile(ps, sizeof(ps)-1, "vpps", "ps_5_0", &pb, &e);
     if (FAILED(hr)) { printf("[VP] PS compile FAIL: %s\n", e?(const char*)e->lpVtbl->GetBufferPointer(e):"?"); if(e)e->lpVtbl->Release(e); if(vb)vb->lpVtbl->Release(vb); s_d3d.vp_compiled_bytes=st->vp_ucode_bytes; return; }
 
     /* The decompiled VS declares inputs a0:ATTR0 .. a15:ATTR15 and the HLSL
@@ -2586,8 +2689,7 @@ static void compile_vp(void)
             "  float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7; };\n"
             "float4 main(PSIn i):SV_TARGET{ return float4(i.col0.rgb, 1); }\n";
         ID3DBlob *pcb=NULL,*ec=NULL;
-        if (SUCCEEDED(D3DCompile(ps_col, sizeof(ps_col)-1, "vppsc", NULL, NULL,
-                                 "main", "ps_5_0", 0, 0, &pcb, &ec)) && pcb) {
+        if (SUCCEEDED(sc_compile(ps_col, sizeof(ps_col)-1, "vppsc", "ps_5_0", &pcb, &ec)) && pcb) {
             pd.PS.pShaderBytecode = pcb->lpVtbl->GetBufferPointer(pcb);
             pd.PS.BytecodeLength  = pcb->lpVtbl->GetBufferSize(pcb);
             HRESULT hr2 = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
@@ -2747,8 +2849,7 @@ static int vp_get_vs(const rsx_state* st)
                               st->shader_program, hash, 10); } }
     }
     ID3DBlob* vb = NULL; ID3DBlob* e = NULL;
-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_vp2", NULL, NULL,
-                            "main", "vs_5_0", 0, 0, &vb, &e);
+    HRESULT hr = sc_compile(hlsl, strlen(hlsl), "guest_vp2", "vs_5_0", &vb, &e);
     if (e) e->lpVtbl->Release(e);
     if (FAILED(hr) || !vb) {
         static int _e=0; if (PS3_LOG_FIRST(_e, 4)) printf("[VP] per-draw VS compile FAIL (hash=0x%08X)\n", hash);
@@ -3609,8 +3710,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                         fp_addr, su, shadow[su].func, shadow[su].linear,
                         shadow[su].unnormalized, 10);
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_fp", NULL, NULL,
-                            "main", "ps_5_0", 0, 0, &pb, &e);
+    HRESULT hr = sc_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);
     if (FAILED(hr) || !pb) {
         static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
@@ -7249,12 +7349,17 @@ static void render_frame(void)
                     1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] loop split per frame: main-loop-sleep %.2f ms | window-pump %.2f ms%c",
                     1000.0 * lsleep_w / nfr, 1000.0 * lpump_w / nfr, 10);
+            fprintf(stderr, "[VTXDEC] vertex fills %.0f/frame, attribute fetches %.0f/frame%c",
+                    (double)s_vtx_fills / nfr, (double)s_vtx_fetch / nfr, 10);
+            fprintf(stderr, "[SCACHE] hits=%ld misses=%ld cache=%s%c", (long)s_sc_hits, (long)s_sc_misses,
+                    getenv("DES_SHADER_CACHE_DIR") ? "on" : "off", 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
                     (double)s_srv_writes / nfr, (double)s_srv_skips / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] VP_INMASK calls %u hit %u analyze %u inexact %u | flip holds %u per %.1f frames%c",
                     s_vim_calls, s_vim_hit, s_vim_analyze, s_vim_inexact, s_flip_holds, nfr, 10);
             s_vim_calls = s_vim_hit = s_vim_analyze = s_vim_inexact = 0; s_flip_holds = 0;
             s_srv_writes = s_srv_skips = 0;
+            s_vtx_fills = s_vtx_fetch = 0;
             g_gp_vtx = g_gp_rf = g_gp_fence = 0.0; g_gp_frames = 0; g_gp_t0 = now;
         }
         if (++s_n % 20 == 0) {
@@ -8246,6 +8351,7 @@ static u32 fp_sample_mask(u32 fp_addr)
 static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     extern uint8_t* vm_base;
+    s_vtx_fills++;
     if (s_vs_on > 0) s_vs.conv++;
     /* Built in a local and copied out once: out16 is write-combined upload
      * memory (vp_vb), where sixteen separate 4-byte stores are sixteen partial
@@ -8258,7 +8364,7 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
         if (!a->enabled || a->stride == 0 || !vm_base || !((s_vf.attr_mask >> i) & 1u))
             memcpy(tmp[i].v, state->vertex_data4f[i], sizeof(tmp[i].v));
         else
-            rsx_fetch_attrib_pc(state, i, vi, tmp[i].v, &s_vf.page[i]);
+        { s_vtx_fetch++; rsx_fetch_attrib_pc(state, i, vi, tmp[i].v, &s_vf.page[i]); }
     }
     {
         const rsx_vertex_attrib* a = &state->vertex_attribs[0];

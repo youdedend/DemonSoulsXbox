@@ -2004,6 +2004,16 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
 
     /* No FFmpeg/SAIL in this UWP build; the console's 30 fps; skip the intro. */
     def("PS3_NO_SAIL", "1");
+    /* DES_60FPS=1 (des.ini): guest time at 2x, paired with the 120 Hz vblank in
+     * project/main.cpp and the step check in cellGcmSys.c. Set at boot only: the
+     * scale is cached on first use. */
+    { const char* d60 = getenv("DES_60FPS"); if (d60 && d60[0] == '1') def("PS3_CLOCK_SCALE", "200"); }
+    /* Persistent DXBC cache (rsx_d3d12_backend.c sc_compile). Unset = no cache. */
+    if (!m_localRoot.empty()) {
+        const std::string scDir = m_localRoot + "\\shader_cache";
+        CreateDirectoryW(s2w(scDir).c_str(), NULL);
+        def("DES_SHADER_CACHE_DIR", scDir.c_str());
+    }
     def("DES_SKIP_INTRO", "1");
     def("DES_STEP_STATS", "1");
     def("EVT_BACKLOG", "1");
