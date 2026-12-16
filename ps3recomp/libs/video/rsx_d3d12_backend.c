@@ -24,7 +24,6 @@
 #include "rsx_present_policy.h"
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
-#include "rsx_vertex_formats.h"
 #include "rsx_texture_layout.h"
 #include "rsx_strip_restart.h"
 #include <stdio.h>
@@ -8327,13 +8326,15 @@ static int   s_vf_luts_ready = 0;
 static void vf_init_luts(void)
 {
     if (s_vf_luts_ready) return;
+    const int s1_d3d = getenv("PS3_S1_D3D") ? 1 : 0;
     for (u32 h = 0; h < 65536u; h++) {
         u32 sgn = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;
         if (exp == 0)        f = sgn << 31;
         else if (exp == 31)  f = (sgn << 31) | 0x7F800000u | (man << 13);
         else                 f = (sgn << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
         memcpy(&s_vf_half_lut[h], &f, 4);
-        s_vf_s1_lut[h] = rsx_s1_to_float((s16)(u16)h);
+        const int c = (int)(s16)(u16)h;
+        s_vf_s1_lut[h] = s1_d3d ? (float)c / 32767.0f : ((float)c * 2.0f + 1.0f) / 65535.0f;
     }
     for (u32 b = 0; b < 256u; b++)
         s_vf_ub_lut[b] = (float)b / 255.0f;
@@ -8409,7 +8410,7 @@ static void vf_begin_draw(const rsx_state* st)
         e->page_key = RSX_VF_PAGE_INVALID;
         e->page_base = 0;
         const u32 mod = (st->frequency_divider_op >> i) & 1u;
-        if (nofreq || rsx_vertex_freq_plain(a->frequency, mod))
+        if (nofreq || a->frequency == 0 || (a->frequency == 1 && !mod))
             e->freq_mode = 0;
         else
             e->freq_mode = mod ? 2u : 1u;
