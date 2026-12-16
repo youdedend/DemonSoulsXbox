@@ -1968,7 +1968,9 @@ void cellGcm_fifo_kick_wait(unsigned ms)
  * at boot). The game's fixed step float at 0x018C8DB4 is 1/30 s at 30 fps. Step 1:
  * each flip reads it and logs [DES60]; the first read equal to 1/30 (within 0.001)
  * verifies it. Step 2: only after that, each flip writes the mean real frame time
- * of the last 24 flips (stalls over 100 ms ignored), clamped to [1/60, 1/30].
+ * of the last 24 flips (stalls over 100 ms ignored), floored at 1/60. There is
+ * no 1/30 ceiling: when presents drop below 30 fps the step follows real time
+ * (the old ceiling made the game run at fps/30 speed, i.e. slow motion).
  * A failed check never writes, but the clock scale and 120 Hz vblank stay on for
  * the session, so the game runs at 2x speed until restarted with DES_60FPS=0.
  * Runs on the present thread; the write is a single aligned 32-bit store. */
@@ -1999,7 +2001,7 @@ void cellGcm_des60_on_flip(void)
     }
     if (!prev || now <= prev) return;
     const double dt = (double)(now - prev) * 1e-6;
-    if (dt > 0.1) return;                       /* a stall, not a frame */
+    if (dt > 0.1) return;                       /* a stall (>100 ms), not a frame; also bounds the step at 0.1 s */
     s_des60_ring[s_des60_i] = dt;
     s_des60_i = (s_des60_i + 1) % 24;
     if (s_des60_n < 24) s_des60_n++;
@@ -2008,7 +2010,6 @@ void cellGcm_des60_on_flip(void)
     for (unsigned k = 0; k < 24; k++) sum += s_des60_ring[k];
     double mean = sum / 24.0;
     if (mean < 1.0 / 60.0) mean = 1.0 / 60.0;
-    if (mean > 1.0 / 30.0) mean = 1.0 / 30.0;
     union { float f; uint32_t u; } wv;
     wv.f = (float)mean;
     vm_write32(DES60_STEP_ADDR, wv.u);
