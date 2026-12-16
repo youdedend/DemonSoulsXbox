@@ -988,12 +988,18 @@ s32 cellSpursJoinTaskset(CellSpursTaskset* taskset)
     /* Wait for the taskset's tasks to stop (they were told to by Shutdown), so
      * none survives into memory the title frees or re-uses right after. */
     extern long spu_taskset_join(uint32_t);
+    extern unsigned long long ps3_qpc_us(void);
+    const unsigned long long j0 = ps3_qpc_us();
     const long left = spu_taskset_join(taskset_ea);
+    const double join_ms = (double)(ps3_qpc_us() - j0) / 1000.0;
     if (left > 0)
         printf("[cellSpurs] JoinTaskset() ea=0x%08X -- %ld task(s) still running at the join limit "
-               "(PS3RECOMP_JOIN_WAIT_MS)\n", taskset_ea, left);
+               "(PS3RECOMP_JOIN_WAIT_MS) after %.1f ms\n", taskset_ea, left, join_ms);
     else
-        printf("[cellSpurs] JoinTaskset() ea=0x%08X completed\n", taskset_ea);
+        printf("[cellSpurs] JoinTaskset() ea=0x%08X completed in %.1f ms\n", taskset_ea, join_ms);
+    /* [STALL]: a join that holds the guest thread 20 ms or more. */
+    if (join_ms >= 20.0)
+        printf("[STALL] SPURS join ea=0x%08X %.1f ms left=%ld\n", taskset_ea, join_ms, left);
     return CELL_OK;
 }
 

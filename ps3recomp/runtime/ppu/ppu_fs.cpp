@@ -495,6 +495,12 @@ static void fs_perf_read(int fd, uint64_t bytes, unsigned long long t0, const ch
     if (us < 2000) return;
     ps3_perf_note("read %s %.1f %llu %s", how, us / 1000.0, (unsigned long long)bytes,
                   fd >= 0 && fd < FS_MAX ? g_fd_path[fd] : "?");
+    /* [STALL]: reads of 20 ms or more are printed (the perf note above is a
+     * no-op in this build). Bounded to 200 lines. */
+    static int stall_lines = 0;
+    if (us >= 20000 && stall_lines++ < 200)
+        fprintf(stderr, "[STALL] read %s %.1f ms bytes=%llu fd=%d %s\n", how, us / 1000.0,
+                (unsigned long long)bytes, fd, fd >= 0 && fd < FS_MAX ? g_fd_path[fd] : "?");
 }
 
 static void cellFsRead(ppu_context* ctx)
