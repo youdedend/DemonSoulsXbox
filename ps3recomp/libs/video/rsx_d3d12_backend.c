@@ -527,7 +527,7 @@ static void mark_flip_presented(void)
 #define SC_VERSION 1u
 static LONG s_sc_hits = 0, s_sc_misses = 0;
 /* [VTXDEC] per-window counters (read_vp_vertex). */
-static u64 s_vtx_fills = 0, s_vtx_fetch = 0;
+static u64 s_vtx_fills = 0, s_vtx_fetch = 0, s_vc_look = 0, s_vc_hit = 0;
 
 static u64 sc_fnv(const void* p, size_t n, u64 h)
 {
@@ -7349,8 +7349,10 @@ static void render_frame(void)
                     1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] loop split per frame: main-loop-sleep %.2f ms | window-pump %.2f ms%c",
                     1000.0 * lsleep_w / nfr, 1000.0 * lpump_w / nfr, 10);
-            fprintf(stderr, "[VTXDEC] vertex fills %.0f/frame, attribute fetches %.0f/frame%c",
-                    (double)s_vtx_fills / nfr, (double)s_vtx_fetch / nfr, 10);
+            fprintf(stderr, "[VTXDEC] vertex fills %.0f/frame, attribute fetches %.0f/frame | cache lookups %.0f/frame hits %.0f (%.1f%%)%c",
+                    (double)s_vtx_fills / nfr, (double)s_vtx_fetch / nfr,
+                    (double)s_vc_look / nfr, (double)s_vc_hit / nfr,
+                    s_vc_look ? 100.0 * (double)s_vc_hit / (double)s_vc_look : 0.0, 10);
             fprintf(stderr, "[SCACHE] hits=%ld misses=%ld cache=%s%c", (long)s_sc_hits, (long)s_sc_misses,
                     getenv("DES_SHADER_CACHE_DIR") ? "on" : "off", 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
@@ -7359,7 +7361,7 @@ static void render_frame(void)
                     s_vim_calls, s_vim_hit, s_vim_analyze, s_vim_inexact, s_flip_holds, nfr, 10);
             s_vim_calls = s_vim_hit = s_vim_analyze = s_vim_inexact = 0; s_flip_holds = 0;
             s_srv_writes = s_srv_skips = 0;
-            s_vtx_fills = s_vtx_fetch = 0;
+            s_vtx_fills = s_vtx_fetch = s_vc_look = s_vc_hit = 0;
             g_gp_vtx = g_gp_rf = g_gp_fence = 0.0; g_gp_frames = 0; g_gp_t0 = now;
         }
         if (++s_n % 20 == 0) {
@@ -8401,7 +8403,9 @@ static void read_vp_vertex_cached(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     if (!s_vc || !s_vc_cur) { read_vp_vertex(state, vi, out16); return; }
     u32 h = vi & (VC_N - 1);
-    if (s_vc_gen[h] != s_vc_cur || s_vc_tag[h] != vi) {
+    s_vc_look++;
+    if (s_vc_gen[h] == s_vc_cur && s_vc_tag[h] == vi) s_vc_hit++;
+    else {
         read_vp_vertex(state, vi, s_vc[h]);
         s_vc_gen[h] = s_vc_cur;
         s_vc_tag[h] = vi;

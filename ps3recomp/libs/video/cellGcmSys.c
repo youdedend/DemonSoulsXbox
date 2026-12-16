@@ -1979,7 +1979,7 @@ static int s_des60_state = 0;          /* 0 checking, 1 verified, 2 rejected */
 static int s_des60_logs = 0;
 static unsigned long long s_des60_prev_us = 0;
 static double s_des60_ring[24];
-static unsigned s_des60_n = 0, s_des60_i = 0;
+static unsigned s_des60_n = 0, s_des60_i = 0, s_des60_writes = 0;
 void cellGcm_des60_on_flip(void)
 {
     if (s_des60_state == 2) return;
@@ -2013,6 +2013,10 @@ void cellGcm_des60_on_flip(void)
     union { float f; uint32_t u; } wv;
     wv.f = (float)mean;
     vm_write32(DES60_STEP_ADDR, wv.u);
+    /* Proof the write happens: one line per 240 writes (~4 s at 60 fps). */
+    if (++s_des60_writes % 240 == 1)
+        fprintf(stderr, "[DES60] step written %.5f s (mean of 24 frames; %.1f fps)\n",
+                (double)wv.f, mean > 0.0 ? 1.0 / mean : 0.0);
 }
 
 /* UWP present loop idle wait (project/main.cpp). Replaces its Sleep(4): on UWP
