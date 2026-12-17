@@ -274,6 +274,17 @@ static DIR* fd_dir(int fd)
 }
 
 /* ---- handlers ---- */
+/* [BGM] (diagnostic): open/close of the .mowb sound banks, with the fd and the
+ * QPC time in ms, so a second open of a track can be matched against the
+ * stage clock. Bounded to 200 lines. */
+extern "C" unsigned long long ps3_qpc_us(void);
+static int s_bgm_lines = 0;
+static void bgm_note(const char* what, int fd, const char* path)
+{
+    if (s_bgm_lines++ >= 200) return;
+    fprintf(stderr, "[BGM] %s fd=%d t=%.1f ms %s\n", what, fd,
+            (double)ps3_qpc_us() / 1000.0, path ? path : "?");
+}
 static void cellFsOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
@@ -332,6 +343,7 @@ static void cellFsOpen(ppu_context* ctx)
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
     g_fd_usm[fd] = (strstr(gpath, ".usm") != nullptr) ? 1 : 0;
+    if (strstr(gpath, ".mowb")) bgm_note("open", fd, gpath);
     /* FS_CALLER=1: name the guest function that opened each file. A title whose
      * streaming layer opens a file and never reads it (You Don't Know Jack's
      * movies) is diagnosed from the opener: its sibling read path is the one
@@ -450,6 +462,8 @@ static void cellFsClose(ppu_context* ctx)
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] close fd=%d  (by %s)\n", fd, w); }
     FILE* f = nullptr;
+    if (fd >= 0 && fd < FS_MAX && strstr(g_fd_path[fd], ".mowb"))
+        bgm_note("close", fd, g_fd_path[fd]);
     if (fd >= 0 && fd < FS_MAX) {
         std::lock_guard<std::mutex> hold(g_fd_lock);
         f = g_files[fd];

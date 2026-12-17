@@ -1985,10 +1985,19 @@ void cellGcm_des60_on_flip(void)
     static int s_des60_on = -1;
     if (s_des60_on < 0) { const char* e = getenv("DES_60FPS"); s_des60_on = (e && e[0] == '1') ? 1 : 0; }
     if (!s_des60_on) return;
-    if (s_des60_state == 2) return;
     const unsigned long long now = ps3_qpc_us();
     const unsigned long long prev = s_des60_prev_us;
     s_des60_prev_us = now;
+    /* [STALL] (diagnostic): a presented frame 100 ms or more after the previous
+     * one. Timed before the state test, so it keeps running after a rejected
+     * check. Bounded to 200 lines. */
+    if (prev && now > prev && now - prev >= 100000ull) {
+        static int stall_lines = 0;
+        if (stall_lines++ < 200)
+            fprintf(stderr, "[STALL] flip gap %.1f ms at t=%.1f ms\n",
+                    (double)(now - prev) / 1000.0, (double)now / 1000.0);
+    }
+    if (s_des60_state == 2) return;
     union { float f; uint32_t u; } cv;
     cv.u = vm_read32(DES60_STEP_ADDR);
     if (s_des60_state == 0) {
