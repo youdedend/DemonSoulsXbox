@@ -506,6 +506,25 @@ extern "C" unsigned long long ps3_qpc_us(void);
 static void fs_perf_read(int fd, uint64_t bytes, unsigned long long t0, const char* how)
 {
     const unsigned long long us = ps3_qpc_us() - t0;
+    /* [BGM-RD]: per-descriptor read totals for .mowb sound banks, printed at most
+     * once every 2 s (diagnostic only). Shows which banks keep being read. */
+    if (fd >= 0 && fd < FS_MAX && strstr(g_fd_path[fd], ".mowb")) {
+        static unsigned long long rd_n[FS_MAX], rd_b[FS_MAX], rd_last[FS_MAX];
+        static unsigned long long last_print = 0;
+        static int bgm_rd_lines = 0;
+        rd_n[fd]++; rd_b[fd] += bytes;
+        const unsigned long long now = ps3_qpc_us();
+        if (now - last_print >= 2000000ULL && bgm_rd_lines < 400) {
+            last_print = now;
+            for (int i = 0; i < FS_MAX; i++) {
+                if (!strstr(g_fd_path[i], ".mowb") || rd_n[i] == rd_last[i]) continue;
+                fprintf(stderr, "[BGM-RD] t=%.1f fd=%d reads=%llu (+%llu) bytes=%llu %s\n",
+                        now / 1000.0, i, rd_n[i], rd_n[i] - rd_last[i], rd_b[i], g_fd_path[i]);
+                rd_last[i] = rd_n[i];
+                bgm_rd_lines++;
+            }
+        }
+    }
     if (us < 2000) return;
     ps3_perf_note("read %s %.1f %llu %s", how, us / 1000.0, (unsigned long long)bytes,
                   fd >= 0 && fd < FS_MAX ? g_fd_path[fd] : "?");
