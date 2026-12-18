@@ -3194,6 +3194,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                                           u32 cube_mask, u64 zs, int force,
                                           const D3D12DrawRecord* dr)
 {
+    const double pso_t0 = perf_now();   /* [PSO-TIME] (diagnostic): MISS compile vs create split */
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     extern uint8_t* vm_base;
@@ -3715,6 +3716,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                         fp_addr, su, shadow[su].func, shadow[su].linear,
                         shadow[su].unnormalized, 10);
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
+    const double pso_t_compile0 = perf_now();
     HRESULT hr = sc_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);
     if (FAILED(hr) || !pb) {
         static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
@@ -3848,8 +3850,19 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                   pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
     pd.SampleDesc.Count = 1;
 
+    const double pso_t_create0 = perf_now();
     hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+    const double pso_t_create1 = perf_now();
+    {   /* [PSO-TIME] (diagnostic, cap 200): a MISS whose compile or create took >= 20 ms.
+         * compile_ms = sc_compile of the guest FP; create_ms = CreateGraphicsPipelineState. */
+        static int pso_time_lines = 0;
+        const double comp_ms = (pso_t_create0 - pso_t_compile0) * 1000.0;
+        const double create_ms = (pso_t_create1 - pso_t_create0) * 1000.0;
+        if ((comp_ms + create_ms) >= 20.0 && pso_time_lines++ < 200)
+            fprintf(stderr, "[PSO-TIME] fp=0x%08X compile_ms=%.1f create_ms=%.1f total_ms=%.1f hr=0x%08lX\n",
+                    fp_addr, comp_ms, create_ms, (pso_t_create1 - pso_t0) * 1000.0, hr);
+    }
     pb->lpVtbl->Release(pb);
     if (FAILED(hr)) {
         /* The failing recipe, for offline root-cause: which state this
