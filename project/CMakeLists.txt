@@ -204,6 +204,17 @@ elseif(PORT_ENABLE_SPU)
     if(SPU_LIFTED)
         list(LENGTH SPU_LIFTED SPU_IMAGE_COUNT)
         message(STATUS "Lifted SPU:      ${SPU_IMAGE_COUNT} image(s)")
+        # Summary for the build log: counts only, never names or contents. The
+        # synth2 image is matched by its directory name (synth2 or image 0010).
+        set(SYNTH2_TU_MATCHED 0)
+        foreach(_spu_tu IN LISTS SPU_LIFTED)
+            get_filename_component(_spu_dir "${_spu_tu}" DIRECTORY)
+            get_filename_component(_spu_dname "${_spu_dir}" NAME)
+            if(_spu_dname MATCHES "synth2|0010")
+                math(EXPR SYNTH2_TU_MATCHED "${SYNTH2_TU_MATCHED} + 1")
+            endif()
+        endforeach()
+        message(STATUS "synth2_tu_matched=${SYNTH2_TU_MATCHED}")
         # The musttail indirect-branch fast path. Excluded from the runtime
         # library on purpose (see the SDK root CMakeLists): it must be built
         # here, by clang, or the tail call degrades to a plain call and a guest

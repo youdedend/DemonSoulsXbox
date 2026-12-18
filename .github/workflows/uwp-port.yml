@@ -504,6 +504,24 @@ jobs:
           restore-keys: |
             sccache-${{ runner.os }}-
 
+      - name: SPU bundle summary (counts only, never names or contents)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Prints whether the private SPU bundle contains the synth2 resampler
+          # marker. Only file counts are printed: no paths, names, or source.
+          $n = 0
+          try {
+            if ($env:SPU_DIR -and (Test-Path -LiteralPath $env:SPU_DIR)) {
+              $n = @(Get-ChildItem -LiteralPath $env:SPU_DIR -Recurse -Include *.c,*.h -File -ErrorAction SilentlyContinue |
+                     Select-String -SimpleMatch -Pattern 'SYNTH2_RESAMPLE' -List -ErrorAction SilentlyContinue).Count
+            }
+          } catch { $n = 0 }
+          $has = if ($n -gt 0) { 'yes' } else { 'no' }
+          Write-Output "synth2_fix152_files=$n"
+          Write-Output "synth2_has_fix152=$has"
+          exit 0
+
       - name: Configure CMake (WindowsStore / clang-cl)
         shell: pwsh
         run: |
