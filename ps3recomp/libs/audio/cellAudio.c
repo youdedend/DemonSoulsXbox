@@ -521,7 +521,7 @@ static void xa_log_result(const char* operation, HRESULT hr, const void* object)
 #endif
 }
 
-#define XA_NUM_BUFFERS 8   /* 8 * 256 frames @ 48 kHz = ~42 ms of slack */
+#define XA_NUM_BUFFERS 16  /* 16 * 256 frames @ 48 kHz = ~85 ms of slack */
 
 static IXAudio2*              s_xa           = NULL;
 static IXAudio2MasteringVoice* s_xa_master   = NULL;
@@ -820,6 +820,40 @@ typedef struct {
 static AudioRepState s_arep[CELL_AUDIO_PORT_MAX];
 static int s_arep_lines = 0;
 extern unsigned long long ps3_qpc_us(void);
+/* Window summaries are snapshotted while s_audio_mutex is held and printed by
+ * audio_rep_flush() after the mutex is released (a fprintf under the lock can
+ * stall the PPU threads that take it). */
+typedef struct {
+    int pending, port;
+    unsigned long long t_us;
+    unsigned repeats, nonsilent, maxrun, lag_last, lag_min, lag_max, slot_mask, ch_mask;
+    unsigned long long ridx;
+    int dump;                 /* first repeat window of the run: sample dump */
+    float pairs[16];          /* first 8 stereo (L,R) pairs of the matching block */
+    float maxabs;
+} AudioRepSnap;
+static AudioRepSnap s_arep_snap[CELL_AUDIO_PORT_MAX];
+static int s_arep_dumped = 0;
+static void audio_rep_flush(void)
+{
+    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
+        AudioRepSnap* sn = &s_arep_snap[p];
+        if (!sn->pending) continue;
+        sn->pending = 0;
+        s_arep_lines++;
+        fprintf(stderr, "[AUDIO-REP] t=%.1f port=%d repeats=%u nonsilent=%u maxrun=%u lag_blocks=%u"
+                " lag_min=%u lag_max=%u ridx=%llu slot16_mask=0x%04X ch_mask=0x%02X\n",
+                (double)sn->t_us / 1000.0, sn->port, sn->repeats, sn->nonsilent, sn->maxrun, sn->lag_last,
+                sn->lag_min, sn->lag_max, sn->ridx, sn->slot_mask & 0xFFFFu, sn->ch_mask & 0xFFu);
+        if (sn->dump) {
+            fprintf(stderr, "[AUDIO-REP-DUMP] t=%.1f port=%d maxabs=%.4f pairs(L,R):", (double)sn->t_us / 1000.0,
+                    sn->port, sn->maxabs);
+            for (int k = 0; k + 1 < 16; k += 2) fprintf(stderr, " (%.4f,%.4f)", sn->pairs[k], sn->pairs[k + 1]);
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
 static void audio_rep_note(int p, const float* src, u32 nfloats, u32 nch, unsigned long long ridx)
 {
     const unsigned char* b = (const unsigned char*)src;
@@ -867,12 +901,20 @@ static void audio_rep_note(int p, const float* src, u32 nfloats, u32 nch, unsign
     }
     if (now - st->win_t0 >= 2000000ull) {
         if (st->repeats > 0 && s_arep_lines < AREP_MAX_LINES) {
-            s_arep_lines++;
-            fprintf(stderr, "[AUDIO-REP] t=%.1f port=%d repeats=%u nonsilent=%u maxrun=%u lag_blocks=%u"
-                    " lag_min=%u lag_max=%u ridx=%llu slot16_mask=0x%04X ch_mask=0x%02X\n",
-                    (double)now / 1000.0, p, st->repeats, st->nonsilent, st->maxrun, st->lag_last,
-                    st->lag_min, st->lag_max, (unsigned long long)st->ridx_last,
-                    st->slot_mask & 0xFFFFu, st->ch_mask & 0xFFu);
+            AudioRepSnap* sn = &s_arep_snap[p];
+            sn->pending = 1; sn->port = p; sn->t_us = now;
+            sn->repeats = st->repeats; sn->nonsilent = st->nonsilent; sn->maxrun = st->maxrun;
+            sn->lag_last = st->lag_last; sn->lag_min = st->lag_min; sn->lag_max = st->lag_max;
+            sn->slot_mask = st->slot_mask; sn->ch_mask = st->ch_mask; sn->ridx = st->ridx_last;
+            /* Task 2.4: once per run, the first 8 stereo pairs of the block that just
+             * repeated, and its max abs amplitude (stuck waveform, DC, or decay tail). */
+            sn->dump = !s_arep_dumped;
+            if (sn->dump) {
+                s_arep_dumped = 1;
+                for (u32 k = 0; k < 16u && k < nfloats; k++) sn->pairs[k] = src[k];
+            }
+            { float m = 0.0f; for (u32 k = 0; k < nfloats; k++) { float a = src[k] < 0 ? -src[k] : src[k]; if (a > m) m = a; }
+              sn->maxabs = m; }
         }
         st->repeats = st->nonsilent = st->maxrun = 0;
         st->lag_min = 0xFFFFFFFFu; st->lag_max = 0;
@@ -997,6 +1039,7 @@ static void audio_mix_one_block(void)
     }
 
     mutex_unlock(&s_audio_mutex);
+    audio_rep_flush();   /* [AUDIO-REP] prints happen outside the lock */
 
     /* [AUDIO-CLIP] (diagnostic): the pre-clip peak of this block. A block that
      * reaches full scale is logged on entering a clipping run and every 2 s
@@ -1145,9 +1188,9 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     /* Hold XAudio2 around 3 blocks (16 ms) +/- 1 block inside its 8-block ring:
      * prefill at startup so initial jitter does not run the voice dry, and steer
      * the QPC period by +/- 1/16 if the audio DAC drifts against QPC. */
-    UINT32 xa_target = 3u * CELL_AUDIO_BLOCK_SAMPLES;
-    UINT32 xa_lo     = 2u * CELL_AUDIO_BLOCK_SAMPLES;
-    UINT32 xa_hi     = 4u * CELL_AUDIO_BLOCK_SAMPLES;
+    UINT32 xa_target = 5u * CELL_AUDIO_BLOCK_SAMPLES;   /* 26.7 ms */
+    UINT32 xa_lo     = 4u * CELL_AUDIO_BLOCK_SAMPLES;
+    UINT32 xa_hi     = 6u * CELL_AUDIO_BLOCK_SAMPLES;
     unsigned long long xa_underruns = 0;
     if (!device_paced && s_xa_source) {
         static float silence[CELL_AUDIO_BLOCK_SAMPLES * 2];
@@ -1220,9 +1263,10 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                 }
                 continue;
             }
-            /* More than 50 ms behind (a hitch, a debugger stop, the device
-             * just went away): drop the backlog instead of mixing it in a burst. */
-            if (-left > (double)qf.QuadPart / 20) due = (double)now.QuadPart;
+            /* More than 1.5 periods (~8 ms) behind: drop the backlog instead of
+             * mixing it in a burst. A burst of 8 blocks in 2 ms overflowed the
+             * guest queue (q16, capacity 2) in the device log at t=8245466.9. */
+            if (-left > 1.5 * period) due = (double)now.QuadPart;
             double step = period;
 #if AUDIO_BACKEND_WASAPI
             if (room >= 0) {
