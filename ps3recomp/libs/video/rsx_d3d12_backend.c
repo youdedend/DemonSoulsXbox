@@ -48,6 +48,7 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include "rsx_hud.h"
+#include "rsx_ovl_image.h"   /* ps3_overlay_image picture (UWP: boss rush timer) */
 
 /* Link libraries */
 #pragma comment(lib, "d3d12.lib")
@@ -7714,6 +7715,15 @@ skip_dump_consider: ;
           hrtv.ptr += (unsigned long long)fi * s_d3d.rtv_descriptor_size;
           rsx_hud_pass(s_d3d.device, s_d3d.cmd_list, hrtv, s_d3d.width, s_d3d.height);
       } }
+    /* Image overlay (ps3_overlay_image): drawn after the HUD, same target. Does nothing
+     * until a picture has been posted. */
+    if (s_d3d.rtv_heap && s_d3d.cmd_list && s_d3d.cmd_queue) {
+        D3D12_CPU_DESCRIPTOR_HANDLE ortv = {0};
+        s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &ortv);
+        ortv.ptr += (unsigned long long)fi * s_d3d.rtv_descriptor_size;
+        rsx_ovl_image_pass(s_d3d.device, s_d3d.cmd_queue, s_d3d.cmd_list, ortv,
+                           s_d3d.width, s_d3d.height);
+    }
     int dumping = (s_d3d.dump_frames_left > 0 && s_d3d.readback_buf
                    && s_d3d.dump_skip_left == 0);
     { static int mind2 = -1;

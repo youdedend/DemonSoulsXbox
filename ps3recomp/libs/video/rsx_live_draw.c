@@ -93,7 +93,7 @@ volatile int g_ps3_present_black;   /* DES_SKIP_INTRO's black window: D3D12 only
 #if !defined(PS3RECOMP_RSX_VULKAN) || defined(__APPLE__)
 void ps3_overlay_set(int line, const char* text) { (void)line; (void)text; }
 #endif
-#if !defined(PS3RECOMP_RSX_VULKAN) && !defined(__APPLE__)
+#if !defined(PS3RECOMP_RSX_VULKAN) && !defined(__APPLE__) && !(defined(_WIN32) && defined(PS3RECOMP_UWP))
 void ps3_overlay_image(const void* rgba, int w, int h, float cx, float bottom, float height)
 { (void)rgba; (void)w; (void)h; (void)cx; (void)bottom; (void)height; }
 #endif
