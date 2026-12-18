@@ -19,6 +19,7 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "ps3emu/endian.h"                   /* ps3_bswap64 -- guest is big-endian */
 #include "sce_trophy_data.h"               /* names, details, grades from TROPHY.TRP */
+#include "sce_trophy_popup.h"              /* unlock card on the image overlay */
 
 /* runtime/syscalls/sys_fs.c: guest path (e.g. /dev_bdvd/...) -> host path */
 extern void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size);
@@ -70,6 +71,9 @@ typedef struct {
     u32                      total_trophies;
     sce_trophy_info*         defs;      /* from TROPDIR/<commId>/TROPHY.TRP; NULL = not loaded */
     int                      ndefs;
+    uint8_t*                 trp;       /* the whole TROPHY.TRP, kept for the icons */
+    size_t                   trp_len;
+    char                     title[128];/* game title from TROP.SFM, "" if none */
 } TrophyContext;
 
 typedef struct {
@@ -103,11 +107,13 @@ static void trophy_defs_load(TrophyContext* c)
         return;
     }
     sce_trophy_info* defs = (sce_trophy_info*)calloc(SCE_NP_TROPHY_MAX_NUM_TROPHIES, sizeof *defs);
-    int k = defs ? sce_trophy_parse_sfm((const char*)d, sz, defs, SCE_NP_TROPHY_MAX_NUM_TROPHIES, NULL, 0) : -1;
-    free(img);
-    if (k <= 0) { free(defs); return; }
+    int k = defs ? sce_trophy_parse_sfm((const char*)d, sz, defs, SCE_NP_TROPHY_MAX_NUM_TROPHIES,
+                                        c->title, sizeof c->title) : -1;
+    if (k <= 0) { free(defs); free(img); return; }
     c->defs = defs;
     c->ndefs = k;
+    c->trp = img;              /* icons are read from here at unlock time */
+    c->trp_len = (size_t)n;
     printf("[sceNpTrophy] trophy definitions: %d\n", k);
 }
 
@@ -240,6 +246,53 @@ static u32 trophy_count_unlocked(TrophyContext* ctx)
     return count;
 }
 
+/* Show the unlock card for trophy id: the game's name and grade from TROPHY.TRP,
+ * its icon from TROP###.PNG (when the file is loaded). Without definitions the
+ * card carries a generic name and a neutral grade. */
+static void trophy_popup(TrophyContext* c, int id)
+{
+    sce_trophy_info generic;
+    const sce_trophy_info* def = trophy_def_find(c, id);
+    if (!def) {
+        memset(&generic, 0, sizeof generic);
+        generic.id = id;
+        generic.grade = ' ';
+        snprintf(generic.name, sizeof generic.name, "Trophy %d", id);
+        def = &generic;
+    }
+
+    const uint8_t* icon = NULL;
+    size_t icon_len = 0;
+    if (c->trp) {
+        char entry[16];
+        const uint8_t* ip = NULL;
+        size_t il = 0;
+        snprintf(entry, sizeof entry, "TROP%03d.PNG", id);
+        if (sce_trophy_trp_find(c->trp, c->trp_len, entry, &ip, &il)) {
+            icon = ip;
+            icon_len = il;
+        }
+    }
+    sce_trophy_popup_show(def, c->title[0] ? c->title : NULL, icon, icon_len);
+}
+
+/* The platinum (grade P) is due once every other defined trophy is unlocked and
+ * the platinum is not yet. Returns its id, or -1 when nothing is due (also when
+ * the definitions are missing, since then the set of trophies is unknown). */
+static int trophy_platinum_due(const TrophyContext* c)
+{
+    int plat = -1;
+    if (c->ndefs <= 0) return -1;
+    for (int i = 0; i < c->ndefs; i++) {
+        const sce_trophy_info* d = &c->defs[i];
+        if (d->id < 0 || (u32)d->id >= c->total_trophies) return -1;
+        if (d->grade == 'P') { plat = d->id; continue; }
+        if (!c->unlocked[d->id]) return -1;
+    }
+    if (plat < 0 || c->unlocked[plat]) return -1;
+    return plat;
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
@@ -305,6 +358,7 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
     for (s32 i = 1; i <= SCE_NP_TROPHY_MAX_CONTEXTS; i++) {
         if (!s_contexts[i].in_use) {
             free(s_contexts[i].defs);
+            free(s_contexts[i].trp);
             memset(&s_contexts[i], 0, sizeof(TrophyContext));
             s_contexts[i].in_use = 1;
             s_contexts[i].commId = *commId_h;
@@ -336,6 +390,9 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
     free(s_contexts[context].defs);
     s_contexts[context].defs = NULL;
     s_contexts[context].ndefs = 0;
+    free(s_contexts[context].trp);
+    s_contexts[context].trp = NULL;
+    s_contexts[context].trp_len = 0;
     printf("[sceNpTrophy] DestroyContext(ctx=%d)\n", context);
     return CELL_OK;
 }
@@ -576,9 +633,11 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
     if (s_contexts[context].unlocked[trophyId])
         return SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED;
 
+    TrophyContext* ctx = &s_contexts[context];
+
     /* Unlock the trophy */
-    s_contexts[context].unlocked[trophyId] = 1;
-    s_contexts[context].unlock_time[trophyId] = (u64)time(NULL);
+    ctx->unlocked[trophyId] = 1;
+    ctx->unlock_time[trophyId] = (u64)time(NULL);
 
     printf("************************************************************\n");
     printf("*  TROPHY UNLOCKED!  Trophy #%d                            \n",
@@ -587,14 +646,22 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
            context, s_contexts[context].commId.data);
     printf("************************************************************\n");
 
-    /* Save immediately */
-    trophy_save(&s_contexts[context]);
+    /* Save immediately, then show the card */
+    trophy_save(ctx);
+    trophy_popup(ctx, trophyId);
 
-    /* Check if all non-platinum trophies are unlocked -> platinum */
-    if (platinumId) {
-        vm_write32((u32)(uintptr_t)platinumId, (u32)SCE_NP_TROPHY_INVALID_TROPHY_ID);
-        /* Simplified: don't auto-award platinum without grade info */
+    /* The platinum is awarded by the system once every other trophy is in */
+    int plat_id = SCE_NP_TROPHY_INVALID_TROPHY_ID;
+    int plat = trophy_platinum_due(ctx);
+    if (plat >= 0) {
+        ctx->unlocked[plat] = 1;
+        ctx->unlock_time[plat] = (u64)time(NULL);
+        trophy_save(ctx);
+        trophy_popup(ctx, plat);
+        plat_id = plat;
     }
+    if (platinumId)
+        vm_write32((u32)(uintptr_t)platinumId, (u32)plat_id);
 
     return CELL_OK;
 }

@@ -77,6 +77,12 @@ int  rsx_live_draw_debug_dump_surface(u32 l, u32 o, const char* p)
 void rsx_live_draw_set_a010_camera_matrix(const float* m) { (void)m; }
 void rsx_live_draw_shutdown(void) {}
 
+#if !defined(_WIN32)
+/* Image overlay (trophy popup, boss rush timer): the D3D12 pass is Windows-only. */
+void ps3_overlay_image(const void* rgba, int w, int h, float cx, float bottom, float height)
+{ (void)rgba; (void)w; (void)h; (void)cx; (void)bottom; (void)height; }
+#endif
+
 /* Referenced from shared runtime code compiled on every host (macOS, Linux):
  * keep positive no-op stubs here so the D3D12-first perf engine stays a
  * bounded follow-up instead of a half-migrated one. */
