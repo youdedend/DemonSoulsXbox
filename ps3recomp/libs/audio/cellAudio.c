@@ -829,6 +829,7 @@ typedef struct {
     unsigned repeats, nonsilent, maxrun, lag_last, lag_min, lag_max, slot_mask, ch_mask;
     unsigned long long ridx;
     int dump;                 /* first repeat window of the run: sample dump */
+    unsigned nonfinite;       /* NaN/Inf lanes in the dumped block */
     float pairs[16];          /* first 8 stereo (L,R) pairs of the matching block */
     float maxabs;
 } AudioRepSnap;
@@ -846,8 +847,8 @@ static void audio_rep_flush(void)
                 (double)sn->t_us / 1000.0, sn->port, sn->repeats, sn->nonsilent, sn->maxrun, sn->lag_last,
                 sn->lag_min, sn->lag_max, sn->ridx, sn->slot_mask & 0xFFFFu, sn->ch_mask & 0xFFu);
         if (sn->dump) {
-            fprintf(stderr, "[AUDIO-REP-DUMP] t=%.1f port=%d maxabs=%.4f pairs(L,R):", (double)sn->t_us / 1000.0,
-                    sn->port, sn->maxabs);
+            fprintf(stderr, "[AUDIO-REP-DUMP] t=%.1f port=%d maxabs=%.4f nonfinite=%u pairs(L,R):",
+                    (double)sn->t_us / 1000.0, sn->port, sn->maxabs, sn->nonfinite);
             for (int k = 0; k + 1 < 16; k += 2) fprintf(stderr, " (%.4f,%.4f)", sn->pairs[k], sn->pairs[k + 1]);
             fprintf(stderr, "\n");
         }
@@ -911,10 +912,17 @@ static void audio_rep_note(int p, const float* src, u32 nfloats, u32 nch, unsign
             sn->dump = !s_arep_dumped;
             if (sn->dump) {
                 s_arep_dumped = 1;
-                for (u32 k = 0; k < 16u && k < nfloats; k++) sn->pairs[k] = src[k];
+                /* src is guest memory: big-endian floats, so read through ld_be_f32. */
+                for (u32 k = 0; k < 16u && k < nfloats; k++) sn->pairs[k] = ld_be_f32(&src[k]);
             }
-            { float m = 0.0f; for (u32 k = 0; k < nfloats; k++) { float a = src[k] < 0 ? -src[k] : src[k]; if (a > m) m = a; }
-              sn->maxabs = m; }
+            { float m = 0.0f; unsigned nf = 0;
+              for (u32 k = 0; k < nfloats; k++) {
+                  const float v = ld_be_f32(&src[k]);
+                  if (!(v >= -3.4e38f && v <= 3.4e38f)) { nf++; continue; }   /* NaN or Inf */
+                  const float a = v < 0 ? -v : v;
+                  if (a > m) m = a;
+              }
+              sn->maxabs = m; sn->nonfinite = nf; }
         }
         st->repeats = st->nonsilent = st->maxrun = 0;
         st->lag_min = 0xFFFFFFFFu; st->lag_max = 0;
@@ -1069,8 +1077,10 @@ static void audio_mix_one_block(void)
 
     /* Clip to [-1.0, 1.0] */
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+        /* NaN or Inf from the SPU mixer must never reach XAudio2: NaN -> silence. */
+        const float v = s_mix_buffer[i];
+        if (!(v >= -1.0f)) s_mix_buffer[i] = (v != v) ? 0.0f : -1.0f;
+        else if (v > 1.0f) s_mix_buffer[i] = 1.0f;
     }
 }
 
