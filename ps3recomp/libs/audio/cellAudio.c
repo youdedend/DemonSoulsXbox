@@ -692,7 +692,6 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     }
 
     float* stage = s_xa_stage[s_xa_stage_next];
-    s_xa_stage_next = (s_xa_stage_next + 1) % XA_NUM_BUFFERS;
 
     static int mute = -1;
     /* Inline (NOT env_flag): xbox/tests/test_xaudio2_backend.py extracts the
@@ -719,7 +718,10 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
         if (!logged) { xa_log_result("SubmitSourceBuffer mixer", submit_hr, s_xa_source); logged = 1; }
         InterlockedDecrement(&s_xa_busy);
         g_audio_dropped += num_samples;
+        return;
     }
+    /* Only accepted buffers occupy a FIFO slot. */
+    s_xa_stage_next = (s_xa_stage_next + 1) % XA_NUM_BUFFERS;
 }
 
 /* Frames the device can take right now; -1 with no device open. */
