@@ -41,6 +41,9 @@ extern void spu_raw_note_image(uint32_t src_ea, uint32_t entry);
 #include "../spu/spu_lifted_thread.h" /* run a thread's own image, lifted */
 #include "../spu/spu_context.h"       /* the architectural context that runs it */
 #include "../spu/spu_workload.h"   /* the content-fingerprint registry */
+#if defined(_WIN32) && (defined(__SSE2__) || defined(_M_X64))
+#include <xmmintrin.h>   /* _mm_getcsr / _mm_setcsr: the synth2 thread's MXCSR (DES_SYNTH2_MXCSR) */
+#endif
 #include "sys_event.h"
 
 #include <stdio.h>
@@ -771,6 +774,14 @@ static void* spu_exec_thread_proc(void* arg)
         if (sg && strstr(sg->name, "synth2")) {
           SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
           synth2_prof_start();
+#if defined(__SSE2__) || defined(_M_X64)
+          /* MXCSR for this thread only: round toward zero (0x6000), flush-to-zero
+           * (FTZ 0x8000) and denormals-are-zero (DAZ 0x0040), the SPU's rules.
+           * With the synth2 fast float ops (SPU_FAST_AUDIO_FLOAT) this makes their
+           * results match SPU truncation and denormal flushing. Affects this thread
+           * only. */
+          _mm_setcsr((_mm_getcsr() & ~0x6000u) | 0x6000u | 0x8040u);
+#endif
         } }
 #endif
     spu_lifted_thread_result r;

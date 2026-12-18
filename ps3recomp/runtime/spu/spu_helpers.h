@@ -1045,7 +1045,7 @@ SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return SPU__NV_FMA(a, b, 
  * and an add into an FMA cannot change any rounding here. */
 #include <immintrin.h>
 #define SPU__X8_INLINE static inline __attribute__((always_inline))
-#define SPU__X8_SLOW   static __attribute__((noinline, cold, unused))
+#define SPU__X8_SLOW   static __attribute__((noinline, unused))
 SPU__X8_INLINE __m128i spu__x8_bexp(__m128i x) { return _mm_srli_epi32(_mm_slli_epi32(x, 1), 24); }
 SPU__X8_INLINE __m128i spu__x8_zero(__m128i x) { return _mm_cmpeq_epi32(_mm_slli_epi32(x, 1), _mm_setzero_si128()); }
 SPU__X8_INLINE __m128i spu__x8_plain0(__m128i x) {          /* biased exponent 1..254, or +-0 */

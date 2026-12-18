@@ -8504,7 +8504,8 @@ static struct {
     VPSlot base[16];
     VFActiveAttr active[16];
     rsx_vf_page page[16];
-} s_vf = { 0xFFFFu, 0, 0, {{{0}}}, {{0}}, {{0}} };
+    int has_freq;     /* any active attribute divides or takes a modulo: 0 skips the per-attribute check */
+} s_vf = { 0xFFFFu, 0, 0, {{{0}}}, {{0}}, {{0}}, 0 };
 
 static float s_vf_half_lut[65536];
 static float s_vf_s1_lut[65536];
@@ -8578,6 +8579,7 @@ static void vf_begin_draw(const rsx_state* st)
     s_vf.attr_mask = vp_input_mask(st);
     s_vf.nactive = 0;
     s_vf.pos_dbg_pending = 1;
+    s_vf.has_freq = 0;
     if (!st) return;
     memcpy(s_vf.base, st->vertex_data4f, sizeof(s_vf.base));
     static int nofreq = -1;
@@ -8602,6 +8604,7 @@ static void vf_begin_draw(const rsx_state* st)
             e->freq_mode = 0;
         else
             e->freq_mode = mod ? 2u : 1u;
+        if (e->freq_mode != 0) s_vf.has_freq = 1;
     }
 }
 
@@ -8641,7 +8644,7 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
         for (u32 ai = 0; ai < na; ai++) {
             VFActiveAttr* e = &s_vf.active[ai];
             u32 ei = vi;
-            if (e->freq_mode != 0)
+            if (s_vf.has_freq && e->freq_mode != 0)   /* has_freq == 0: every freq_mode is 0 */
                 ei = (e->freq_mode == 2u) ? (vi % e->freq) : (vi / e->freq);
             const u32 off = e->off_base + ei * e->stride;
             const u32 key = ((u32)e->dma_main << 12) | (off >> 20);
