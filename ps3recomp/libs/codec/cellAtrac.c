@@ -64,6 +64,8 @@ typedef struct {
     u32 buf_ea, buf_bytes;     /* the title's buffer */
     u32 offered;               /* writable bytes the last GetStreamDataInfo offered */
     float pcm[2][AT3P_SAMPLES];
+    /* [ATRAC-SUM] diagnostic counters (window = 2 s, reset on print) */
+    struct { unsigned nodata, backjump, reset, gsdi, asd; unsigned long long asd_bytes, win_t0; } sum;
 } AtracSlot;
 
 static AtracSlot s_slots[ATRAC_MAX_SLOTS];
@@ -161,6 +163,32 @@ static int stream_log(void)
     static int on = -1;
     if (on < 0) on = getenv("ATRAC_STREAM_LOG") ? 1 : 0;
     return on;
+}
+
+/* [ATRAC-SUM] (diagnostic, no behaviour change): per handle, every 2 s, a line
+ * if any counter moved. nodata = Decode answered "frame not received";
+ * backjump = ResetPlayPosition moved the read position backwards (a loop wrap
+ * inside Decode is not counted); reset = ResetPlayPosition calls; gsdi /
+ * asd = GetStreamDataInfo / AddStreamData calls, asd_bytes = bytes added.
+ * recv/file = bytes received of the file, pos = next decoder index. */
+#define ATRAC_SUM_MAX_LINES 300
+extern unsigned long long ps3_qpc_us(void);
+static int s_atrac_sum_lines = 0;
+static void atrac_sum_tick(AtracSlot* s, u32 handle)
+{
+    const unsigned long long now = ps3_qpc_us();
+    if (!s->sum.win_t0) s->sum.win_t0 = now;
+    if (now - s->sum.win_t0 < 2000000ull) return;
+    if ((s->sum.nodata || s->sum.backjump || s->sum.reset || s->sum.gsdi || s->sum.asd)
+        && s_atrac_sum_lines < ATRAC_SUM_MAX_LINES) {
+        s_atrac_sum_lines++;
+        fprintf(stderr, "[ATRAC-SUM] t=%.1f handle=0x%08X nodata=%u backjump=%u reset=%u gsdi=%u asd=%u asd_bytes=%llu recv=%u/%u pos=%d\n",
+                (double)now / 1000.0, handle, s->sum.nodata, s->sum.backjump, s->sum.reset,
+                s->sum.gsdi, s->sum.asd, s->sum.asd_bytes, s->recv, s->file_bytes, (int)s->pos);
+    }
+    s->sum.nodata = s->sum.backjump = s->sum.reset = s->sum.gsdi = s->sum.asd = 0;
+    s->sum.asd_bytes = 0;
+    s->sum.win_t0 = now;
 }
 
 static void slot_free(AtracSlot* s)
@@ -293,6 +321,8 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
         /* The first 16 always (GitHub #48, NOTES fix 205): music that loops or restarts may be the game's
          * own stream handler reacting to this answer, and a player's log should show whether it came. */
         static int _nodata = 0;
+        s->sum.nodata++;
+        atrac_sum_tick(s, pHandle);
         if (stream_log() || PS3_LOG_FIRST(_nodata, 16))
             fprintf(stderr, "[cellAtrac] Decode 0x%08X: frame %d not received (have %d, %u of %u bytes)\n",
                     pHandle, k, frames_received(s), s->recv, s->file_bytes);
@@ -307,6 +337,7 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
             vm_write32(pfOutAddr + ((u32)i * ch + c) * 4, bits);
         }
     s->pos += n;
+    atrac_sum_tick(s, pHandle);
     if (puiSamples) vm_write32(puiSamples, (u32)n);
     if (puiFinishflag) vm_write32(puiFinishflag, !looping(s) && s->pos >= s->t.end);
     if (piRemainFrame) vm_write32(piRemainFrame, (u32)remain_frames(s));
@@ -328,6 +359,7 @@ s32 cellAtracGetStreamDataInfo(u32 pHandle, u32 ppucWritePointer, u32 puiWritabl
     if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
     const u32 w = s->host ? stream_writable(s) : 0;
     s->offered = w;
+    s->sum.gsdi++;
     if (ppucWritePointer) vm_write32(ppucWritePointer, s->host ? s->buf_ea : 0);
     if (puiWritableByte) vm_write32(puiWritableByte, w);
     if (puiReadPosition) vm_write32(puiReadPosition, s->host ? s->recv : s->file_bytes);
@@ -346,6 +378,8 @@ s32 cellAtracAddStreamData(u32 pHandle, u32 uiAddByte)
     memcpy(s->host + s->recv, vm_base + s->buf_ea, uiAddByte);
     s->recv += uiAddByte;
     s->offered -= uiAddByte;
+    s->sum.asd++;
+    s->sum.asd_bytes += uiAddByte;
     if (stream_log()) fprintf(stderr, "[cellAtrac] AddStreamData 0x%08X: +%u -> %u of %u\n",
                               pHandle, uiAddByte, s->recv, s->file_bytes);
     return CELL_OK;
@@ -490,6 +524,9 @@ s32 cellAtracResetPlayPosition(u32 pHandle, u32 uiSample, u32 uiWriteByte)
     }
     const s32 p = s->t.first + (s32)uiSample;
     if (p >= s->t.end) return (s32)CELL_ATRAC_ERROR_ILLEGAL_SAMPLE;
+    s->sum.reset++;
+    if (p < s->pos) s->sum.backjump++;
     s->pos = p;
+    atrac_sum_tick(s, pHandle);
     return CELL_OK;
 }

@@ -793,6 +793,77 @@ static inline float ld_be_f32(const float* p)
     return f;
 }
 
+/* [AUDIO-REP] (diagnostic, no behaviour change). Each consumed non-silent
+ * block is hashed (FNV-1a 64 over its raw bytes) before the firmware-style
+ * clear. A 64-entry history per port finds blocks whose hash equals an
+ * earlier one: a repeat. Counts per 2 s window; a line only when repeats > 0.
+ *   repeats   blocks whose hash matched a block in the history
+ *   nonsilent consumed blocks with any non-zero byte
+ *   maxrun    longest run of consecutive blocks equal to the one before
+ *   lag_blocks read-index distance to the last match
+ * Reading: repeats right after a [STALL] line mean the guest ring was
+ * replayed while the producer stalled; repeats with no stall nearby point at
+ * the decoder or the read position. */
+#define AREP_HIST 64
+#define AREP_MAX_LINES 300
+typedef struct {
+    unsigned long long h[AREP_HIST], ridx[AREP_HIST];
+    unsigned n, i;
+    unsigned long long last_h;
+    int have_last;
+    unsigned run, maxrun, repeats, nonsilent, lag_last;
+    unsigned long long win_t0;
+} AudioRepState;
+static AudioRepState s_arep[CELL_AUDIO_PORT_MAX];
+static int s_arep_lines = 0;
+extern unsigned long long ps3_qpc_us(void);
+static void audio_rep_note(int p, const float* src, u32 nfloats, unsigned long long ridx)
+{
+    const unsigned char* b = (const unsigned char*)src;
+    const u32 nbytes = nfloats * 4u;
+    unsigned long long h = 1469598103934665603ULL;
+    int nz = 0;
+    for (u32 k = 0; k < nbytes; k++) {
+        if (b[k]) nz = 1;
+        h ^= b[k];
+        h *= 1099511628211ULL;
+    }
+    AudioRepState* st = &s_arep[p];
+    const unsigned long long now = ps3_qpc_us();
+    if (!st->win_t0) st->win_t0 = now;
+    if (!nz) {
+        st->have_last = 0;
+        st->run = 0;
+    } else {
+        int hit = -1;
+        st->nonsilent++;
+        for (unsigned k = 0; k < st->n; k++)
+            if (st->h[k] == h) { hit = (int)k; break; }
+        if (hit >= 0) {
+            st->repeats++;
+            st->lag_last = (unsigned)(ridx - st->ridx[hit]);
+        }
+        if (st->have_last && st->last_h == h) st->run++;
+        else st->run = 0;
+        if (st->run > st->maxrun) st->maxrun = st->run;
+        st->h[st->i] = h;
+        st->ridx[st->i] = ridx;
+        st->i = (st->i + 1) % AREP_HIST;
+        if (st->n < AREP_HIST) st->n++;
+        st->last_h = h;
+        st->have_last = 1;
+    }
+    if (now - st->win_t0 >= 2000000ull) {
+        if (st->repeats > 0 && s_arep_lines < AREP_MAX_LINES) {
+            s_arep_lines++;
+            fprintf(stderr, "[AUDIO-REP] t=%.1f port=%d repeats=%u nonsilent=%u maxrun=%u lag_blocks=%u\n",
+                    (double)now / 1000.0, p, st->repeats, st->nonsilent, st->maxrun, st->lag_last);
+        }
+        st->repeats = st->nonsilent = st->maxrun = 0;
+        st->win_t0 = now;
+    }
+}
+
 /* Mix one block from all active ports into s_mix_buffer (stereo float) */
 static void audio_mix_one_block(void)
 {
@@ -895,6 +966,7 @@ static void audio_mix_one_block(void)
         /* Firmware clears a ring-buffer block after consuming it. Besides
          * preventing stale PCM from replaying when a producer stalls, the
          * cleared block is an observable consumption signal for producers. */
+        audio_rep_note(p, src, CELL_AUDIO_BLOCK_SAMPLES * nch, port->read_index);
         memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
 
         /* Keep the monotonic counter for tags/timestamps, but publish the

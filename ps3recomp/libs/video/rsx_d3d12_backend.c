@@ -509,12 +509,10 @@ static int s_seen_content = 0;        /* a batch with records has rendered */
 static void mark_flip_presented(void)
 {
     extern unsigned cellGcm_flip_request_count(void);
-    extern void cellGcm_des60_on_flip(void);
     const unsigned fc = cellGcm_flip_request_count();
     s_last_clear_boundary_flip = fc;
     s_last_clear_presented_flip = fc;
     s_any_presents++;
-    cellGcm_des60_on_flip();
 }
 
 /* ---- Persistent DXBC cache for the guest VP/FP compiles -------------------------
@@ -7807,6 +7805,9 @@ skip_dump_consider: ;
             s_test_present_result = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
                                               s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
         ++s_test_present_count;
+        /* DES_60FPS clock: one call per frame that reaches the screen. */
+        { extern void cellGcm_des60_on_flip(void);
+          cellGcm_des60_on_flip(); }
     }
     rdoc_frame_end();
 

@@ -212,9 +212,8 @@ static void present_guest_frame(void)
 {
     if (!g_frames_presented) ds_boot_log_c("[boot] first RSX flip -> present");
     rsx_backend_present();
-#ifndef RSX_BACKEND_D3D12
-    if (g_des60) cellGcm_des60_on_flip();
-#endif
+    /* DES_60FPS step: called from the D3D12 backend's render_frame, once per
+     * Present (cellGcmSys.c). Not here, or each present counts twice. */
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);

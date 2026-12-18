@@ -1980,6 +1980,19 @@ static int s_des60_logs = 0;
 static unsigned long long s_des60_prev_us = 0;
 static double s_des60_ring[24];
 static unsigned s_des60_n = 0, s_des60_i = 0, s_des60_writes = 0;
+/* Presented-frame clock. Called once per swapchain Present in render_frame
+ * (rsx_d3d12_backend.c), so every call is one frame on screen. The step is
+ * the mean interval of the last 24 presents, floored at 1/60 and ignoring
+ * gaps over 100 ms. Before this, the hook also ran from project/main.cpp
+ * present_guest_frame() on top of the backend's own call, so each present
+ * counted twice (about 60 calls/s for 30-40 presented frames) and the
+ * step came out 1/60 while the game advanced once per presented frame.
+ * [DES60] proof line once per 4 s: step, presented fps (same presents),
+ * speed = step * fps (1.00 means real time). */
+static unsigned long long s_des60_win_t0 = 0;
+static unsigned s_des60_win_frames = 0;
+static double s_des60_last_step = 0.0;
+static int s_des60_proof_lines = 0;
 void cellGcm_des60_on_flip(void)
 {
     static int s_des60_on = -1;
@@ -1989,46 +2002,58 @@ void cellGcm_des60_on_flip(void)
     const unsigned long long prev = s_des60_prev_us;
     s_des60_prev_us = now;
     /* [STALL] (diagnostic): a presented frame 100 ms or more after the previous
-     * one. Timed before the state test, so it keeps running after a rejected
-     * check. Bounded to 200 lines. */
+     * one. Bounded to 200 lines. */
     if (prev && now > prev && now - prev >= 100000ull) {
         static int stall_lines = 0;
         if (stall_lines++ < 200)
             fprintf(stderr, "[STALL] flip gap %.1f ms at t=%.1f ms\n",
                     (double)(now - prev) / 1000.0, (double)now / 1000.0);
     }
-    if (s_des60_state == 2) return;
-    union { float f; uint32_t u; } cv;
-    cv.u = vm_read32(DES60_STEP_ADDR);
-    if (s_des60_state == 0) {
-        if (s_des60_logs < 8) {
-            s_des60_logs++;
-            fprintf(stderr, "[DES60] 0x%08X=%.8f (bits 0x%08X)\n", DES60_STEP_ADDR, (double)cv.f, cv.u);
+    s_des60_win_frames++;
+    if (!s_des60_win_t0) s_des60_win_t0 = now;
+    if (s_des60_state != 2) {
+        union { float f; uint32_t u; } cv;
+        cv.u = vm_read32(DES60_STEP_ADDR);
+        if (s_des60_state == 0) {
+            if (s_des60_logs < 8) {
+                s_des60_logs++;
+                fprintf(stderr, "[DES60] 0x%08X=%.8f (bits 0x%08X)\n", DES60_STEP_ADDR, (double)cv.f, cv.u);
+            }
+            double d = (double)cv.f - 1.0 / 30.0;
+            if (d < 0.0) d = -d;
+            if (d < 0.001) {
+                s_des60_state = 1;
+                fprintf(stderr, "[DES60] step verified at 1/30; adaptive step on\n");
+            }
         }
-        double d = (double)cv.f - 1.0 / 30.0;
-        if (d < 0.0) d = -d;
-        if (d >= 0.001) return;
-        s_des60_state = 1;
-        fprintf(stderr, "[DES60] step verified at 1/30; adaptive step on\n");
+        if (s_des60_state == 1 && prev && now > prev && now - prev <= 100000ull) {
+            s_des60_ring[s_des60_i] = (double)(now - prev) * 1e-6;
+            s_des60_i = (s_des60_i + 1) % 24;
+            if (s_des60_n < 24) s_des60_n++;
+            if (s_des60_n == 24) {
+                double sum = 0.0;
+                for (unsigned k = 0; k < 24; k++) sum += s_des60_ring[k];
+                double mean = sum / 24.0;
+                if (mean < 1.0 / 60.0) mean = 1.0 / 60.0;
+                union { float f; uint32_t u; } wv;
+                wv.f = (float)mean;
+                vm_write32(DES60_STEP_ADDR, wv.u);
+                s_des60_last_step = (double)wv.f;
+                s_des60_writes++;
+            }
+        }
     }
-    if (!prev || now <= prev) return;
-    const double dt = (double)(now - prev) * 1e-6;
-    if (dt > 0.1) return;                       /* a stall (>100 ms), not a frame; also bounds the step at 0.1 s */
-    s_des60_ring[s_des60_i] = dt;
-    s_des60_i = (s_des60_i + 1) % 24;
-    if (s_des60_n < 24) s_des60_n++;
-    if (s_des60_n < 24) return;
-    double sum = 0.0;
-    for (unsigned k = 0; k < 24; k++) sum += s_des60_ring[k];
-    double mean = sum / 24.0;
-    if (mean < 1.0 / 60.0) mean = 1.0 / 60.0;
-    union { float f; uint32_t u; } wv;
-    wv.f = (float)mean;
-    vm_write32(DES60_STEP_ADDR, wv.u);
-    /* Proof the write happens: one line per 240 writes (~4 s at 60 fps). */
-    if (++s_des60_writes % 240 == 1)
-        fprintf(stderr, "[DES60] step written %.5f s (mean of 24 frames; %.1f fps)\n",
-                (double)wv.f, mean > 0.0 ? 1.0 / mean : 0.0);
+    /* Proof line: once per 4 s of wall clock. */
+    if (s_des60_win_t0 && now - s_des60_win_t0 >= 4000000ull) {
+        const double secs = (double)(now - s_des60_win_t0) * 1e-6;
+        const double fps = s_des60_win_frames / secs;
+        const double step = s_des60_last_step > 0.0 ? s_des60_last_step : 0.0;
+        if (s_des60_proof_lines++ < 400)
+            fprintf(stderr, "[DES60] step %.5f s | presented %.1f fps | speed %.3f (state %d)\n",
+                    step, fps, step * fps, s_des60_state);
+        s_des60_win_t0 = now;
+        s_des60_win_frames = 0;
+    }
 }
 
 /* UWP present loop idle wait (project/main.cpp). Replaces its Sleep(4): on UWP
