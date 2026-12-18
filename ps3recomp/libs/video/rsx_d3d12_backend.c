@@ -3718,6 +3718,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
     const double pso_t_compile0 = perf_now();
     HRESULT hr = sc_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);
+    const double pso_t_compile1 = perf_now();   /* sc_compile alone (exact compile_ms) */
     if (FAILED(hr) || !pb) {
         static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
@@ -3857,11 +3858,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     {   /* [PSO-TIME] (diagnostic, cap 200): a MISS whose compile or create took >= 20 ms.
          * compile_ms = sc_compile of the guest FP; create_ms = CreateGraphicsPipelineState. */
         static int pso_time_lines = 0;
-        const double comp_ms = (pso_t_create0 - pso_t_compile0) * 1000.0;
-        const double create_ms = (pso_t_create1 - pso_t_create0) * 1000.0;
-        if ((comp_ms + create_ms) >= 20.0 && pso_time_lines++ < 200)
-            fprintf(stderr, "[PSO-TIME] fp=0x%08X compile_ms=%.1f create_ms=%.1f total_ms=%.1f hr=0x%08lX\n",
-                    fp_addr, comp_ms, create_ms, (pso_t_create1 - pso_t0) * 1000.0, hr);
+        const double comp_ms = (pso_t_compile1 - pso_t_compile0) * 1000.0;   /* sc_compile only */
+        const double setup_ms = (pso_t_create0 - pso_t_compile1) * 1000.0;   /* desc + blobs */
+        const double create_ms = (pso_t_create1 - pso_t_create0) * 1000.0;   /* CreateGraphicsPipelineState */
+        if ((comp_ms + setup_ms + create_ms) >= 20.0 && pso_time_lines++ < 200)
+            fprintf(stderr, "[PSO-TIME] fp=0x%08X compile_ms=%.1f setup_ms=%.2f create_ms=%.1f total_ms=%.1f"
+                    " key: vs=%d blend=0x%X nrt=%d rtfmt=%u ctrl=0x%X cmask=0x%X cull=0x%X zs=0x%llX hr=0x%08lX\n",
+                    fp_addr, comp_ms, setup_ms, create_ms, (pso_t_create1 - pso_t0) * 1000.0,
+                    vs_idx, blend, nrt, (unsigned)rtfmt, ctrl, cmask, cull, (unsigned long long)zs, hr);
     }
     pb->lpVtbl->Release(pb);
     if (FAILED(hr)) {
@@ -7375,10 +7379,11 @@ static void render_frame(void)
                     1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] loop split per frame: main-loop-sleep %.2f ms | window-pump %.2f ms%c",
                     1000.0 * lsleep_w / nfr, 1000.0 * lpump_w / nfr, 10);
-            fprintf(stderr, "[VTXDEC] vertex fills %.0f/frame, attribute fetches %.0f/frame | cache lookups %.0f/frame hits %.0f (%.1f%%)%c",
+            fprintf(stderr, "[VTXDEC] vertex fills %.0f/frame, attribute fetches %.0f/frame | cache lookups %.0f/frame hits %.0f (%.1f%%) | avg_active %.2f%c",
                     (double)s_vtx_fills / nfr, (double)s_vtx_fetch / nfr,
                     (double)s_vc_look / nfr, (double)s_vc_hit / nfr,
-                    s_vc_look ? 100.0 * (double)s_vc_hit / (double)s_vc_look : 0.0, 10);
+                    s_vc_look ? 100.0 * (double)s_vc_hit / (double)s_vc_look : 0.0,
+                    s_vtx_fills ? (double)s_vtx_fetch / (double)s_vtx_fills : 0.0, 10);
             fprintf(stderr, "[SCACHE] hits=%ld misses=%ld cache=%s%c", (long)s_sc_hits, (long)s_sc_misses,
                     getenv("DES_SHADER_CACHE_DIR") ? "on" : "off", 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
