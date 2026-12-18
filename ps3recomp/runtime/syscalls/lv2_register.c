@@ -712,10 +712,6 @@ static void spu_spawn_host_thread(spu_thread_handle_t* out,
  * that belongs to the group state machine: apply the classified stop to the
  * thread and, for a GROUP_EXIT, to the group, then release group_join. */
 #ifdef _WIN32
-static DWORD WINAPI spu_exec_thread_proc(LPVOID arg)
-#else
-
-#ifdef _WIN32
 /* [SYNTH2-PROF] (diagnostic, 5 s): CPU share of the synth2 SPU thread, from
  * GetThreadTimes deltas, as a percent of one core. Started once, by the synth2
  * thread itself (a duplicated handle, since GetCurrentThread() is a pseudo-handle). */
@@ -750,6 +746,11 @@ static void synth2_prof_start(void)
     if (th) CloseHandle(th);
 }
 #endif
+
+#ifdef _WIN32
+static DWORD WINAPI spu_exec_thread_proc(LPVOID arg)
+#else
+
 
 static void* spu_exec_thread_proc(void* arg)
 #endif
