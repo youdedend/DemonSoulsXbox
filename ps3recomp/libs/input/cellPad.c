@@ -45,6 +45,7 @@
 #include "ps3_sdl_lock.h"                  /* SDL is also pumped by the window thread */
 #include "../video/rsx_menu.h"             /* L3+R3 menu state shared with rsx_hud.c */
 #include "pad_input_map.h"                /* PS3_INPUT_MAP: keyboard/mouse/controller bindings */
+extern unsigned long long ps3_qpc_us(void);   /* cellGcmSys.c: the shared log clock (us) */
 
 /* L3+R3 in-game menu (owner request 2026-12-12): state lives here (the
  * XInput poll drives it); XboxShell's frame loop consumes the request.
@@ -1820,8 +1821,10 @@ static void pad_poll_sdl2(void)
                 trace = e && *e && *e != '0';
             }
             if (trace && btns != previous[i]) {
-                fprintf(stderr, "[cellPad] physical port=%d buttons=0x%04X cross=%d raw=0x%08X\n",
-                        i, (unsigned)btns, !!(btns & CELL_PAD_CTRL_CROSS), (unsigned)in);
+                /* t= is the same clock as [AUDIO-REP]/[STALL] (us -> ms); r1 = RB (attack). */
+                fprintf(stderr, "[cellPad] physical t=%.1f port=%d buttons=0x%04X cross=%d r1=%d raw=0x%08X\n",
+                        (double)ps3_qpc_us() / 1000.0, i, (unsigned)btns, !!(btns & CELL_PAD_CTRL_CROSS),
+                        !!(btns & CELL_PAD_CTRL_R1), (unsigned)in);
             }
             previous[i] = btns;
         }
@@ -3052,8 +3055,9 @@ emit:
             u16 buttons = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |
                           (data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] << 8);
             if (trace && port_no < PAD_MAX_HOST_PORTS && buttons != last[port_no]) {
-                fprintf(stderr, "[cellPad] packet port=%u len=%d buttons=0x%04X addr=0x%08X\n",
-                        port_no, data->len, (unsigned)buttons, ea);
+                fprintf(stderr, "[cellPad] packet t=%.1f port=%u len=%d buttons=0x%04X r1=%d addr=0x%08X\n",
+                        (double)ps3_qpc_us() / 1000.0, port_no, data->len, (unsigned)buttons,
+                        !!(buttons & CELL_PAD_CTRL_R1), ea);
                 last[port_no] = buttons;
             }
         }
