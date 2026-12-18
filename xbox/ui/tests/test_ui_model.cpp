@@ -68,21 +68,18 @@ static void TestTabs() {
     CHECK(std::strcmp(TabTitle(Tab::Scanner), "3. USB Browser") == 0, "tab 3 label");
     CHECK(std::strcmp(TabTitle(Tab::Settings), "4. Options") == 0, "tab 4 label");
     CHECK(std::strcmp(TabTitle(Tab::Logs), "5. Debug & Logs") == 0, "tab 5 label");
-    CHECK(std::strstr(HintBar(), "Y Choose Folder / Flush Logs") != nullptr,
-          "hint bar documents Y folder selection and log export");
+    CHECK(std::strstr(HintBar(), "LB/RB Tabs") != nullptr && std::strstr(HintBar(), "A Select") != nullptr &&
+          std::strstr(HintBar(), "B Back") != nullptr,
+          "hint bar shows the three controls every screen needs");
 }
 
 static void TestHomeFocusAndSelect() {
     std::printf("home focus and select:\n");
     UiModel m;
-    m.Apply(Action::Down);
-    CHECK(m.focus() == 1, "D-Pad down moves focus to the Install Guide card");
-    m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
-    CHECK(m.focus() == 4, "focus reaches the fourth quick-nav card");
-    m.Apply(Action::Down);
-    CHECK(m.focus() == 4, "focus stops at the last card");
-    m.Apply(Action::Up); m.Apply(Action::Up); m.Apply(Action::Up); m.Apply(Action::Up); m.Apply(Action::Up);
-    CHECK(m.focus() == 0, "focus stops at the primary action");
+    m.Apply(Action::Down); m.Apply(Action::Down);
+    CHECK(m.focus() == 0, "Home has one focus stop: D-Pad down stays on the primary action");
+    m.Apply(Action::Up);
+    CHECK(m.focus() == 0, "D-Pad up stays on the primary action");
 
     /* READY: A launches. */
     ScanResult ready;
@@ -114,22 +111,12 @@ static void TestHomeFocusAndSelect() {
     m.Apply(Action::Select);
     CHECK(m.tab() == Tab::Guide && m.chapter() == 1, "ENCRYPTED: A opens the guide on chapter 2 (Decrypt)");
 
-    /* Quick-nav cards: from the top of Home, D-Pad down n times, then A. */
-    auto goCard = [&](int n) {
-        m.Apply(Action::Back);
-        for (int i = 0; i < 4; i++) m.Apply(Action::Up);
-        for (int i = 0; i < n; i++) m.Apply(Action::Down);
-    };
-    goCard(1); m.Apply(Action::Select);
-    CHECK(m.tab() == Tab::Guide, "card 2 opens Install Guide");
-    goCard(2); m.Apply(Action::Select);
-    CHECK(m.tab() == Tab::Scanner, "card 3 opens File Scanner");
-    goCard(3); m.Apply(Action::Select);
-    CHECK(m.tab() == Tab::Settings, "card 4 opens Options / Settings");
-    goCard(4); m.Apply(Action::Select);
-    CHECK(m.tab() == Tab::Logs, "card 5 opens Debug & Logs");
-    goCard(0);
-    CHECK(m.tab() == Tab::Home && m.focus() == 0, "B returns to the primary action after a card visit");
+    /* Sections are reached with LB/RB; B returns to Home with focus on the primary action. */
+    m.Apply(Action::Back);
+    m.Apply(Action::TabNext);
+    CHECK(m.tab() == Tab::Guide, "RB reaches the Install Guide without quick-nav cards");
+    m.Apply(Action::Back);
+    CHECK(m.tab() == Tab::Home && m.focus() == 0, "B returns to the primary action");
 }
 
 static void TestRescanEffect() {

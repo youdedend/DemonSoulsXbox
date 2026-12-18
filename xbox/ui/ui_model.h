@@ -45,9 +45,11 @@ inline const char* TabTitle(Tab t) {
 /* "DEMON'S SOULS \xE2\x80\x94 XBOX EDITION" (em dash, UTF-8). */
 inline const char* AppTitle() { return "DEMON'S SOULS \xE2\x80\x94 XBOX EDITION"; }
 
-/* The bottom hint bar. Always visible; the text is part of the spec. */
+/* The bottom hint bar: the three controls every screen needs. The other
+ * buttons (X rescan, Y folder/export, View, Menu) still work; they are not
+ * listed here to keep the bar short. */
 inline const char* HintBar() {
-    return "LB/RB Tabs     D-Pad Navigate / Scroll     A Select / Enter     B Back / Up     Y Choose Folder / Flush Logs";
+    return "LB/RB Tabs     A Select     B Back";
 }
 
 /* ------------------------------------------------------------ input */
@@ -565,7 +567,7 @@ public:
 
     void SetScan(ScanResult s) {
         scan_ = std::move(s);
-        if (homeFocus_ > 4) homeFocus_ = 4;
+        homeFocus_ = 0;
         ClampAll();
     }
     void SetHardware(HardwareInfo h) { hw_ = std::move(h); }
@@ -811,8 +813,9 @@ private:
     }
     void Move(int d) {
         if (tab_ == Tab::Home) {
-            const int v = std::max(0, std::min(4, homeFocus_ + d));
-            if (v != homeFocus_) { homeFocus_ = v; focusRev_++; }
+            /* Home has one stop, the primary action; the other sections are
+             * reached with LB/RB. */
+            (void)d;
         } else if (tab_ == Tab::Guide && guideColumn_ == 0) {
             const int v = std::max(0, std::min(4, chapter_ + d));
             if (v != chapter_) { chapter_ = v; focusRev_++; scroll_[(int)Tab::Guide] = 0; }
@@ -883,16 +886,8 @@ private:
     }
     Effect Select() {
         if (tab_ == Tab::Home) {
-            switch (homeFocus_) {
-            case 0:
-                if (scan_.status == GameStatus::Ready) return Effect::Launch;
-                SetTab(Tab::Guide); chapter_ = scan_.status == GameStatus::Encrypted ? 1 : 0; focusRev_++;
-                break;
-            case 1: SetTab(Tab::Guide); break;
-            case 2: return OpenBrowser();
-            case 3: SetTab(Tab::Settings); break;
-            case 4: SetTab(Tab::Logs); break;
-            }
+            if (scan_.status == GameStatus::Ready) return Effect::Launch;
+            SetTab(Tab::Guide); chapter_ = scan_.status == GameStatus::Encrypted ? 1 : 0; focusRev_++;
         } else if (tab_ == Tab::Guide && guideColumn_ == 0) {
             SetColumn(1);
         } else if (tab_ == Tab::Scanner) {

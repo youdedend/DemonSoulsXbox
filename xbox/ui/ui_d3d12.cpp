@@ -319,7 +319,6 @@ constexpr int kLogRows = 25;
 
 constexpr Rect kStatusCard   = { 96.0f, 220.0f, 1100.0f, 600.0f };
 constexpr Rect kPrimaryBtn   = { 136.0f, 486.0f, 756.0f, 546.0f };
-constexpr float kCardX = 1140.0f, kCardW = 684.0f, kCardH = 116.0f, kCardGap = 16.0f;
 
 constexpr float kChapterX = 96.0f, kChapterW = 424.0f, kChapterH = 72.0f, kChapterStep = 84.0f;
 constexpr Rect kGuidePanel   = { 560.0f, 220.0f, 1824.0f, 940.0f };
@@ -329,11 +328,7 @@ constexpr Rect kLogsLeft     = { 96.0f, 220.0f, 1000.0f, 940.0f };
 constexpr Rect kLogsPanel    = { 1040.0f, 220.0f, 1824.0f, 940.0f };
 
 Rect FocusRectFor(Tab tab, int idx) {
-    if (tab == Tab::Home) {
-        if (idx == 0) return kPrimaryBtn;
-        const float top = kBodyY + (float)(idx - 1) * (kCardH + kCardGap);
-        return { kCardX, top, kCardX + kCardW, top + kCardH };
-    }
+    if (tab == Tab::Home) return kPrimaryBtn;   /* the only focus stop on Home */
     /* Install Guide chapter list. */
     const float top = kBodyY + (float)idx * kChapterStep;
     return { kChapterX, top, kChapterX + kChapterW, top + kChapterH };
@@ -678,28 +673,17 @@ void DpadGlyph(D3D12Overlay::Impl& I, float x, float y, ThemeTokens const&) {
 }
 
 void DrawHint(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
+    (void)m;
     Fill(I, 0, kHintTop, kCanvasW, kCanvasH, th.surface);
     Fill(I, 0, kHintTop, kCanvasW, kHintTop + 1.0f, th.border);
     const float y = kHintTop + 8.0f;
-    ButtonPill(I, 96.0f, y, 42.0f, "xbox_lb", th);
-    ButtonPill(I, 144.0f, y, 42.0f, "xbox_rb", th);
-    Text(I, "Tabs", 194.0f, y + 8.0f, 58.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    DpadGlyph(I, 264.0f, y, th);
-    Text(I, "Navigate / scroll", 308.0f, y + 8.0f, 168.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonIcon(I, "xbox_a", 488.0f, y + 1.0f);
-    Text(I, m.browserMode() ? "Enter / Select" : "Select", 530.0f, y + 8.0f, 116.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonIcon(I, "xbox_b", 658.0f, y + 1.0f);
-    Text(I, m.browserMode() ? "Up / Back" : "Back", 700.0f, y + 8.0f, 104.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonIcon(I, "xbox_x", 816.0f, y + 1.0f);
-    Text(I, "Rescan", 858.0f, y + 8.0f, 82.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonIcon(I, "xbox_y", 952.0f, y + 1.0f);
-    const char* yHint = m.browserMode() ? "Choose folder" : m.tab() == Tab::Logs ? "Flush / export"
-        : m.tab() == Tab::Settings ? "Game settings" : "Open browser";
-    Text(I, yHint, 994.0f, y + 8.0f, 164.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonPill(I, 1174.0f, y, 54.0f, "xbox_view", th);
-    Text(I, "Browser", 1234.0f, y + 8.0f, 86.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonPill(I, 1332.0f, y, 54.0f, "xbox_menu", th);
-    Text(I, "Options", 1392.0f, y + 8.0f, 96.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonPill(I, kSafeX, y, 42.0f, "xbox_lb", th);
+    ButtonPill(I, kSafeX + 48.0f, y, 42.0f, "xbox_rb", th);
+    Text(I, "Tabs", kSafeX + 102.0f, y + 8.0f, 90.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonIcon(I, "xbox_a", kSafeX + 220.0f, y + 1.0f);
+    Text(I, "Select", kSafeX + 262.0f, y + 8.0f, 100.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    ButtonIcon(I, "xbox_b", kSafeX + 380.0f, y + 1.0f);
+    Text(I, "Back", kSafeX + 422.0f, y + 8.0f, 100.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
 }
 
 void DrawHome(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
@@ -739,29 +723,6 @@ void DrawHome(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
              DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     }
 
-    /* Quick-nav cards, stacked on the right. */
-    struct Card { const char* title; const char* desc; };
-    const Card cards[4] = {
-        { "Install Guide",   "Files, decrypt, USB, Dev Mode, controls" },
-        { "USB Browser",     "Choose any game folder; validate EBOOT live" },
-        { "Options / Settings", "Display, audio, controller, storage profile" },
-        { "Debug & Logs",    "Hardware, safe mode, live ds_boot.log" },
-    };
-    for (int i = 0; i < 4; i++) {
-        const Rect rc = FocusRectFor(Tab::Home, i + 1);
-        FillRound(I, rc, 6.0f, th.surface);
-        Outline(I, rc, 6.0f, th.border, 1.0f);
-        Text(I, cards[i].title, rc.l + 28.0f, rc.t + 22.0f, kCardW - 56.0f, 40.0f, 28.0f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
-        Text(I, cards[i].desc, rc.l + 28.0f, rc.t + 66.0f, kCardW - 56.0f, 30.0f, 22.0f,
-             DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    }
-
-    /* Hero, below the status card. */
-    Text(I, "Demon's Souls", kSafeX, 648.0f, 1100.0f, 72.0f, 56.0f,
-         DWRITE_FONT_WEIGHT_BOLD, th.textPrimary, false, false, true);
-    Text(I, "Xbox Series X|S Dev Mode port", kSafeX, 728.0f, 1100.0f, 36.0f, 26.0f,
-         DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
 }
 
 void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
