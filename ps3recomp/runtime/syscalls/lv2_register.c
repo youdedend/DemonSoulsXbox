@@ -714,6 +714,43 @@ static void spu_spawn_host_thread(spu_thread_handle_t* out,
 #ifdef _WIN32
 static DWORD WINAPI spu_exec_thread_proc(LPVOID arg)
 #else
+
+#ifdef _WIN32
+/* [SYNTH2-PROF] (diagnostic, 5 s): CPU share of the synth2 SPU thread, from
+ * GetThreadTimes deltas, as a percent of one core. Started once, by the synth2
+ * thread itself (a duplicated handle, since GetCurrentThread() is a pseudo-handle). */
+static HANDLE s_synth2_h;
+static DWORD WINAPI synth2_prof_proc(LPVOID arg)
+{
+    (void)arg;
+    ULONGLONG last_cpu = 0, last_wall = GetTickCount64();
+    for (;;) {
+        Sleep(5000);
+        FILETIME c, e, k, u;
+        if (!GetThreadTimes(s_synth2_h, &c, &e, &k, &u)) continue;
+        ULONGLONG cpu = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) +
+                        (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);   /* 100 ns units */
+        ULONGLONG wall = GetTickCount64();
+        if (last_wall && wall > last_wall)
+            fprintf(stderr, "[SYNTH2-PROF] t=%llu cpu=%.1f%% of one core over %.1f s\n",
+                    (unsigned long long)wall,
+                    (double)(cpu - last_cpu) / 10000.0 * 100.0 / (double)(wall - last_wall),
+                    (double)(wall - last_wall) / 1000.0);
+        last_cpu = cpu; last_wall = wall;
+    }
+    return 0;
+}
+static void synth2_prof_start(void)
+{
+    static LONG started;
+    if (InterlockedCompareExchange(&started, 1, 0) != 0) return;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                         &s_synth2_h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+    HANDLE th = CreateThread(NULL, 0, synth2_prof_proc, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}
+#endif
+
 static void* spu_exec_thread_proc(void* arg)
 #endif
 {
@@ -726,6 +763,15 @@ static void* spu_exec_thread_proc(void* arg)
       snprintf(nm, sizeof nm, "spu %s:%u", g && g->name[0] ? g->name : "group", t->index);
       ps3_thread_name("%s", nm);
       { extern void ps3_perf_watch_thread(const char*); ps3_perf_watch_thread(nm); } }   /* DES_PERF_STACK_THREADS */
+#ifdef _WIN32
+      /* synth2 (MagicOrchestra's audio SPU thread, one command per 5.33 ms block) must
+       * not starve behind combat and PSO stalls: boost it, and report its CPU share. */
+      { const spu_group_t* sg = spu_find_group(t->group_id);
+        if (sg && strstr(sg->name, "synth2")) {
+          SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+          synth2_prof_start();
+        } }
+#endif
     spu_lifted_thread_result r;
     spu_lifted_thread_run(t->sctx, &r);
     t->exit_status = r.exit_status;
