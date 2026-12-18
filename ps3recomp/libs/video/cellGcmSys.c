@@ -2039,7 +2039,14 @@ void cellGcm_des60_on_guest_flip(void)
     }
     if (s_des60_state == 1) {
         if (s_des60_writes && cv.u != s_des60_last_bits) s_des60_overwrites++;
-        if (prev && now > prev && now - prev <= 100000ull) {
+        if (prev && now > prev && now - prev > 100000ull) {
+            /* A loading stall: the intervals before it no longer describe the game's
+             * flip rate. Restart the 24-sample ring and hold the current step until
+             * 24 new intervals arrive (device: speed_fc overshot 0.471 -> 1.250 on
+             * resume with the old ring). */
+            s_des60_n = 0;
+            s_des60_i = 0;
+        } else if (prev && now > prev) {
             s_des60_ring[s_des60_i] = (double)(now - prev) * 1e-6;
             s_des60_i = (s_des60_i + 1) % 24;
             if (s_des60_n < 24) s_des60_n++;
@@ -2069,8 +2076,8 @@ void cellGcm_des60_on_guest_flip(void)
         const double pres_fps = (double)s_des60_win_pres / secs;
         const double step = s_des60_writes ? s_des60_cur : 1.0 / 30.0;
         if (s_des60_proof_lines++ < 400)
-            fprintf(stderr, "[DES60] step %.5f | fc_fps %.1f | pres_fps %.1f | speed_fc %.3f | overwrites %u | wall_s %.1f\n",
-                    step, fc_fps, pres_fps, step * fc_fps, s_des60_overwrites, (double)now * 1e-6);
+            fprintf(stderr, "[DES60] step %.5f | fc_fps %.1f | pres_fps %.1f | speed_fc %.3f | overwrites %u | win_s %.1f\n",
+                    step, fc_fps, pres_fps, step * fc_fps, s_des60_overwrites, secs);
         s_des60_win_t0 = now;
         s_des60_win_fc0 = fc;
         s_des60_win_pres = 0;
