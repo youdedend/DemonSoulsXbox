@@ -453,6 +453,27 @@ if(SPU_SOURCES)
             list(APPEND DS_SPU_OPTS "-mavx2")
         endif()
         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${DS_SPU_OPTS}")
+    # WindowsStore only: -O3 for the SPU sources. The last -O on the line wins.
+    if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore" AND SPU_SOURCES)
+        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${DS_SPU_OPTS};-O3")
+    endif()
+    # SPU_FAST_AUDIO_FLOAT: the lifted synth2 TU only (matched by directory name,
+    # as above). Kill switch: -DDS_SYNTH2_FAST_FLOAT=OFF. Havok and every other
+    # SPU image keep the exact float paths. Counts only in the log.
+    option(DS_SYNTH2_FAST_FLOAT "SPU fast float (plain SSE) for the lifted synth2 TU only" ON)
+    set(SYNTH2_FAST_TU 0)
+    if(DS_SYNTH2_FAST_FLOAT AND SPU_LIFTED)
+        foreach(_spu_tu IN LISTS SPU_LIFTED)
+            get_filename_component(_spu_dir "${_spu_tu}" DIRECTORY)
+            get_filename_component(_spu_dname "${_spu_dir}" NAME)
+            if(_spu_dname MATCHES "synth2|0010")
+                set_source_files_properties("${_spu_tu}" PROPERTIES
+                    COMPILE_DEFINITIONS "SPU_USE_DISPATCH_MT;SPU_FAST_AUDIO_FLOAT")
+                math(EXPR SYNTH2_FAST_TU "${SYNTH2_FAST_TU} + 1")
+            endif()
+        endforeach()
+    endif()
+    message(STATUS "synth2_fast_float_tu=${SYNTH2_FAST_TU}")
     endif()
 endif()
 

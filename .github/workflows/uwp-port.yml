@@ -573,6 +573,23 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
 
+      - name: synth2 build check (counts only)
+        shell: pwsh
+        continue-on-error: true
+        if: always()
+        run: |
+          # Prints only the two counts that CMake logs (synth2_tu_matched=N,
+          # synth2_fast_float_tu=N). The log holds private names; only the
+          # matched key=value text is echoed, never the surrounding lines.
+          $log = Join-Path $env:RUNNER_TEMP 'recomp-configure-private.log'
+          if (Test-Path -LiteralPath $log) {
+            Select-String -LiteralPath $log -Pattern 'synth2_(tu_matched|fast_float_tu)=\d+' -AllMatches |
+              ForEach-Object { $_.Matches } | ForEach-Object { Write-Output $_.Value }
+          } else {
+            Write-Output 'synth2_configure_log=absent'
+          }
+          exit 0
+
       - name: Build (compile + link)
         shell: bash
         run: |

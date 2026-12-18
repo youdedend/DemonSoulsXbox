@@ -1719,6 +1719,31 @@ static inline u128 spu_frest_ref(u128 a) {
     return r;
 }
 
+/* SPU_FAST_AUDIO_FLOAT: defined ONLY for the lifted synth2 TU (CMake per-file
+ * define; the global default is off, and Havok and the other SPUs keep the exact
+ * paths above). For AVX2 hosts the SPU float ops become plain SSE add / sub / mul
+ * with round-to-nearest, no lane fix-ups. Results can differ from the exact path
+ * by an ulp, and in denormal / NaN / Inf lanes; synth2 output is 16-bit PCM, so
+ * that is inaudible. Kill switch: CMake DS_SYNTH2_FAST_FLOAT=OFF.
+ * Mapping is at the end of this block: after it, spu_fa etc. in that TU name the fast ops. */
+#if defined(SPU_FAST_AUDIO_FLOAT) && defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
+#include <immintrin.h>
+static inline __m128 spu__fast_ld(u128 a) { return _mm_castsi128_ps(_mm_loadu_si128((const __m128i*)a._u32)); }
+static inline u128 spu__fast_st(__m128 v) { u128 r; _mm_storeu_si128((__m128i*)r._u32, _mm_castps_si128(v)); return r; }
+static inline u128 spu_fast_fa(u128 a, u128 b) { return spu__fast_st(_mm_add_ps(spu__fast_ld(a), spu__fast_ld(b))); }
+static inline u128 spu_fast_fs(u128 a, u128 b) { return spu__fast_st(_mm_sub_ps(spu__fast_ld(a), spu__fast_ld(b))); }
+static inline u128 spu_fast_fm(u128 a, u128 b) { return spu__fast_st(_mm_mul_ps(spu__fast_ld(a), spu__fast_ld(b))); }
+static inline u128 spu_fast_fma(u128 a, u128 b, u128 c)  { return spu__fast_st(_mm_add_ps(_mm_mul_ps(spu__fast_ld(a), spu__fast_ld(b)), spu__fast_ld(c))); }
+static inline u128 spu_fast_fms(u128 a, u128 b, u128 c)  { return spu__fast_st(_mm_sub_ps(_mm_mul_ps(spu__fast_ld(a), spu__fast_ld(b)), spu__fast_ld(c))); }
+static inline u128 spu_fast_fnms(u128 a, u128 b, u128 c) { return spu__fast_st(_mm_sub_ps(spu__fast_ld(c), _mm_mul_ps(spu__fast_ld(a), spu__fast_ld(b)))); }
+#define spu_fa   spu_fast_fa
+#define spu_fs   spu_fast_fs
+#define spu_fm   spu_fast_fm
+#define spu_fma  spu_fast_fma
+#define spu_fms  spu_fast_fms
+#define spu_fnms spu_fast_fnms
+#endif
+
 #if defined(__AVX2__) && !defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
 /* The estimate, interpolate and conversion instructions four lanes at a time. Every lane rule
  * above is integer work on the bit fields, so these are exact by construction: no lane falls

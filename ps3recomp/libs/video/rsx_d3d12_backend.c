@@ -319,6 +319,7 @@ typedef struct {
                              * world draws of the same program key apart, so
                              * forcing the world does not flood the UI. */
     ID3D12PipelineState* pso;
+    u32 job;                /* DES_ASYNC_PSO: nonzero = PSO still compiling on the worker */
 } VPFPEntry;
 /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more
  * distinct (fp, vs, blend, rt, cmask, ucode-hash) combinations than that in a
@@ -3189,6 +3190,130 @@ static int fp_force_want(const D3D12DrawRecord* dr)
     return 1;
 }
 
+/* DES_ASYNC_PSO: a MISS hands CreateGraphicsPipelineState to a worker thread.
+ * The entry is stored at once with pso == NULL and job == ticket, so the draw
+ * that missed (and any draw with the same key before the worker finishes)
+ * gets NULL -- the same "skip this draw" the callers already take for a
+ * failed program. The worker fills in pso when it is ready. Default ON under
+ * PS3RECOMP_UWP; DES_ASYNC_PSO=0 restores the synchronous create.
+ * Shared state (vp_fp[], the job list) is touched only under s_vpfp_lock. */
+typedef struct AsyncPsoJob {
+    u32 ticket;
+    u32 fp_addr;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+    D3D12_INPUT_ELEMENT_DESC il[16];
+    ID3DBlob* vsb;      /* AddRef'd: the VP vertex-shader cache may drop it */
+    ID3DBlob* pb;       /* owned: transferred from the MISS path */
+    struct AsyncPsoJob* next;
+} AsyncPsoJob;
+
+static SRWLOCK s_vpfp_lock;
+static CONDITION_VARIABLE s_apso_cv;
+static AsyncPsoJob* s_apso_head;
+static AsyncPsoJob* s_apso_tail;
+static u32 s_apso_ticket_next = 1;
+static int s_apso_on = -1;          /* -1 unread, 0 sync, 1 async */
+static int s_apso_started;
+static int s_apso_quit;
+static HANDLE s_apso_thread;
+
+static int apso_enabled(void)
+{
+    if (s_apso_on < 0) {
+        const char* e = getenv("DES_ASYNC_PSO");
+#ifdef PS3RECOMP_UWP
+        s_apso_on = e ? (atoi(e) != 0) : 1;
+#else
+        s_apso_on = e ? (atoi(e) != 0) : 0;
+#endif
+    }
+    return s_apso_on;
+}
+
+static DWORD WINAPI apso_worker(LPVOID arg)
+{
+    static int logged = 0;
+    (void)arg;
+    for (;;) {
+        AsyncPsoJob* j;
+        AcquireSRWLockExclusive(&s_vpfp_lock);
+        while (!s_apso_head && !s_apso_quit)
+            SleepConditionVariableSRW(&s_apso_cv, &s_vpfp_lock, INFINITE, 0);
+        if (s_apso_quit) { ReleaseSRWLockExclusive(&s_vpfp_lock); break; }
+        j = s_apso_head;
+        s_apso_head = j->next;
+        if (!s_apso_head) s_apso_tail = NULL;
+        ReleaseSRWLockExclusive(&s_vpfp_lock);
+
+        ID3D12PipelineState* p = NULL;
+        const double t0 = perf_now();
+        HRESULT hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+            s_d3d.device, &j->pd, &IID_ID3D12PipelineState, (void**)&p);
+        const double ms = (perf_now() - t0) * 1000.0;
+        if (FAILED(hr)) p = NULL;
+        if (logged < 64 && (FAILED(hr) || ms >= 20.0)) {
+            logged++;
+            fprintf(stderr, "[PSO-ASYNC] fp=0x%08X create_ms=%.1f hr=0x%08lX\n",
+                    j->fp_addr, ms, (unsigned long)hr);
+        }
+        j->vsb->lpVtbl->Release(j->vsb);
+        j->pb->lpVtbl->Release(j->pb);
+
+        AcquireSRWLockExclusive(&s_vpfp_lock);
+        {   /* the entry may have been evicted meanwhile: then nobody wants p */
+            int found = 0;
+            for (int i = 0; i < s_d3d.vp_fp_n; i++) {
+                if (s_d3d.vp_fp[i].job != j->ticket) continue;
+                s_d3d.vp_fp[i].pso = p;
+                s_d3d.vp_fp[i].job = 0;
+                found = 1;
+                break;
+            }
+            if (!found && p) p->lpVtbl->Release(p);
+        }
+        ReleaseSRWLockExclusive(&s_vpfp_lock);
+        free(j);
+    }
+    return 0;
+}
+
+/* Called on the render thread before every lookup. Starts the worker once. */
+static void apso_init_once(void)
+{
+    if (s_apso_started) return;
+    s_apso_started = 1;
+    InitializeSRWLock(&s_vpfp_lock);
+    InitializeConditionVariable(&s_apso_cv);
+    if (apso_enabled()) {
+        s_apso_thread = CreateThread(NULL, 0, apso_worker, NULL, 0, NULL);
+        if (!s_apso_thread) s_apso_on = 0;   /* no thread: stay synchronous */
+        fprintf(stderr, "[PSO-ASYNC] worker %s\n", s_apso_thread ? "started" : "failed");
+    }
+}
+
+/* Enqueue under s_vpfp_lock. */
+static void apso_enqueue_locked(AsyncPsoJob* j)
+{
+    j->next = NULL;
+    if (s_apso_tail) s_apso_tail->next = j; else s_apso_head = j;
+    s_apso_tail = j;
+    WakeConditionVariable(&s_apso_cv);
+}
+
+/* Backend shutdown: stop the worker and wait for an in-flight create. Queued
+ * jobs are dropped (their blobs leak at process exit, which is acceptable). */
+static void apso_shutdown(void)
+{
+    if (!s_apso_thread) return;
+    AcquireSRWLockExclusive(&s_vpfp_lock);
+    s_apso_quit = 1;
+    WakeAllConditionVariable(&s_apso_cv);
+    ReleaseSRWLockExclusive(&s_vpfp_lock);
+    WaitForSingleObject(s_apso_thread, INFINITE);
+    CloseHandle(s_apso_thread);
+    s_apso_thread = NULL;
+}
+
 static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
                                           u32 cube_mask, u64 zs, int force,
@@ -3327,6 +3452,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * War HD uploads its fragment programs into a ring every frame: keyed on the
      * address, every draw of every frame missed and went through a full
      * decompile + D3DCompile (179 draws -> seconds per frame on its menu). */
+    apso_init_once();
+    int hit = 0; ID3D12PipelineState* hit_pso = NULL;
+    AcquireSRWLockExclusive(&s_vpfp_lock);
     for (int i = 0; i < s_d3d.vp_fp_n; i++)
         if (s_d3d.vp_fp[i].ucode_hash != uhash) continue;   /* cheap reject first */
         else if (s_d3d.vp_fp[i].vs_idx == vs_idx &&
@@ -3342,8 +3470,11 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             memcmp(s_d3d.vp_fp[i].shp, shp, sizeof(shp)) == 0 &&
             s_d3d.vp_fp[i].force == (u8)force) {
             s_d3d.vp_fp[i].last = (u32)s_d3d.frame_count;   /* LRU touch */
-            return s_d3d.vp_fp[i].pso;
+            hit_pso = s_d3d.vp_fp[i].pso; hit = 1;
+            break;
         }
+    ReleaseSRWLockExclusive(&s_vpfp_lock);
+    if (hit) return hit_pso;
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
@@ -3397,6 +3528,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * draw re-ran decompile + D3DCompile on the same broken program (fp
      * 0x014A3C81: 1048 misses, 15.25 s of pso time in one Tutorial run). */
     ID3D12PipelineState* pso = NULL;
+    AsyncPsoJob* async_job = NULL;   /* DES_ASYNC_PSO: set when the create goes to the worker */
     /* The third parameter is the SET_SHADER_CONTROL word; its 0x40 bit picks
      * the export registers (r0/r2/r3/r4 for 32-bit, h0/h4/h6/h8 for 16-bit).
      * Each draw records that bit (fp_ctrl, also part of the pipeline key), so
@@ -3851,6 +3983,23 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                   pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
     pd.SampleDesc.Count = 1;
 
+    if (apso_enabled()) {
+        AsyncPsoJob* aj = (AsyncPsoJob*)malloc(sizeof(*aj));
+        if (aj) {
+            aj->ticket = s_apso_ticket_next++;
+            if (!aj->ticket) aj->ticket = s_apso_ticket_next++;
+            aj->fp_addr = fp_addr;
+            aj->pd = pd;
+            memcpy(aj->il, il, sizeof(il));
+            aj->pd.InputLayout.pInputElementDescs = aj->il;
+            aj->vsb = vsb; vsb->lpVtbl->AddRef(vsb);
+            aj->pb = pb;     /* ownership moves to the job: goto skips the Release below */
+            aj->next = NULL;
+            async_job = aj;
+            goto store;
+        }
+    }
+
     const double pso_t_create0 = perf_now();
     hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
@@ -3917,6 +4066,7 @@ store:   /* fail paths arrive with pso == NULL; the entry below still gets
     /* insert (evict the least-recently-hit entry when full -- LRU; log-6
      * gameplay at cap 256 recompiled ~83 pipelines EVERY frame because FIFO
      * rotated out entries that were still drawing) */
+    AcquireSRWLockExclusive(&s_vpfp_lock);
     if (s_d3d.vp_fp_n >= VP_FP_CACHE) {
         u32 oldest = s_d3d.vp_fp[0].last; int oi = 0;
         for (int i = 1; i < VP_FP_CACHE; i++)
@@ -3945,7 +4095,10 @@ store:   /* fail paths arrive with pso == NULL; the entry below still gets
     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
     s_d3d.vp_fp[s_d3d.vp_fp_n].force   = (u8)force;
     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
+    s_d3d.vp_fp[s_d3d.vp_fp_n].job     = async_job ? async_job->ticket : 0;
     s_d3d.vp_fp_n++;
+    if (async_job) apso_enqueue_locked(async_job);
+    ReleaseSRWLockExclusive(&s_vpfp_lock);
     return pso;
 }
 
@@ -10333,6 +10486,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
 void rsx_d3d12_backend_shutdown(void)
 {
+    apso_shutdown();   /* DES_ASYNC_PSO: join the PSO worker before the device goes */
     if (!s_d3d.initialized) return;
 
     int drain_before_release = 1;
