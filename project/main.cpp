@@ -132,7 +132,7 @@ void     cellGcmTickFlip(void);
 unsigned long long ps3_qpc_us(void);                 /* cellGcmSys.c */
 void     cellGcm_gpx_loop_add(double sleep_s, double pump_s);   /* [GUEST-PROF] split */
 void     cellGcm_present_loop_wait(int rsx_ok);                  /* cellGcmSys.c: event + 0.5 ms wait */
-void     cellGcm_des60_on_flip(void);                            /* cellGcmSys.c: DES_60FPS step */
+void     cellGcm_des60_on_present(void);                         /* cellGcmSys.c: [STALL] + presented count */
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 unsigned cellGcm_flip_request_count(void);

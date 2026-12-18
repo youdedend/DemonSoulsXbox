@@ -1965,42 +1965,38 @@ void cellGcm_fifo_kick_wait(unsigned ms)
 }
 
 /* DES_60FPS=1 (project/main.cpp runs 120 Hz vblank and PS3_CLOCK_SCALE=200 is set
- * at boot). The game's fixed step float at 0x018C8DB4 is 1/30 s at 30 fps. Step 1:
- * each flip reads it and logs [DES60]; the first read equal to 1/30 (within 0.001)
- * verifies it. Step 2: only after that, each flip writes the mean real frame time
- * of the last 24 flips (stalls over 100 ms ignored), floored at 1/60. There is
- * no 1/30 ceiling: when presents drop below 30 fps the step follows real time
- * (the old ceiling made the game run at fps/30 speed, i.e. slow motion).
- * A failed check never writes, but the clock scale and 120 Hz vblank stay on for
- * the session, so the game runs at 2x speed until restarted with DES_60FPS=0.
- * Runs on the present thread; the write is a single aligned 32-bit store. */
+ * at boot). The game's fixed step float at 0x018C8DB4 is 1/30 s at 30 fps; the
+ * step is driven from the guest flip rate (cellGcm_des60_on_guest_flip below).
+ */
 #define DES60_STEP_ADDR 0x018C8DB4u
-static int s_des60_state = 0;          /* 0 checking, 1 verified, 2 rejected */
+static int s_des60_state = 0;          /* 0 checking, 1 verified */
 static int s_des60_logs = 0;
-static unsigned long long s_des60_prev_us = 0;
+static unsigned long long s_des60_prev_flip_us = 0;   /* previous GUEST flip request */
+static unsigned long long s_des60_prev_pres_us = 0;   /* previous swapchain present (stall clock) */
 static double s_des60_ring[24];
 static unsigned s_des60_n = 0, s_des60_i = 0, s_des60_writes = 0;
-/* Presented-frame clock. Called once per swapchain Present in render_frame
- * (rsx_d3d12_backend.c), so every call is one frame on screen. The step is
- * the mean interval of the last 24 presents, floored at 1/60 and ignoring
- * gaps over 100 ms. Before this, the hook also ran from project/main.cpp
- * present_guest_frame() on top of the backend's own call, so each present
- * counted twice (about 60 calls/s for 30-40 presented frames) and the
- * step came out 1/60 while the game advanced once per presented frame.
- * [DES60] proof line once per 4 s: step, presented fps (same presents),
- * speed = step * fps (1.00 means real time). */
+static double s_des60_cur = 1.0 / 30.0;   /* smoothed step, moved 1/4 toward the target per guest flip */
+static uint32_t s_des60_last_bits = 0;    /* bits of the last value this code wrote */
+static unsigned s_des60_overwrites = 0;   /* readbacks that differed from s_des60_last_bits */
 static unsigned long long s_des60_win_t0 = 0;
-static unsigned s_des60_win_frames = 0;
-static double s_des60_last_step = 0.0;
+static unsigned s_des60_win_fc0 = 0, s_des60_win_pres = 0;
 static int s_des60_proof_lines = 0;
-void cellGcm_des60_on_flip(void)
+
+static int des60_enabled(void)
 {
-    static int s_des60_on = -1;
-    if (s_des60_on < 0) { const char* e = getenv("DES_60FPS"); s_des60_on = (e && e[0] == '1') ? 1 : 0; }
-    if (!s_des60_on) return;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DES_60FPS"); on = (e && e[0] == '1') ? 1 : 0; }
+    return on;
+}
+
+/* Swapchain present (render_frame, rsx_d3d12_backend.c). Only the [STALL] check
+ * and the presented-frame count live here; the step does not. Runs in both
+ * 30 and 60 fps modes. */
+void cellGcm_des60_on_present(void)
+{
     const unsigned long long now = ps3_qpc_us();
-    const unsigned long long prev = s_des60_prev_us;
-    s_des60_prev_us = now;
+    const unsigned long long prev = s_des60_prev_pres_us;
+    s_des60_prev_pres_us = now;
     /* [STALL] (diagnostic): a presented frame 100 ms or more after the previous
      * one. Bounded to 200 lines. */
     if (prev && now > prev && now - prev >= 100000ull) {
@@ -2009,50 +2005,75 @@ void cellGcm_des60_on_flip(void)
             fprintf(stderr, "[STALL] flip gap %.1f ms at t=%.1f ms\n",
                     (double)(now - prev) / 1000.0, (double)now / 1000.0);
     }
-    s_des60_win_frames++;
-    if (!s_des60_win_t0) s_des60_win_t0 = now;
-    if (s_des60_state != 2) {
-        union { float f; uint32_t u; } cv;
-        cv.u = vm_read32(DES60_STEP_ADDR);
-        if (s_des60_state == 0) {
-            if (s_des60_logs < 8) {
-                s_des60_logs++;
-                fprintf(stderr, "[DES60] 0x%08X=%.8f (bits 0x%08X)\n", DES60_STEP_ADDR, (double)cv.f, cv.u);
-            }
-            double d = (double)cv.f - 1.0 / 30.0;
-            if (d < 0.0) d = -d;
-            if (d < 0.001) {
-                s_des60_state = 1;
-                fprintf(stderr, "[DES60] step verified at 1/30; adaptive step on\n");
-            }
+    s_des60_win_pres++;
+}
+
+/* One GUEST flip request (fc increments: cellGcmSetFlip paths in this file).
+ * This is the game's own step: the game advances one fixed dt per flip, so the
+ * DES60 step is the mean interval between guest flips, not between presents
+ * (the present rate was 34-42 fps while the guest flipped at 48-50/s, which
+ * made the game run 1.3-1.4x fast). Clamped to [1/60, 1/30] (docs/NOTES.md:
+ * above 1/30 the physics breaks), moved 1/4 toward the target per flip, and
+ * written after a readback that counts overwrites. Gaps over 100 ms are not
+ * intervals. The first readback equal to 1/30 verifies the address. */
+void cellGcm_des60_on_guest_flip(void)
+{
+    if (!des60_enabled()) return;
+    const unsigned long long now = ps3_qpc_us();
+    const unsigned long long prev = s_des60_prev_flip_us;
+    s_des60_prev_flip_us = now;
+    union { float f; uint32_t u; } cv;
+    cv.u = vm_read32(DES60_STEP_ADDR);
+    if (s_des60_state == 0) {
+        if (s_des60_logs < 8) {
+            s_des60_logs++;
+            fprintf(stderr, "[DES60] 0x%08X=%.8f (bits 0x%08X)\n", DES60_STEP_ADDR, (double)cv.f, cv.u);
         }
-        if (s_des60_state == 1 && prev && now > prev && now - prev <= 100000ull) {
+        double d = (double)cv.f - 1.0 / 30.0;
+        if (d < 0.0) d = -d;
+        if (d < 0.001) {
+            s_des60_state = 1;
+            s_des60_cur = 1.0 / 30.0;
+            fprintf(stderr, "[DES60] step verified at 1/30; adaptive step on (guest flip rate)\n");
+        }
+    }
+    if (s_des60_state == 1) {
+        if (s_des60_writes && cv.u != s_des60_last_bits) s_des60_overwrites++;
+        if (prev && now > prev && now - prev <= 100000ull) {
             s_des60_ring[s_des60_i] = (double)(now - prev) * 1e-6;
             s_des60_i = (s_des60_i + 1) % 24;
             if (s_des60_n < 24) s_des60_n++;
             if (s_des60_n == 24) {
                 double sum = 0.0;
                 for (unsigned k = 0; k < 24; k++) sum += s_des60_ring[k];
-                double mean = sum / 24.0;
-                if (mean < 1.0 / 60.0) mean = 1.0 / 60.0;
+                double target = sum / 24.0;
+                if (target < 1.0 / 60.0) target = 1.0 / 60.0;
+                if (target > 1.0 / 30.0) target = 1.0 / 30.0;
+                s_des60_cur += (target - s_des60_cur) * 0.25;
                 union { float f; uint32_t u; } wv;
-                wv.f = (float)mean;
+                wv.f = (float)s_des60_cur;
                 vm_write32(DES60_STEP_ADDR, wv.u);
-                s_des60_last_step = (double)wv.f;
+                s_des60_last_bits = wv.u;
                 s_des60_writes++;
             }
         }
     }
-    /* Proof line: once per 4 s of wall clock. */
-    if (s_des60_win_t0 && now - s_des60_win_t0 >= 4000000ull) {
+    /* Proof line once per 4 s of wall clock. fc_fps counts guest flips,
+     * pres_fps counts swapchain presents, speed_fc = step * fc_fps (1.00 =
+     * real time for the game). */
+    const unsigned fc = cellGcm_flip_request_count();
+    if (!s_des60_win_t0) { s_des60_win_t0 = now; s_des60_win_fc0 = fc; }
+    if (now - s_des60_win_t0 >= 4000000ull) {
         const double secs = (double)(now - s_des60_win_t0) * 1e-6;
-        const double fps = s_des60_win_frames / secs;
-        const double step = s_des60_last_step > 0.0 ? s_des60_last_step : 0.0;
+        const double fc_fps = (double)(fc - s_des60_win_fc0) / secs;
+        const double pres_fps = (double)s_des60_win_pres / secs;
+        const double step = s_des60_writes ? s_des60_cur : 1.0 / 30.0;
         if (s_des60_proof_lines++ < 400)
-            fprintf(stderr, "[DES60] step %.5f s | presented %.1f fps | speed %.3f (state %d)\n",
-                    step, fps, step * fps, s_des60_state);
+            fprintf(stderr, "[DES60] step %.5f | fc_fps %.1f | pres_fps %.1f | speed_fc %.3f | overwrites %u | wall_s %.1f\n",
+                    step, fc_fps, pres_fps, step * fc_fps, s_des60_overwrites, (double)now * 1e-6);
         s_des60_win_t0 = now;
-        s_des60_win_frames = 0;
+        s_des60_win_fc0 = fc;
+        s_des60_win_pres = 0;
     }
 }
 
@@ -2464,6 +2485,7 @@ static void gcm_vflip_fire(const char* how)
     if (waited >= 2000000ull) ps3_perf_note("vflip %u %s %.1f", buf, how, (double)waited / 1e6);   /* perf log: late ones */
     gcm_set_current_display_buffer(buf);
     s_flip_request_count++;
+    cellGcm_des60_on_guest_flip();
     MemoryBarrier();
     s_flip_pending = 1;
     s_flip_direct_pending = 1;
@@ -2817,6 +2839,7 @@ static void gcm_rsx_process_fifo_unlocked_body(void)
                 gcm_set_current_display_buffer(w & 7u);
                 s_flip_pending = 1;
                 s_flip_request_count++;
+                cellGcm_des60_on_guest_flip();
                 /* Not past `queued`: a resync may already have written off
                  * this flip. */
                 if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
@@ -3717,6 +3740,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
         /* Count first, then the flag: the ticker reads the count once it sees the flag
          * (one present per flip, boot_main present_pending). */
         s_flip_request_count++;
+        cellGcm_des60_on_guest_flip();
         MemoryBarrier();
         s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
         s_flip_direct_pending = 1;
@@ -3839,6 +3863,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
     gcm_set_current_display_buffer(bufferId);
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
     s_flip_request_count++;
+    cellGcm_des60_on_guest_flip();
     s_last_flip_time = get_timestamp_ns();
 
     /* Invoke the guest flip handler via OPD resolution -- s_flip_handler holds

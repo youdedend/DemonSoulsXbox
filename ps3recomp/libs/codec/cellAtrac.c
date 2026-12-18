@@ -65,7 +65,7 @@ typedef struct {
     u32 offered;               /* writable bytes the last GetStreamDataInfo offered */
     float pcm[2][AT3P_SAMPLES];
     /* [ATRAC-SUM] diagnostic counters (window = 2 s, reset on print) */
-    struct { unsigned nodata, backjump, reset, gsdi, asd; unsigned long long asd_bytes, win_t0; } sum;
+    struct { unsigned nodata, backjump, reset, gsdi, asd, dec, eof; unsigned long long asd_bytes, win_t0; } sum;
 } AtracSlot;
 
 static AtracSlot s_slots[ATRAC_MAX_SLOTS];
@@ -179,13 +179,14 @@ static void atrac_sum_tick(AtracSlot* s, u32 handle)
     const unsigned long long now = ps3_qpc_us();
     if (!s->sum.win_t0) s->sum.win_t0 = now;
     if (now - s->sum.win_t0 < 2000000ull) return;
-    if ((s->sum.nodata || s->sum.backjump || s->sum.reset || s->sum.gsdi || s->sum.asd)
-        && s_atrac_sum_lines < ATRAC_SUM_MAX_LINES) {
+    if ((s->sum.dec || s->sum.eof || s->sum.nodata || s->sum.backjump || s->sum.reset
+         || s->sum.gsdi || s->sum.asd) && s_atrac_sum_lines < ATRAC_SUM_MAX_LINES) {
         s_atrac_sum_lines++;
-        fprintf(stderr, "[ATRAC-SUM] t=%.1f handle=0x%08X nodata=%u backjump=%u reset=%u gsdi=%u asd=%u asd_bytes=%llu recv=%u/%u pos=%d\n",
-                (double)now / 1000.0, handle, s->sum.nodata, s->sum.backjump, s->sum.reset,
-                s->sum.gsdi, s->sum.asd, s->sum.asd_bytes, s->recv, s->file_bytes, (int)s->pos);
+        fprintf(stderr, "[ATRAC-SUM] t=%.1f handle=0x%08X dec=%u eof=%u nodata=%u backjump=%u reset=%u gsdi=%u asd=%u asd_bytes=%llu recv=%u/%u pos=%d\n",
+                (double)now / 1000.0, handle, s->sum.dec, s->sum.eof, s->sum.nodata, s->sum.backjump,
+                s->sum.reset, s->sum.gsdi, s->sum.asd, s->sum.asd_bytes, s->recv, s->file_bytes, (int)s->pos);
     }
+    s->sum.dec = s->sum.eof = 0;
     s->sum.nodata = s->sum.backjump = s->sum.reset = s->sum.gsdi = s->sum.asd = 0;
     s->sum.asd_bytes = 0;
     s->sum.win_t0 = now;
@@ -290,6 +291,9 @@ s32 cellAtracDeleteDecoder(u32 pHandle)
 {
     AtracSlot* s = slot_of(pHandle);
     if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
+    /* [ATRAC] once per delete: which handle went away, and its totals. */
+    fprintf(stderr, "[ATRAC] DeleteDecoder handle=0x%08X dec=%u eof=%u recv=%u/%u\n",
+            pHandle, s->sum.dec, s->sum.eof, s->recv, s->file_bytes);
     slot_free(s);
     return CELL_OK;
 }
@@ -306,6 +310,8 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
     if (s->pos >= (looping(s) ? s->t.loop_end : s->t.end)) {
         if (!looping(s)) {
             if (puiFinishflag) vm_write32(puiFinishflag, 1);
+            s->sum.eof++;
+            atrac_sum_tick(s, pHandle);
             return (s32)CELL_ATRAC_ERROR_ALLDATA_WAS_DECODED;
         }
         s->pos = s->t.loop_start;
@@ -337,6 +343,7 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
             vm_write32(pfOutAddr + ((u32)i * ch + c) * 4, bits);
         }
     s->pos += n;
+    s->sum.dec++;
     atrac_sum_tick(s, pHandle);
     if (puiSamples) vm_write32(puiSamples, (u32)n);
     if (puiFinishflag) vm_write32(puiFinishflag, !looping(s) && s->pos >= s->t.end);

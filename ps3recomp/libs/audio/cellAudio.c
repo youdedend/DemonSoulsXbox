@@ -812,12 +812,15 @@ typedef struct {
     unsigned long long last_h;
     int have_last;
     unsigned run, maxrun, repeats, nonsilent, lag_last;
+    unsigned lag_min, lag_max;
+    unsigned slot_mask, ch_mask;
+    unsigned long long ridx_last;
     unsigned long long win_t0;
 } AudioRepState;
 static AudioRepState s_arep[CELL_AUDIO_PORT_MAX];
 static int s_arep_lines = 0;
 extern unsigned long long ps3_qpc_us(void);
-static void audio_rep_note(int p, const float* src, u32 nfloats, unsigned long long ridx)
+static void audio_rep_note(int p, const float* src, u32 nfloats, u32 nch, unsigned long long ridx)
 {
     const unsigned char* b = (const unsigned char*)src;
     const u32 nbytes = nfloats * 4u;
@@ -830,7 +833,8 @@ static void audio_rep_note(int p, const float* src, u32 nfloats, unsigned long l
     }
     AudioRepState* st = &s_arep[p];
     const unsigned long long now = ps3_qpc_us();
-    if (!st->win_t0) st->win_t0 = now;
+    if (!st->win_t0) { st->win_t0 = now; st->lag_min = 0xFFFFFFFFu; }
+    st->ridx_last = ridx;
     if (!nz) {
         st->have_last = 0;
         st->run = 0;
@@ -840,8 +844,16 @@ static void audio_rep_note(int p, const float* src, u32 nfloats, unsigned long l
         for (unsigned k = 0; k < st->n; k++)
             if (st->h[k] == h) { hit = (int)k; break; }
         if (hit >= 0) {
+            const unsigned lag = (unsigned)(ridx - st->ridx[hit]);
             st->repeats++;
-            st->lag_last = (unsigned)(ridx - st->ridx[hit]);
+            st->lag_last = lag;
+            if (lag < st->lag_min) st->lag_min = lag;
+            if (lag > st->lag_max) st->lag_max = lag;
+            st->slot_mask |= 1u << (unsigned)(ridx % 16u);
+            /* which channels carried signal in the matching block (channels 0..7) */
+            for (u32 c = 0; c < nch && c < 8u; c++)
+                for (u32 sm = 0; sm < CELL_AUDIO_BLOCK_SAMPLES; sm++)
+                    if (src[sm * nch + c] != 0.0f) { st->ch_mask |= 1u << c; break; }
         }
         if (st->have_last && st->last_h == h) st->run++;
         else st->run = 0;
@@ -856,10 +868,15 @@ static void audio_rep_note(int p, const float* src, u32 nfloats, unsigned long l
     if (now - st->win_t0 >= 2000000ull) {
         if (st->repeats > 0 && s_arep_lines < AREP_MAX_LINES) {
             s_arep_lines++;
-            fprintf(stderr, "[AUDIO-REP] t=%.1f port=%d repeats=%u nonsilent=%u maxrun=%u lag_blocks=%u\n",
-                    (double)now / 1000.0, p, st->repeats, st->nonsilent, st->maxrun, st->lag_last);
+            fprintf(stderr, "[AUDIO-REP] t=%.1f port=%d repeats=%u nonsilent=%u maxrun=%u lag_blocks=%u"
+                    " lag_min=%u lag_max=%u ridx=%llu slot16_mask=0x%04X ch_mask=0x%02X\n",
+                    (double)now / 1000.0, p, st->repeats, st->nonsilent, st->maxrun, st->lag_last,
+                    st->lag_min, st->lag_max, (unsigned long long)st->ridx_last,
+                    st->slot_mask & 0xFFFFu, st->ch_mask & 0xFFu);
         }
         st->repeats = st->nonsilent = st->maxrun = 0;
+        st->lag_min = 0xFFFFFFFFu; st->lag_max = 0;
+        st->slot_mask = st->ch_mask = 0;
         st->win_t0 = now;
     }
 }
@@ -868,6 +885,7 @@ static void audio_rep_note(int p, const float* src, u32 nfloats, unsigned long l
 static void audio_mix_one_block(void)
 {
     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+    u32 mixed_mask = 0;   /* [AUDIO-CLIP]: which ports fed this block */
 
     mutex_lock(&s_audio_mutex);
 
@@ -892,6 +910,7 @@ static void audio_mix_one_block(void)
         }
         if (!port->in_use || !port->running || !port->buffer)
             continue;
+        mixed_mask |= 1u << p;
 
         u32 nch    = (u32)port->param.nChannel;
         u32 nblock = (u32)port->param.nBlock;
@@ -966,7 +985,7 @@ static void audio_mix_one_block(void)
         /* Firmware clears a ring-buffer block after consuming it. Besides
          * preventing stale PCM from replaying when a producer stalls, the
          * cleared block is an observable consumption signal for producers. */
-        audio_rep_note(p, src, CELL_AUDIO_BLOCK_SAMPLES * nch, port->read_index);
+        audio_rep_note(p, src, CELL_AUDIO_BLOCK_SAMPLES * nch, nch, port->read_index);
         memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
 
         /* Keep the monotonic counter for tags/timestamps, but publish the
@@ -978,6 +997,32 @@ static void audio_mix_one_block(void)
     }
 
     mutex_unlock(&s_audio_mutex);
+
+    /* [AUDIO-CLIP] (diagnostic): the pre-clip peak of this block. A block that
+     * reaches full scale is logged on entering a clipping run and every 2 s
+     * while it lasts (cap 50 lines). port_mask = ports that fed the block. */
+    {
+        static int clip_run = 0;
+        static unsigned long long clip_last_us = 0;
+        static int clip_lines = 0;
+        float pk = 0.0f;
+        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+            const float a = s_mix_buffer[i] < 0.0f ? -s_mix_buffer[i] : s_mix_buffer[i];
+            if (a > pk) pk = a;
+        }
+        if (pk >= 0.999f) {
+            const unsigned long long now = ps3_qpc_us();
+            if (!clip_run || now - clip_last_us >= 2000000ull) {
+                if (clip_lines++ < 50)
+                    fprintf(stderr, "[AUDIO-CLIP] t=%.1f peak=%.3f port_mask=0x%02X\n",
+                            (double)now / 1000.0, pk, mixed_mask & 0xFFu);
+                clip_last_us = now;
+            }
+            clip_run = 1;
+        } else {
+            clip_run = 0;
+        }
+    }
 
     /* Clip to [-1.0, 1.0] */
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
@@ -1003,7 +1048,15 @@ static void audio_notify_event_queues(void)
         int rc = sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
                                        0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0);
         if (rc == 0) g_an_push_ok++;
-        else g_an_push_full++;
+        else {
+            g_an_push_full++;
+            /* [AUDIO-HITCH] (diagnostic): a period event the game's queue refused. */
+            static int hitch_lines = 0;
+            if (hitch_lines++ < 200)
+                fprintf(stderr, "[AUDIO-HITCH] t=%.1f push_full qid=%u push_full=%llu port1_ridx=%llu\n",
+                        (double)ps3_qpc_us() / 1000.0, qid, (unsigned long long)g_an_push_full,
+                        (unsigned long long)s_ports[1].read_index);
+        }
     }
 }
 
@@ -1136,6 +1189,20 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         if (!device_paced || room < 0) {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const double left = due - (double)now.QuadPart;
+            /* [AUDIO-HITCH] (diagnostic): the mixer is more than 1.5 periods late. */
+            if (-left > 1.5 * period) {
+                static int hitch_lines = 0;
+                if (hitch_lines++ < 200) {
+#if AUDIO_BACKEND_XAUDIO2
+                    const long xb = (long)InterlockedCompareExchange(&s_xa_busy, 0, 0);
+#else
+                    const long xb = -1;
+#endif
+                    fprintf(stderr, "[AUDIO-HITCH] t=%.1f late_ms=%.2f xa_busy=%ld push_full=%llu\n",
+                            (double)ps3_qpc_us() / 1000.0, -left * 1000.0 / (double)qf.QuadPart, xb,
+                            (unsigned long long)g_an_push_full);
+                }
+            }
             if (left > 0) {
                 if (mix_timer && left > (double)qf.QuadPart / 2000.0) {
                     /* Sleep until ~0.4 ms before due using hi-res timer, then yield. */
@@ -1323,6 +1390,13 @@ static void* audio_mix_thread_func(void* arg)
             if (left > 1.5e6) { struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL); }
             else if (left > 2e5) sched_yield();
             continue;
+        }
+        if (-left > 1.5 * period) {   /* [AUDIO-HITCH] (diagnostic), late by more than 1.5 periods */
+            static int hitch_lines = 0;
+            if (hitch_lines++ < 200)
+                fprintf(stderr, "[AUDIO-HITCH] t=%.1f late_ms=%.2f xa_busy=-1 push_full=%llu\n",
+                        (double)ps3_qpc_us() / 1000.0, -left / 1e6,
+                        (unsigned long long)g_an_push_full);
         }
         if (-left > 50e6) { due = now; late_drops++; }   /* a hitch: no burst to catch up */
         double step = period;
