@@ -18,6 +18,10 @@
 #include <stdint.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "ps3emu/endian.h"                   /* ps3_bswap64 -- guest is big-endian */
+#include "sce_trophy_data.h"               /* names, details, grades from TROPHY.TRP */
+
+/* runtime/syscalls/sys_fs.c: guest path (e.g. /dev_bdvd/...) -> host path */
+extern void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size);
 #include "../guest_struct.h"   /* GUEST_EA, guest_struct_load/store */
 /* HLE args arrive as guest effective addresses; translate before deref. */
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
@@ -64,11 +68,66 @@ typedef struct {
     u8                       unlocked[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
     u64                      unlock_time[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
     u32                      total_trophies;
+    sce_trophy_info*         defs;      /* from TROPDIR/<commId>/TROPHY.TRP; NULL = not loaded */
+    int                      ndefs;
 } TrophyContext;
 
 typedef struct {
     int in_use;
 } TrophyHandle;
+
+/* Read the game's trophy names and details: PS3_GAME/TROPDIR/<commId>/TROPHY.TRP.
+ * English (TROP_01.SFM) first, the default language (TROP.SFM) otherwise. Any failure
+ * leaves defs NULL and GetTrophyInfo keeps its generic text. Read-only. */
+#define TROPHY_TRP_MAX_BYTES (16u * 1024u * 1024u)
+static void trophy_defs_load(TrophyContext* c)
+{
+    char ps3[320], host[512];
+    snprintf(ps3, sizeof ps3, "/dev_bdvd/PS3_GAME/TROPDIR/%s/TROPHY.TRP", c->commId.data);
+    sys_fs_translate_path(ps3, host, sizeof host);
+
+    FILE* f = fopen(host, "rb");
+    if (!f) return;
+    long n = 0;
+    if (fseek(f, 0, SEEK_END) == 0) n = ftell(f);
+    if (n <= 0 || (unsigned long)n > TROPHY_TRP_MAX_BYTES || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return; }
+    uint8_t* img = (uint8_t*)malloc((size_t)n);
+    if (!img || fread(img, 1, (size_t)n, f) != (size_t)n) { free(img); fclose(f); return; }
+    fclose(f);
+
+    const uint8_t* d = NULL;
+    size_t sz = 0;
+    if (!sce_trophy_trp_find(img, (size_t)n, "TROP_01.SFM", &d, &sz) &&
+        !sce_trophy_trp_find(img, (size_t)n, "TROP.SFM", &d, &sz)) {
+        free(img);
+        return;
+    }
+    sce_trophy_info* defs = (sce_trophy_info*)calloc(SCE_NP_TROPHY_MAX_NUM_TROPHIES, sizeof *defs);
+    int k = defs ? sce_trophy_parse_sfm((const char*)d, sz, defs, SCE_NP_TROPHY_MAX_NUM_TROPHIES, NULL, 0) : -1;
+    free(img);
+    if (k <= 0) { free(defs); return; }
+    c->defs = defs;
+    c->ndefs = k;
+    printf("[sceNpTrophy] trophy definitions: %d\n", k);
+}
+
+static const sce_trophy_info* trophy_def_find(const TrophyContext* c, int id)
+{
+    for (int i = 0; i < c->ndefs; i++)
+        if (c->defs[i].id == id) return &c->defs[i];
+    return NULL;
+}
+
+static u32 trophy_grade_code(char g)
+{
+    switch (g) {
+    case 'P': return SCE_NP_TROPHY_GRADE_PLATINUM;
+    case 'G': return SCE_NP_TROPHY_GRADE_GOLD;
+    case 'S': return SCE_NP_TROPHY_GRADE_SILVER;
+    case 'B': return SCE_NP_TROPHY_GRADE_BRONZE;
+    default:  return SCE_NP_TROPHY_GRADE_UNKNOWN;
+    }
+}
 
 /* ID zero is the firmware invalid sentinel; retain all four usable slots. */
 static TrophyContext s_contexts[SCE_NP_TROPHY_MAX_CONTEXTS + 1];
@@ -245,10 +304,12 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
 
     for (s32 i = 1; i <= SCE_NP_TROPHY_MAX_CONTEXTS; i++) {
         if (!s_contexts[i].in_use) {
+            free(s_contexts[i].defs);
             memset(&s_contexts[i], 0, sizeof(TrophyContext));
             s_contexts[i].in_use = 1;
             s_contexts[i].commId = *commId_h;
             s_contexts[i].total_trophies = SCE_NP_TROPHY_MAX_NUM_TROPHIES;
+            trophy_defs_load(&s_contexts[i]);
             vm_write32(GUEST_EA(context), (u32)i);
             printf("[sceNpTrophy] CreateContext(commId=\"%s\") -> ctx=%d\n",
                    commId_h->data, i);
@@ -272,6 +333,9 @@ s32 sceNpTrophyDestroyContext(SceNpTrophyContext context)
         trophy_save(&s_contexts[context]);
 
     s_contexts[context].in_use = 0;
+    free(s_contexts[context].defs);
+    s_contexts[context].defs = NULL;
+    s_contexts[context].ndefs = 0;
     printf("[sceNpTrophy] DestroyContext(ctx=%d)\n", context);
     return CELL_OK;
 }
@@ -463,12 +527,20 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
     if (details) {
         memset(details, 0, sizeof(SceNpTrophyDetails));
         details->trophyId = (u32)trophyId;
-        details->trophyGrade = SCE_NP_TROPHY_GRADE_BRONZE;
-        snprintf(details->name, SCE_NP_TROPHY_NAME_MAX_SIZE,
-                 "Trophy %d", trophyId);
-        snprintf(details->description, SCE_NP_TROPHY_DESC_MAX_SIZE,
-                 "Trophy #%d description", trophyId);
-        details->hidden = 0;
+        const sce_trophy_info* def = trophy_def_find(&s_contexts[context], (int)trophyId);
+        if (def) {
+            details->trophyGrade = trophy_grade_code(def->grade);
+            snprintf(details->name, SCE_NP_TROPHY_NAME_MAX_SIZE, "%s", def->name);
+            snprintf(details->description, SCE_NP_TROPHY_DESC_MAX_SIZE, "%s", def->detail);
+            details->hidden = def->hidden ? 1 : 0;
+        } else {
+            details->trophyGrade = SCE_NP_TROPHY_GRADE_BRONZE;
+            snprintf(details->name, SCE_NP_TROPHY_NAME_MAX_SIZE,
+                     "Trophy %d", trophyId);
+            snprintf(details->description, SCE_NP_TROPHY_DESC_MAX_SIZE,
+                     "Trophy #%d description", trophyId);
+            details->hidden = 0;
+        }
     }
 
     if (data) {
