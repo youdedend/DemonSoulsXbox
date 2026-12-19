@@ -69,7 +69,7 @@
                                  * ~1.2 GiB -> ~1.5 GiB, under the 2 GiB
                                  * budget. [VBPEAK] reports the high-water. */
 #define VP_MAX_INDICES  (1u << 21)  /* per-frame index buffer of indexed VP draws, x2 parity */
-#define MAX_DRAWS         4096  /* per-frame draw records. Raised from 2048: the
+#define MAX_DRAWS         8192  /* per-frame draw records (was 4096: a castle/town frame hit the cap every frame and dropped its tail; see [DRAWPEAK]). Cost 4096->8192: vp_cb +69.2 MB, vp_fpcb +69.2 MB, SRV heap +65536 descriptors. Per-draw record. Raised from 2048: the
                                  * [SHADCLR] batch in ea10bca reported draws=2048
                                  * (cap hit, records dropped). Cost at 4096: vp_cb
                                  * +34.6 MB, vp_fpcb +9.4 MB, SRV heap and srv_cache
@@ -546,7 +546,8 @@ static u64 s_vf_state_id = 0;
 static int vdup_enabled(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("VTX_DUP_DIAG") ? 1 : 0;
+    if (on < 0) { const char* e = getenv("VTX_DUP_DIAG");
+        on = (e && e[0] && !(e[0] == '0' && !e[1])) ? 1 : 0; }
     return on;
 }
 static void vdup_note(u32 vi)
@@ -901,9 +902,12 @@ static int tex_depth_on(void)
  * the per-frame vertex buffer. A frame that hits either drops its tail --
  * meshes pop out when the view fills -- so the first events print with no env
  * switch; FRAME_BUDGET=1 still exists for running totals. */
+static u64 s_maxdr_drops = 0;      /* records dropped at MAX_DRAWS, per GUEST-PROF window */
+static u32 s_draw_peak_win = 0;    /* peak draw_count of the window */
 static void maxdraws_warn(void)
 {
     static unsigned n = 0; n++;
+    s_maxdr_drops++;
     if (n <= 4)
         fprintf(stderr, "[MAXDR] draw record dropped at MAX_DRAWS=%u (event %u)%c",
                 (unsigned)MAX_DRAWS, n, 10);
@@ -7582,6 +7586,11 @@ static void render_frame(void)
                     s_vdup_look ? 100.0 * (double)s_vdup_rep / (double)s_vdup_look : 0.0,
                     (unsigned long long)s_vdup_full, 10);
             s_vdup_look = s_vdup_rep = s_vdup_full = 0;
+            if (s_draw_peak_win > 4096 || s_maxdr_drops)
+                fprintf(stderr, "[DRAWPEAK] peak draw records %u/%u in window, dropped at cap %llu%c",
+                        (unsigned)s_draw_peak_win, (unsigned)MAX_DRAWS,
+                        (unsigned long long)s_maxdr_drops, 10);
+            s_draw_peak_win = 0; s_maxdr_drops = 0;
             fprintf(stderr, "[SCACHE] hits=%ld misses=%ld cache=%s%c", (long)s_sc_hits, (long)s_sc_misses,
                     getenv("DES_SHADER_CACHE_DIR") ? "on" : "off", 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
@@ -7646,6 +7655,7 @@ static void render_frame(void)
         s_lock_sx = s_lock_sy = 0.0; s_lock_n = 0;
     }
     s_dbg_last_draws = s_d3d.draw_count;
+    if (s_d3d.draw_count > s_draw_peak_win) s_draw_peak_win = s_d3d.draw_count;
     vb_peak_sample();
     vdup_frame_end();
     s_d3d.vb_offset  = 0; /* reset for next frame */

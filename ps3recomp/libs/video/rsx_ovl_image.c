@@ -394,6 +394,7 @@ void rsx_ovl_image_pass(ID3D12Device* dev, ID3D12CommandQueue* q,
 
     if (!s_ovi.init_done) {
         if (s_ovi.failed) goto out;
+        if (!g_ovi_pgen) goto out;   /* lazy: no overlay posted yet, so no 8 MB of upload buffers */
         if (ovi_init(dev) != 0) { s_ovi.failed = 1; goto out; }
         s_ovi.init_done = 1;
     }
