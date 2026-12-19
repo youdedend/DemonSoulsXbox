@@ -534,13 +534,21 @@ static u64 s_vtx_fills = 0, s_vtx_fetch = 0, s_vc_look = 0, s_vc_hit = 0;
  * earlier in the SAME frame. A repeat is what cross-pass vertex reuse would
  * save. The attribute state is hashed per draw in vf_begin_draw; the hash is an
  * estimate (guest memory written between two draws of one frame is not seen).
- * Perf-gated; the table is allocated on first use (16 MB). */
+ * OFF by default. Enable with des.ini line VTX_DUP_DIAG=1 (des.ini keys become
+ * environment variables). The table (16 MB) and the per-draw hash cost nothing
+ * unless enabled. */
 #define VDUP_N (1u << 20)
 typedef struct { u64 id; u32 vi; u32 gen; } VDupSlot;
 static VDupSlot* s_vdup = NULL;
 static u32 s_vdup_cur = 1;
 static u64 s_vdup_look = 0, s_vdup_rep = 0, s_vdup_full = 0;
 static u64 s_vf_state_id = 0;
+static int vdup_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("VTX_DUP_DIAG") ? 1 : 0;
+    return on;
+}
 static void vdup_note(u32 vi)
 {
     if (!s_vdup) { s_vdup = (VDupSlot*)calloc(VDUP_N, sizeof(VDupSlot)); if (!s_vdup) return; }
@@ -7569,7 +7577,7 @@ static void render_frame(void)
                     (double)s_vc_look / nfr, (double)s_vc_hit / nfr,
                     s_vc_look ? 100.0 * (double)s_vc_hit / (double)s_vc_look : 0.0,
                     s_vtx_fills ? (double)s_vtx_fetch / (double)s_vtx_fills : 0.0, 10);
-            fprintf(stderr, "[VTXDUP] conversions %.0f/frame, repeats of an earlier (attr-state,vertex) in the same frame %.0f/frame (%.1f%%), probe-full %llu%c",
+            if (vdup_enabled()) fprintf(stderr, "[VTXDUP] conversions %.0f/frame, repeats of an earlier (attr-state,vertex) in the same frame %.0f/frame (%.1f%%), probe-full %llu%c",
                     (double)s_vdup_look / nfr, (double)s_vdup_rep / nfr,
                     s_vdup_look ? 100.0 * (double)s_vdup_rep / (double)s_vdup_look : 0.0,
                     (unsigned long long)s_vdup_full, 10);
@@ -8656,7 +8664,7 @@ static void vf_begin_draw(const rsx_state* st)
     }
     /* [VTXDUP] attribute-state hash (FNV-1a over the fields read per vertex
      * and the constant template). Diagnostic only. */
-    { u64 h = 1469598103934665603ull;
+    if (vdup_enabled()) { u64 h = 1469598103934665603ull;
       #define VDUP_H(x) do { h ^= (u64)(x); h *= 1099511628211ull; } while (0)
       VDUP_H(s_vf.attr_mask); VDUP_H(s_vf.nactive); VDUP_H(s_vf.has_freq);
       for (u32 q = 0; q < s_vf.nactive; q++) {
@@ -8694,7 +8702,7 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     extern uint8_t* vm_base;
     s_vtx_fills++;
-    if (perf_on()) vdup_note(vi);
+    if (vdup_enabled()) vdup_note(vi);
     if (s_vs_on > 0) s_vs.conv++;
     /* Built in a local and copied out once: out16 is write-combined upload
      * memory (vp_vb). Pre-copied constant template + compact active-attribute
