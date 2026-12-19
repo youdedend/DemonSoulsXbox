@@ -529,6 +529,37 @@ static void mark_flip_presented(void)
 static LONG s_sc_hits = 0, s_sc_misses = 0;
 /* [VTXDEC] per-window counters (read_vp_vertex). */
 static u64 s_vtx_fills = 0, s_vtx_fetch = 0, s_vc_look = 0, s_vc_hit = 0;
+/* [VTXDUP] (diagnostic, no behaviour change): counts uncached vertex
+ * conversions whose (attribute-state hash, vertex index) was already converted
+ * earlier in the SAME frame. A repeat is what cross-pass vertex reuse would
+ * save. The attribute state is hashed per draw in vf_begin_draw; the hash is an
+ * estimate (guest memory written between two draws of one frame is not seen).
+ * Perf-gated; the table is allocated on first use (16 MB). */
+#define VDUP_N (1u << 20)
+typedef struct { u64 id; u32 vi; u32 gen; } VDupSlot;
+static VDupSlot* s_vdup = NULL;
+static u32 s_vdup_cur = 1;
+static u64 s_vdup_look = 0, s_vdup_rep = 0, s_vdup_full = 0;
+static u64 s_vf_state_id = 0;
+static void vdup_note(u32 vi)
+{
+    if (!s_vdup) { s_vdup = (VDupSlot*)calloc(VDUP_N, sizeof(VDupSlot)); if (!s_vdup) return; }
+    s_vdup_look++;
+    u32 h = (vi * 0x9E3779B1u) ^ (u32)(s_vf_state_id >> 32) ^ (u32)s_vf_state_id;
+    for (u32 probe = 0; probe < 64; probe++) {
+        VDupSlot* sl = &s_vdup[(h + probe) & (VDUP_N - 1)];
+        if (sl->gen != s_vdup_cur) { sl->gen = s_vdup_cur; sl->id = s_vf_state_id; sl->vi = vi; return; }
+        if (sl->id == s_vf_state_id && sl->vi == vi) { s_vdup_rep++; return; }
+    }
+    s_vdup_full++;
+}
+static void vdup_frame_end(void)
+{
+    if (++s_vdup_cur == 0) {
+        if (s_vdup) memset(s_vdup, 0, VDUP_N * sizeof(VDupSlot));
+        s_vdup_cur = 1;
+    }
+}
 /* [SHADDIAG] (diagnostic, no behaviour change): the shadow surface is the
  * zeta of the first depth-only pass ([SHADPASS]). Counts, per GUEST-PROF
  * window: depth-only binds, colour binds onto that same zeta (a colour draw
@@ -7538,6 +7569,11 @@ static void render_frame(void)
                     (double)s_vc_look / nfr, (double)s_vc_hit / nfr,
                     s_vc_look ? 100.0 * (double)s_vc_hit / (double)s_vc_look : 0.0,
                     s_vtx_fills ? (double)s_vtx_fetch / (double)s_vtx_fills : 0.0, 10);
+            fprintf(stderr, "[VTXDUP] conversions %.0f/frame, repeats of an earlier (attr-state,vertex) in the same frame %.0f/frame (%.1f%%), probe-full %llu%c",
+                    (double)s_vdup_look / nfr, (double)s_vdup_rep / nfr,
+                    s_vdup_look ? 100.0 * (double)s_vdup_rep / (double)s_vdup_look : 0.0,
+                    (unsigned long long)s_vdup_full, 10);
+            s_vdup_look = s_vdup_rep = s_vdup_full = 0;
             fprintf(stderr, "[SCACHE] hits=%ld misses=%ld cache=%s%c", (long)s_sc_hits, (long)s_sc_misses,
                     getenv("DES_SHADER_CACHE_DIR") ? "on" : "off", 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
@@ -7603,6 +7639,7 @@ static void render_frame(void)
     }
     s_dbg_last_draws = s_d3d.draw_count;
     vb_peak_sample();
+    vdup_frame_end();
     s_d3d.vb_offset  = 0; /* reset for next frame */
     s_d3d.vp_vb_offset = 0;
     s_d3d.vp_ib_offset = 0;
@@ -8245,6 +8282,7 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++) s_d3d.draws[_i].indexed = 0;
     s_ix_run_valid = 0;
     vb_peak_sample();
+    vdup_frame_end();
     s_d3d.draw_count   = 0;
     s_d3d.vb_offset    = 0;
     s_d3d.vp_vb_offset = 0;
@@ -8616,6 +8654,20 @@ static void vf_begin_draw(const rsx_state* st)
             e->freq_mode = mod ? 2u : 1u;
         if (e->freq_mode != 0) s_vf.has_freq = 1;
     }
+    /* [VTXDUP] attribute-state hash (FNV-1a over the fields read per vertex
+     * and the constant template). Diagnostic only. */
+    { u64 h = 1469598103934665603ull;
+      #define VDUP_H(x) do { h ^= (u64)(x); h *= 1099511628211ull; } while (0)
+      VDUP_H(s_vf.attr_mask); VDUP_H(s_vf.nactive); VDUP_H(s_vf.has_freq);
+      for (u32 q = 0; q < s_vf.nactive; q++) {
+          const VFActiveAttr* e = &s_vf.active[q];
+          VDUP_H(e->idx); VDUP_H(e->type); VDUP_H(e->size); VDUP_H(e->dma_main);
+          VDUP_H(e->off_base); VDUP_H(e->stride); VDUP_H(e->freq); VDUP_H(e->freq_mode);
+      }
+      { const u8* tb = (const u8*)s_vf.base;
+        for (size_t q = 0; q < sizeof(s_vf.base); q++) VDUP_H(tb[q]); }
+      #undef VDUP_H
+      s_vf_state_id = h; }
 }
 
 /* Texture units the fragment program at fp_addr fetches (rsx_fp_texture_units),
@@ -8642,6 +8694,7 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     extern uint8_t* vm_base;
     s_vtx_fills++;
+    if (perf_on()) vdup_note(vi);
     if (s_vs_on > 0) s_vs.conv++;
     /* Built in a local and copied out once: out16 is write-combined upload
      * memory (vp_vb). Pre-copied constant template + compact active-attribute
