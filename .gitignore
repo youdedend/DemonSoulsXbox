@@ -1,0 +1,11 @@
+# Private user/game input and generated retail lifts must never enter Git.
+[Ee][Bb][Oo][Oo][Tt]*
+project/recompiled/
+private-recomp/
+ds-private-recomp/
+
+# Local test/build outputs.
+__pycache__/
+*.pyc
+build/
+build-*/
