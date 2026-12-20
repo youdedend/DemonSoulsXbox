@@ -564,17 +564,24 @@ static int vcache_enabled(void)
 static u32 s_vc_frame = 0;
 
 static u64 s_dvc_bytes = 0, s_dvc_hit = 0, s_dvc_miss = 0, s_dvc_reused = 0;
+static u64 s_dvc_stored = 0, s_dvc_rej_span = 0, s_dvc_rej_big = 0, s_dvc_rej_mem = 0;
+static u64 s_dvc_cont = 0;   /* standalone-only cache: continuation batches skipped */
 
-/* [VCACHE] one line per GUEST-PROF window (kept out of render_frame). */
+/* [VCACHE] one line per GUEST-PROF window (kept out of render_frame). The
+ * stored/rej/cont counts are window totals; hit/miss/reused are per frame. */
 static void vcache_window_line(double nfr)
 {
     if (!vcache_enabled()) return;
     const u64 tot = s_dvc_hit + s_dvc_miss;
-    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB%c",
+    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB | stored=%llu rej_span=%llu rej_big=%llu rej_mem=%llu cont_skip=%llu%c",
             (double)s_dvc_hit / nfr, (double)s_dvc_miss / nfr,
             tot ? 100.0 * (double)s_dvc_hit / (double)tot : 0.0,
-            (double)s_dvc_reused / nfr, (double)s_dvc_bytes / 1048576.0, 10);
+            (double)s_dvc_reused / nfr, (double)s_dvc_bytes / 1048576.0,
+            (unsigned long long)s_dvc_stored, (unsigned long long)s_dvc_rej_span,
+            (unsigned long long)s_dvc_rej_big, (unsigned long long)s_dvc_rej_mem,
+            (unsigned long long)s_dvc_cont, 10);
     s_dvc_hit = s_dvc_miss = s_dvc_reused = 0;
+    s_dvc_stored = s_dvc_rej_span = s_dvc_rej_big = s_dvc_rej_mem = s_dvc_cont = 0;
 }
 static int vdup_enabled(void)
 {
@@ -9113,10 +9120,13 @@ typedef struct {
     u32     stable, hits, last_frame;
     u64     bytes;
     VPSlot* verts;                  /* kept * 16 VPSlot */
+    u32*    indices;                /* indexed runs: icount slot indices, else NULL */
+    u32     icount;
 } VCEntry;
 
 static VCEntry* s_vct;
 static VPSlot*  s_vc_stage;         /* miss path converts here, then copies out */
+static u32*     s_vc_istage;        /* indexed miss: slot indices, copied to vp_ib after */
 
 static u64 vc_budget_bytes(void)
 {
@@ -9154,17 +9164,23 @@ static u32 vc_attr_bytes(const VFActiveAttr* A)
 }
 
 /* Base guest address of an attribute at vertex vmin, or 0 when the span
- * [vmin, vmax] is not inside one 1 MB page with linear resolution. */
+ * [vmin, vmax] is not one linear guest range. Every 1 MB page boundary the
+ * span crosses must continue linearly. (The earlier check rejected any span
+ * that crossed a page, even a contiguous one, which is common for vertex
+ * buffers.) */
 static int vc_resolve_span(const VFActiveAttr* A, u32 vmin, u32 vmax, u64* ea_out)
 {
     const u32 off_lo = A->off_base + vmin * A->stride;
     const u32 off_hi = A->off_base + vmax * A->stride;
     const u32 loc = A->dma_main ? 0u : 1u;
     const u32 ea_lo = cellGcmResolveLocated((int)loc, off_lo);
-    if ((off_lo >> 20) != (off_hi >> 20)) return 0;
     if (vmax != vmin) {
         const u32 ea_hi = cellGcmResolveLocated((int)loc, off_hi);
         if (ea_hi - ea_lo != off_hi - off_lo) return 0;
+        for (u32 pg = (off_lo >> 20) + 1u; pg <= (off_hi >> 20); pg++) {
+            const u32 b = pg << 20;
+            if (cellGcmResolveLocated((int)loc, b) - ea_lo != b - off_lo) return 0;
+        }
     }
     *ea_out = (u64)ea_lo;
     return 1;
@@ -9210,6 +9226,7 @@ static void vc_free_entry(VCEntry* e)
 {
     if (e->used) s_dvc_bytes -= e->bytes;
     free(e->verts);
+    free(e->indices);
     memset(e, 0, sizeof *e);
 }
 
@@ -9244,39 +9261,48 @@ static u64 vc_index_key(const u32* seq, int rst, u32 restart_index, u32 in_count
     return h;
 }
 
-/* Hit: copy the stored run into out after verification. */
-static int vc_try(int kind, u64 st, u64 ix, u32 first, u32 count,
-                  VPSlot* out, u32* kept_out, u32* cuts_out)
+/* Heap staging for a miss. Upload memory is write-combined: it is written
+ * once from here, never read back. */
+static int vc_stage_ready(void)
 {
-    if (!s_vct) return 0;
+    if (!s_vc_stage) s_vc_stage = (VPSlot*)malloc((size_t)VC_MAX_VERTS * VC_VERT_BYTES);
+    if (!s_vc_istage) s_vc_istage = (u32*)malloc((size_t)VC_MAX_VERTS * sizeof(u32));
+    return s_vc_stage && s_vc_istage;
+}
+
+/* Verified entry for (kind, st, ix, first, count), or NULL. A stale entry is
+ * freed here. */
+static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
+{
+    if (!s_vct) return NULL;
     VCEntry* e = &s_vct[vc_slot(kind, st, ix, first, count)];
     if (!e->used || e->st != st || e->ix != ix || e->kind != (u32)kind
         || e->first != first || e->count != count)
-        return 0;
-    if (!vc_check(e)) { vc_free_entry(e); return 0; }
+        return NULL;
+    if (!vc_check(e)) { vc_free_entry(e); return NULL; }
     e->hits++;
     e->last_frame = s_vc_frame;
-    memcpy(out, e->verts, (size_t)e->kept * VC_VERT_BYTES);
-    *kept_out = e->kept;
-    *cuts_out = e->cuts;
-    s_dvc_hit++;
-    s_dvc_reused += e->kept;
-    return 1;
+    return e;
 }
 
-/* Store a freshly converted run (src is heap memory, not upload memory). */
+/* Store a freshly converted run. src and idx are heap memory. The table is
+ * allocated on the first store (lazily, not by the caller). */
 static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
-                     u32 vmin, u32 vmax, u32 kept, u32 cuts, const VPSlot* src)
+                     u32 vmin, u32 vmax, const VPSlot* src, u32 kept, u32 cuts,
+                     const u32* idx, u32 icount)
 {
-    if (!s_vct || kept == 0 || kept > VC_MAX_VERTS || vmax < vmin
-        || vmax - vmin + 1u > VC_MAX_SPAN)
-        return;
+    if (!s_vct) {
+        s_vct = (VCEntry*)calloc(VC_TABLE, sizeof(VCEntry));
+        if (!s_vct) { s_dvc_rej_mem++; return; }
+    }
+    if (kept == 0 || kept > VC_MAX_VERTS || vmax < vmin) return;
+    if (vmax - vmin + 1u > VC_MAX_SPAN) { s_dvc_rej_span++; return; }
     VCEntry tmp;
     memset(&tmp, 0, sizeof tmp);
     tmp.n_attr = s_vf.nactive;
     for (u32 a = 0; a < tmp.n_attr; a++) {
         const VFActiveAttr* A = &s_vf.active[a];
-        if (!vc_resolve_span(A, vmin, vmax, &tmp.a_ea[a])) return;
+        if (!vc_resolve_span(A, vmin, vmax, &tmp.a_ea[a])) { s_dvc_rej_span++; return; }
         tmp.a_stride[a] = A->stride;
         tmp.a_bytes[a] = vc_attr_bytes(A);
     }
@@ -9286,40 +9312,54 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     tmp.sample_hash = vc_span_hash(&tmp, 0);
     tmp.full_hash = vc_span_hash(&tmp, 1);
 
-    const u64 bytes = (u64)kept * VC_VERT_BYTES;
+    const u64 bytes = (u64)kept * VC_VERT_BYTES + (u64)icount * sizeof(u32);
     VCEntry* e = &s_vct[vc_slot(kind, st, ix, first, count)];
     if (e->used) vc_free_entry(e);
     if (s_dvc_bytes + bytes > vc_budget_bytes()) {
         for (u32 i = 0; i < VC_TABLE; i++)            /* evict stale entries */
             if (s_vct[i].used && s_vct[i].last_frame + 2 < s_vc_frame)
                 vc_free_entry(&s_vct[i]);
-        if (s_dvc_bytes + bytes > vc_budget_bytes()) return;
+        if (s_dvc_bytes + bytes > vc_budget_bytes()) { s_dvc_rej_mem++; return; }
     }
-    VPSlot* verts = (VPSlot*)malloc((size_t)bytes);
-    if (!verts) return;
-    memcpy(verts, src, (size_t)bytes);
+    VPSlot* verts = (VPSlot*)malloc((size_t)kept * VC_VERT_BYTES);
+    if (!verts) { s_dvc_rej_mem++; return; }
+    u32* ind = NULL;
+    if (icount) {
+        ind = (u32*)malloc((size_t)icount * sizeof(u32));
+        if (!ind) { free(verts); s_dvc_rej_mem++; return; }
+        memcpy(ind, idx, (size_t)icount * sizeof(u32));
+    }
+    memcpy(verts, src, (size_t)kept * VC_VERT_BYTES);
     tmp.used = 1; tmp.st = st; tmp.ix = ix; tmp.kind = (u32)kind;
     tmp.first = first; tmp.count = count; tmp.kept = kept; tmp.cuts = cuts;
     tmp.last_frame = s_vc_frame; tmp.bytes = bytes; tmp.verts = verts;
+    tmp.indices = ind; tmp.icount = icount;
     *e = tmp;
     s_dvc_bytes += bytes;
+    s_dvc_stored++;
 }
 
 /* Non-indexed fill: cache hit, or convert and store (see the cache block). */
 static void vc_fill_nonindexed(const rsx_state* state, u32 first, u32 count, VPSlot* out)
 {
-    u32 kh = 0, ch = 0;
-    if (vc_eligible(count) && !s_vc_stage)
-        s_vc_stage = (VPSlot*)malloc((size_t)VC_MAX_VERTS * VC_VERT_BYTES);
-    const int vc_ok = vc_eligible(count) && s_vc_stage;
+    if (vcache_enabled() && count > VC_MAX_VERTS) s_dvc_rej_big++;
+    const int vc_ok = vc_eligible(count) && vc_stage_ready();
+    if (vc_ok) {
+        VCEntry* e = vc_lookup(0, s_vf_state_id, 0, first, count);
+        if (e) {
+            memcpy(out, e->verts, (size_t)e->kept * VC_VERT_BYTES);
+            s_dvc_hit++;
+            s_dvc_reused += e->kept;
+            return;
+        }
+    }
     VPSlot* dst = vc_ok ? s_vc_stage : out;
-    if (vc_ok && vc_try(0, s_vf_state_id, 0, first, count, out, &kh, &ch))
-        return;
     for (u32 k = 0; k < count; k++)
         read_vp_vertex(state, first + k, &dst[k*16]);
     if (vc_ok) {
         s_dvc_miss++;
-        vc_store(0, s_vf_state_id, 0, first, count, first, first + count - 1, count, 0, dst);
+        vc_store(0, s_vf_state_id, 0, first, count, first, first + count - 1,
+                 dst, count, 0, NULL, 0);
         memcpy(out, dst, (size_t)count * VC_VERT_BYTES);
     }
 }
@@ -9611,7 +9651,12 @@ static int ix_can_continue(u32 first)
            s_d3d.vp_vb_offset == (s_ix_vbase + s_ix_nverts) * VP_VERT_STRIDE;
 }
 
-/* Returns the number of indices written; 0 means "use the list path". */
+/* Returns the number of indices written; 0 means "use the list path".
+ * DES_VCACHE covers standalone runs only (cont == 0). A hit replays the stored
+ * vertices and indices; a miss converts into heap staging, copies once into
+ * vp_vb / vp_ib, then stores from the heap. Every cache-handled draw closes
+ * its run (s_ix_run_valid = 0), so no later batch merges into it. Continuation
+ * batches always convert as before (their vertices depend on the run). */
 static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int cont)
 {
     extern uint8_t* vm_base;
@@ -9631,16 +9676,47 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         s_ix_slot  = (u32*)malloc((1u << 20) * sizeof(u32));
         if (!s_ix_stamp || !s_ix_slot) return 0;
     }
-    if (!cont) {
-        if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
-        s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
-        s_ix_nverts = 0;
-    }
     VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE);
     u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
     const int local = ((state->index_array_dma & 0xF) == 0);
     const u8* ip = vm_base + cellGcmResolveLocated(local, state->index_array_offset);
     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
+    const u32 esz = sixteen ? 2u : 4u;
+    if (cont && vcache_enabled()) s_dvc_cont++;
+    if (!cont && vcache_enabled() && count > VC_MAX_VERTS) s_dvc_rej_big++;
+    const int vc_ix = !cont && vc_eligible(count) && vc_stage_ready();
+    u64 key = 0;
+    if (vc_ix) {
+        /* Key: the raw guest index bytes. Those bytes are what the run is
+         * built from, so equal bytes give equal vertices and indices. */
+        key = vc_hash_bytes(ip + (u64)first * esz, (u64)count * esz,
+                            1469598103934665603ull);
+        VCEntry* e = vc_lookup(2, s_vf_state_id, key, first, count);
+        if (e) {
+            const u32 vbase = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
+            /* Same room rule as the converting loop: fails iff the run would
+             * pass MAX_VERTICES. */
+            if (vbase + e->kept > MAX_VERTICES) { s_ix_run_valid = 0; return 0; }
+            s_ix_vbase  = vbase;
+            s_ix_nverts = e->kept;
+            memcpy(&vb[(u64)vbase * 16], e->verts, (size_t)e->kept * VC_VERT_BYTES);
+            memcpy(ib, e->indices, (size_t)count * sizeof(u32));
+            s_d3d.vp_vb_offset += e->kept * VP_VERT_STRIDE;
+            s_d3d.vp_ib_offset += count;
+            s_ix_run_valid = 0;
+            s_dvc_hit++;
+            s_dvc_reused += e->kept;
+            return count;
+        }
+    }
+    if (!cont) {
+        if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
+        s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
+        s_ix_nverts = 0;
+    }
+    VPSlot* dv = vc_ix ? s_vc_stage : &vb[(u64)s_ix_vbase * 16];
+    u32* di = vc_ix ? s_vc_istage : ib;
+    u32 vmin = 0xFFFFFFFFu, vmax = 0;
     u32 n = s_ix_nverts;
     /* Perf accounting (the HUD's vtx line): the cont path is the main
      * gameplay vertex route and never counted, so the HUD showed 0k. */
@@ -9657,42 +9733,52 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
             if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
             return 0;
         }
+        if (vc_ix) { if (ix < vmin) vmin = ix; if (ix > vmax) vmax = ix; }
         if (s_ix_stamp[ix] != s_ix_gen) {
             s_ix_stamp[ix] = s_ix_gen;
             s_ix_slot[ix] = n;
-            read_vp_vertex(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
+            read_vp_vertex(state, ix, &dv[(u64)n * 16]);
             n++;
         }
-        ib[k] = s_ix_slot[ix];
+        di[k] = s_ix_slot[ix];
     }
     if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+    if (vc_ix) {
+        memcpy(&vb[(u64)s_ix_vbase * 16], s_vc_stage, (size_t)n * VC_VERT_BYTES);
+        memcpy(ib, s_vc_istage, (size_t)count * sizeof(u32));
+        s_dvc_miss++;
+        vc_store(2, s_vf_state_id, key, first, count, vmin, vmax,
+                 s_vc_stage, n, 0, s_vc_istage, count);
+    }
     s_d3d.vp_vb_offset += (n - s_ix_nverts) * VP_VERT_STRIDE;
     s_ix_nverts = n;
     s_d3d.vp_ib_offset += count;
-    s_ix_run_valid = 1;
+    s_ix_run_valid = vc_ix ? 0 : 1;
     return count;
 }
 
-/* Indexed fill (restart-aware): cache hit, or convert the index sequence and
- * store it. Returns the kept vertex count; *cuts_io is set on a hit. */
+/* Indexed fill (restart-aware, list path): cache hit, or convert the index
+ * sequence and store it. Returns the kept vertex count; *cuts_io is set on a
+ * hit. */
 static u32 vc_fill_indexed(const rsx_state* state, u32 first, u32 in_count, int rst,
                            u32* cuts_io, VPSlot* out)
 {
-    u32 kept = 0;
-    if (vc_eligible(in_count) && !s_vc_stage)
-        s_vc_stage = (VPSlot*)malloc((size_t)VC_MAX_VERTS * VC_VERT_BYTES);
-    const int vc_on = vc_eligible(in_count) && s_vc_stage;
-    VPSlot* dst = vc_on ? s_vc_stage : out;
+    if (vcache_enabled() && in_count > VC_MAX_VERTS) s_dvc_rej_big++;
+    const int vc_on = vc_eligible(in_count) && vc_stage_ready();
     u64 ixh = 0;
-    u32 vmin = 0xFFFFFFFFu, vmax = 0;
     if (vc_on) {
         ixh = vc_index_key(s_rst_ix, rst, state->restart_index, in_count);
-        u32 kh = 0, ch = 0;
-        if (vc_try(1, s_vf_state_id, ixh, first, in_count, out, &kh, &ch)) {
-            *cuts_io = ch;
-            return kh;
+        VCEntry* e = vc_lookup(1, s_vf_state_id, ixh, first, in_count);
+        if (e) {
+            memcpy(out, e->verts, (size_t)e->kept * VC_VERT_BYTES);
+            *cuts_io = e->cuts;
+            s_dvc_hit++;
+            s_dvc_reused += e->kept;
+            return e->kept;
         }
     }
+    VPSlot* dst = vc_on ? s_vc_stage : out;
+    u32 kept = 0, vmin = 0xFFFFFFFFu, vmax = 0;
     for (u32 k = 0; k < in_count; k++) {
         u32 ix = s_rst_ix[k];
         if (rst && ix == state->restart_index) continue;
@@ -9703,7 +9789,8 @@ static u32 vc_fill_indexed(const rsx_state* state, u32 first, u32 in_count, int 
     }
     if (vc_on) {
         s_dvc_miss++;
-        if (kept) vc_store(1, s_vf_state_id, ixh, first, in_count, vmin, vmax, kept, *cuts_io, dst);
+        if (kept) vc_store(1, s_vf_state_id, ixh, first, in_count, vmin, vmax,
+                           dst, kept, *cuts_io, NULL, 0);
         memcpy(out, dst, (size_t)kept * VC_VERT_BYTES);
     }
     return kept;
@@ -9958,20 +10045,52 @@ static int strip_ix_emit(const rsx_state* state, u32 ncorners)
         s_ix_slot  = (u32*)malloc((1u << 20) * sizeof(u32));
         if (!s_ix_stamp || !s_ix_slot) return 0;
     }
-    if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
-    s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
     VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE);
     u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
-    u32 n = 0;
+    /* Key: the expanded corners. The conversion depends only on them. */
+    if (vcache_enabled() && ncorners > VC_MAX_VERTS) s_dvc_rej_big++;
+    const int vc_ix = vc_eligible(ncorners) && vc_stage_ready();
+    u64 key = 0;
+    if (vc_ix) {
+        key = vc_hash_bytes((const u8*)s_rst_out, (u64)ncorners * sizeof(u32),
+                            1469598103934665603ull);
+        VCEntry* e = vc_lookup(3, s_vf_state_id, key, 0, ncorners);
+        if (e) {
+            /* Unique vertices <= corners <= maxv, so the room always fits. */
+            s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
+            s_ix_nverts = e->kept;
+            memcpy(&vb[(u64)s_ix_vbase * 16], e->verts, (size_t)e->kept * VC_VERT_BYTES);
+            memcpy(ib, e->indices, (size_t)ncorners * sizeof(u32));
+            s_d3d.vp_vb_offset += e->kept * VP_VERT_STRIDE;
+            s_d3d.vp_ib_offset += ncorners;
+            s_ix_run_valid = 0;
+            s_dvc_hit++;
+            s_dvc_reused += e->kept;
+            return 1;
+        }
+    }
+    if (++s_ix_gen == 0) { memset(s_ix_stamp, 0, (1u << 20) * sizeof(u32)); s_ix_gen = 1; }
+    s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
+    VPSlot* dv = vc_ix ? s_vc_stage : &vb[(u64)s_ix_vbase * 16];
+    u32* di = vc_ix ? s_vc_istage : ib;
+    u32 n = 0, vmin = 0xFFFFFFFFu, vmax = 0;
     for (u32 k = 0; k < ncorners; k++) {
         const u32 ix = s_rst_out[k];
+        if (vc_ix) { if (ix < vmin) vmin = ix; if (ix > vmax) vmax = ix; }
         if (s_ix_stamp[ix] != s_ix_gen) {
             s_ix_stamp[ix] = s_ix_gen;
             s_ix_slot[ix] = n;
-            read_vp_vertex(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
+            read_vp_vertex(state, ix, &dv[(u64)n * 16]);
             n++;
         }
-        ib[k] = s_ix_slot[ix];
+        di[k] = s_ix_slot[ix];
+    }
+    if (vc_ix) {
+        memcpy(&vb[(u64)s_ix_vbase * 16], s_vc_stage, (size_t)n * VC_VERT_BYTES);
+        memcpy(ib, s_vc_istage, (size_t)ncorners * sizeof(u32));
+        s_dvc_miss++;
+        vc_store(3, s_vf_state_id, key, 0, ncorners, vmin, vmax,
+                 s_vc_stage, n, 0, s_vc_istage, ncorners);
     }
     s_ix_nverts = n;
     s_d3d.vp_vb_offset += n * VP_VERT_STRIDE;
