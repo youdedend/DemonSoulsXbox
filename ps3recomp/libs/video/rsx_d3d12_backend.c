@@ -566,22 +566,24 @@ static u32 s_vc_frame = 0;
 static u64 s_dvc_bytes = 0, s_dvc_hit = 0, s_dvc_miss = 0, s_dvc_reused = 0;
 static u64 s_dvc_stored = 0, s_dvc_rej_span = 0, s_dvc_rej_big = 0, s_dvc_rej_mem = 0;
 static u64 s_dvc_cont = 0;   /* standalone-only cache: continuation batches skipped */
+static u64 s_dvc_evict = 0;  /* valid entries replaced (set full) or swept (budget) */
+static u32 s_vc_scan_frame = 0xFFFFFFFFu;  /* budget sweep runs at most once a frame */
 
 /* [VCACHE] one line per GUEST-PROF window (kept out of render_frame). The
- * stored/rej/cont counts are window totals; hit/miss/reused are per frame. */
+ * stored/rej/evict/cont counts are window totals; hit/miss/reused are per frame. */
 static void vcache_window_line(double nfr)
 {
     if (!vcache_enabled()) return;
     const u64 tot = s_dvc_hit + s_dvc_miss;
-    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB | stored=%llu rej_span=%llu rej_big=%llu rej_mem=%llu cont_skip=%llu%c",
+    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB | stored=%llu evict=%llu rej_span=%llu rej_big=%llu rej_mem=%llu cont_skip=%llu%c",
             (double)s_dvc_hit / nfr, (double)s_dvc_miss / nfr,
             tot ? 100.0 * (double)s_dvc_hit / (double)tot : 0.0,
             (double)s_dvc_reused / nfr, (double)s_dvc_bytes / 1048576.0,
-            (unsigned long long)s_dvc_stored, (unsigned long long)s_dvc_rej_span,
-            (unsigned long long)s_dvc_rej_big, (unsigned long long)s_dvc_rej_mem,
-            (unsigned long long)s_dvc_cont, 10);
+            (unsigned long long)s_dvc_stored, (unsigned long long)s_dvc_evict,
+            (unsigned long long)s_dvc_rej_span, (unsigned long long)s_dvc_rej_big,
+            (unsigned long long)s_dvc_rej_mem, (unsigned long long)s_dvc_cont, 10);
     s_dvc_hit = s_dvc_miss = s_dvc_reused = 0;
-    s_dvc_stored = s_dvc_rej_span = s_dvc_rej_big = s_dvc_rej_mem = s_dvc_cont = 0;
+    s_dvc_stored = s_dvc_evict = s_dvc_rej_span = s_dvc_rej_big = s_dvc_rej_mem = s_dvc_cont = 0;
 }
 static int vdup_enabled(void)
 {
@@ -8725,8 +8727,9 @@ static void vf_begin_draw(const rsx_state* st)
           VDUP_H(e->idx); VDUP_H(e->type); VDUP_H(e->size); VDUP_H(e->dma_main);
           VDUP_H(e->off_base); VDUP_H(e->stride); VDUP_H(e->freq); VDUP_H(e->freq_mode);
       }
-      { const u8* tb = (const u8*)s_vf.base;
-        for (size_t q = 0; q < sizeof(s_vf.base); q++) VDUP_H(tb[q]); }
+      { const u8* tb = (const u8*)s_vf.base; size_t q = 0;
+        for (; q + 8 <= sizeof(s_vf.base); q += 8) { u64 w; memcpy(&w, tb + q, 8); VDUP_H(w); }
+        for (; q < sizeof(s_vf.base); q++) VDUP_H(tb[q]); }
       #undef VDUP_H
       s_vf_state_id = h; }
 }
@@ -9090,20 +9093,21 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
  * occupy. A hit re-resolves each attribute's base address, checks the guest
  * bytes and then copies the stored VPSlot run straight into vp_vb.
  *
- * Verification (LD_VCACHE's scheme): entries that are new or have just been
- * invalidated are checked over their full guest span every time. Once they
- * are stable, a check hashes 8 sampled attribute windows, and every
- * VC_FULL_EVERY-th hit does the full span again. A guest write that changes
- * only unsampled bytes between full checks is NOT seen (the accepted cost of
- * sampling, approved). Frequency-divided attributes and runs over VC_MAX_VERTS
- * are never cached. Output is identical to DES_VCACHE=0 by construction.
+ * Verification: sampled only. Every hit (and every store) hashes 8 sampled
+ * vertices of each attribute, nb bytes each, and nothing else: a draw's span
+ * is never hashed end to end, so a large static mesh costs ~8 windows per
+ * attribute. A guest write that changes only unsampled bytes is NOT seen
+ * (the accepted cost of sampling, approved). Sampled verification is what
+ * catches animated/skinned vertices that moved. Table: VC_TABLE slots in
+ * sets of VC_WAYS (4-way associative). Frequency-divided attributes and runs
+ * over VC_MAX_VERTS are never cached.
  * -----------------------------------------------------------------------*/
 extern uint8_t* vm_base;
 #define VC_MAX_VERTS  16384u
 #define VC_MAX_SPAN   (1u << 20)
-#define VC_TABLE      4096u
+#define VC_TABLE      32768u
 #define VC_SAMPLES    8u
-#define VC_FULL_EVERY 32u
+#define VC_WAYS       4u
 #define VC_VERT_BYTES ((u64)sizeof(VPSlot) * 16u)
 
 typedef struct {
@@ -9116,8 +9120,8 @@ typedef struct {
     u64     a_ea[16];               /* guest base of each active attribute at vmin */
     u32     a_stride[16], a_bytes[16];
     u32     samp_v[VC_SAMPLES];
-    u64     sample_hash, full_hash;
-    u32     stable, hits, last_frame;
+    u64     sample_hash;
+    u32     hits, last_frame;
     u64     bytes;
     VPSlot* verts;                  /* kept * 16 VPSlot */
     u32*    indices;                /* indexed runs: icount slot indices, else NULL */
@@ -9133,7 +9137,7 @@ static u64 vc_budget_bytes(void)
     static u64 b = 0;
     if (!b) {
         const char* e = getenv("DES_VCACHE_MB");
-        long mb = (e && e[0]) ? atol(e) : 96;
+        long mb = (e && e[0]) ? atol(e) : 192;
         if (mb < 8) mb = 8;
         if (mb > 512) mb = 512;
         b = (u64)mb << 20;
@@ -9143,9 +9147,10 @@ static u64 vc_budget_bytes(void)
 
 static u64 vc_hash_bytes(const u8* p, u64 n, u64 h)
 {
+    /* 8 bytes per step; memcpy keeps the load alignment- and alias-safe. */
     while (n >= 8) {
         u64 w; memcpy(&w, p, 8);
-        h ^= w; h *= 1099511628211ull;
+        h ^= w; h *= 1099511628211ull; h ^= h >> 29;
         p += 8; n -= 8;
     }
     while (n--) { h ^= *p++; h *= 1099511628211ull; }
@@ -9186,20 +9191,17 @@ static int vc_resolve_span(const VFActiveAttr* A, u32 vmin, u32 vmax, u64* ea_ou
     return 1;
 }
 
-static u64 vc_span_hash(const VCEntry* e, int full)
+/* Sampled attribute windows only (VC_SAMPLES vertices x nb bytes per
+ * attribute). The span itself is never hashed. */
+static u64 vc_span_hash(const VCEntry* e)
 {
     u64 h = 1469598103934665603ull;
     for (u32 a = 0; a < e->n_attr; a++) {
         const u64 ea = e->a_ea[a];
         const u32 stride = e->a_stride[a], nb = e->a_bytes[a];
-        if (full) {
-            const u64 span = (u64)(e->vmax - e->vmin) * stride + nb;
-            h = vc_hash_bytes(vm_base + ea, span, h);
-        } else {
-            for (u32 j = 0; j < VC_SAMPLES; j++) {
-                const u64 p = ea + (u64)(e->samp_v[j] - e->vmin) * stride;
-                h = vc_hash_bytes(vm_base + p, nb, h);
-            }
+        for (u32 j = 0; j < VC_SAMPLES; j++) {
+            const u64 p = ea + (u64)(e->samp_v[j] - e->vmin) * stride;
+            h = vc_hash_bytes(vm_base + p, nb, h);
         }
     }
     return h;
@@ -9215,10 +9217,7 @@ static int vc_check(VCEntry* e)
             || ea != e->a_ea[a])
             return 0;
     }
-    const int full = (e->stable < 2) || (e->hits % VC_FULL_EVERY) == 0;
-    const u64 h = vc_span_hash(e, full);
-    if (h != (full ? e->full_hash : e->sample_hash)) return 0;
-    if (full && e->stable < 255) e->stable++;
+    if (vc_span_hash(e) != e->sample_hash) return 0;
     return 1;
 }
 
@@ -9230,11 +9229,12 @@ static void vc_free_entry(VCEntry* e)
     memset(e, 0, sizeof *e);
 }
 
+/* First way of the VC_WAYS-entry set this key maps to. */
 static u32 vc_slot(int kind, u64 st, u64 ix, u32 first, u32 count)
 {
     u64 h = st ^ (ix * 0x9E3779B97F4A7C15ull) ^ (((u64)first << 32) | count) ^ (u64)kind;
     h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
-    return (u32)(h & (VC_TABLE - 1));
+    return (u32)(h & (VC_TABLE - 1)) & ~(VC_WAYS - 1u);
 }
 
 /* Eligibility for this draw. */
@@ -9270,23 +9270,32 @@ static int vc_stage_ready(void)
     return s_vc_stage && s_vc_istage;
 }
 
-/* Verified entry for (kind, st, ix, first, count), or NULL. A stale entry is
- * freed here. */
+static int vc_same_key(const VCEntry* e, int kind, u64 st, u64 ix, u32 first, u32 count)
+{
+    return e->used && e->st == st && e->ix == ix && e->kind == (u32)kind
+        && e->first == first && e->count == count;
+}
+
+/* Verified entry for (kind, st, ix, first, count), or NULL: any way of the set
+ * may hold the key. A stale entry is freed here. */
 static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
 {
     if (!s_vct) return NULL;
-    VCEntry* e = &s_vct[vc_slot(kind, st, ix, first, count)];
-    if (!e->used || e->st != st || e->ix != ix || e->kind != (u32)kind
-        || e->first != first || e->count != count)
-        return NULL;
-    if (!vc_check(e)) { vc_free_entry(e); return NULL; }
-    e->hits++;
-    e->last_frame = s_vc_frame;
-    return e;
+    const u32 base = vc_slot(kind, st, ix, first, count);
+    for (u32 w = 0; w < VC_WAYS; w++) {
+        VCEntry* e = &s_vct[base + w];
+        if (!vc_same_key(e, kind, st, ix, first, count)) continue;
+        if (!vc_check(e)) { vc_free_entry(e); return NULL; }
+        e->hits++;
+        e->last_frame = s_vc_frame;
+        return e;
+    }
+    return NULL;
 }
 
 /* Store a freshly converted run. src and idx are heap memory. The table is
- * allocated on the first store (lazily, not by the caller). */
+ * allocated on the first store. Way choice: the same key, else an empty way,
+ * else the way with the oldest last_frame (counted as an eviction). */
 static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
                      u32 vmin, u32 vmax, const VPSlot* src, u32 kept, u32 cuts,
                      const u32* idx, u32 icount)
@@ -9309,16 +9318,31 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     for (u32 j = 0; j < VC_SAMPLES; j++)
         tmp.samp_v[j] = vmin + (u32)(((u64)(vmax - vmin) * j) / (VC_SAMPLES - 1));
     tmp.vmin = vmin; tmp.vmax = vmax;
-    tmp.sample_hash = vc_span_hash(&tmp, 0);
-    tmp.full_hash = vc_span_hash(&tmp, 1);
+    tmp.sample_hash = vc_span_hash(&tmp);
 
     const u64 bytes = (u64)kept * VC_VERT_BYTES + (u64)icount * sizeof(u32);
-    VCEntry* e = &s_vct[vc_slot(kind, st, ix, first, count)];
+    const u32 base = vc_slot(kind, st, ix, first, count);
+    VCEntry* e = NULL;
+    for (u32 w = 0; w < VC_WAYS && !e; w++)
+        if (vc_same_key(&s_vct[base + w], kind, st, ix, first, count)) e = &s_vct[base + w];
+    for (u32 w = 0; w < VC_WAYS && !e; w++)
+        if (!s_vct[base + w].used) e = &s_vct[base + w];
+    if (!e) {
+        e = &s_vct[base];
+        for (u32 w = 1; w < VC_WAYS; w++)
+            if (s_vct[base + w].last_frame < e->last_frame) e = &s_vct[base + w];
+        s_dvc_evict++;
+    }
     if (e->used) vc_free_entry(e);
     if (s_dvc_bytes + bytes > vc_budget_bytes()) {
-        for (u32 i = 0; i < VC_TABLE; i++)            /* evict stale entries */
-            if (s_vct[i].used && s_vct[i].last_frame + 2 < s_vc_frame)
-                vc_free_entry(&s_vct[i]);
+        if (s_vc_scan_frame != s_vc_frame) {          /* at most one sweep a frame */
+            s_vc_scan_frame = s_vc_frame;
+            for (u32 i = 0; i < VC_TABLE; i++)
+                if (s_vct[i].used && s_vct[i].last_frame + 2 < s_vc_frame) {
+                    vc_free_entry(&s_vct[i]);
+                    s_dvc_evict++;
+                }
+        }
         if (s_dvc_bytes + bytes > vc_budget_bytes()) { s_dvc_rej_mem++; return; }
     }
     VPSlot* verts = (VPSlot*)malloc((size_t)kept * VC_VERT_BYTES);
