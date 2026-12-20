@@ -563,6 +563,8 @@ static int vcache_enabled(void)
 }
 static u32 s_vc_frame = 0;
 
+static u64 s_vc_bytes = 0, s_vc_hit = 0, s_vc_miss = 0, s_vc_reused = 0;
+
 /* [VCACHE] one line per GUEST-PROF window (kept out of render_frame). */
 static void vcache_window_line(double nfr)
 {
@@ -574,7 +576,6 @@ static void vcache_window_line(double nfr)
             (double)s_vc_reused / nfr, (double)s_vc_bytes / 1048576.0, 10);
     s_vc_hit = s_vc_miss = s_vc_reused = 0;
 }
-static u64 s_vc_bytes = 0, s_vc_hit = 0, s_vc_miss = 0, s_vc_reused = 0;
 static int vdup_enabled(void)
 {
     static int on = -1;
