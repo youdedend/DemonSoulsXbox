@@ -563,18 +563,18 @@ static int vcache_enabled(void)
 }
 static u32 s_vc_frame = 0;
 
-static u64 s_vc_bytes = 0, s_vc_hit = 0, s_vc_miss = 0, s_vc_reused = 0;
+static u64 s_dvc_bytes = 0, s_dvc_hit = 0, s_dvc_miss = 0, s_dvc_reused = 0;
 
 /* [VCACHE] one line per GUEST-PROF window (kept out of render_frame). */
 static void vcache_window_line(double nfr)
 {
     if (!vcache_enabled()) return;
-    const u64 tot = s_vc_hit + s_vc_miss;
+    const u64 tot = s_dvc_hit + s_dvc_miss;
     fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB%c",
-            (double)s_vc_hit / nfr, (double)s_vc_miss / nfr,
-            tot ? 100.0 * (double)s_vc_hit / (double)tot : 0.0,
-            (double)s_vc_reused / nfr, (double)s_vc_bytes / 1048576.0, 10);
-    s_vc_hit = s_vc_miss = s_vc_reused = 0;
+            (double)s_dvc_hit / nfr, (double)s_dvc_miss / nfr,
+            tot ? 100.0 * (double)s_dvc_hit / (double)tot : 0.0,
+            (double)s_dvc_reused / nfr, (double)s_dvc_bytes / 1048576.0, 10);
+    s_dvc_hit = s_dvc_miss = s_dvc_reused = 0;
 }
 static int vdup_enabled(void)
 {
@@ -9208,7 +9208,7 @@ static int vc_check(VCEntry* e)
 
 static void vc_free_entry(VCEntry* e)
 {
-    if (e->used) s_vc_bytes -= e->bytes;
+    if (e->used) s_dvc_bytes -= e->bytes;
     free(e->verts);
     memset(e, 0, sizeof *e);
 }
@@ -9259,8 +9259,8 @@ static int vc_try(int kind, u64 st, u64 ix, u32 first, u32 count,
     memcpy(out, e->verts, (size_t)e->kept * VC_VERT_BYTES);
     *kept_out = e->kept;
     *cuts_out = e->cuts;
-    s_vc_hit++;
-    s_vc_reused += e->kept;
+    s_dvc_hit++;
+    s_dvc_reused += e->kept;
     return 1;
 }
 
@@ -9289,11 +9289,11 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     const u64 bytes = (u64)kept * VC_VERT_BYTES;
     VCEntry* e = &s_vct[vc_slot(kind, st, ix, first, count)];
     if (e->used) vc_free_entry(e);
-    if (s_vc_bytes + bytes > vc_budget_bytes()) {
+    if (s_dvc_bytes + bytes > vc_budget_bytes()) {
         for (u32 i = 0; i < VC_TABLE; i++)            /* evict stale entries */
             if (s_vct[i].used && s_vct[i].last_frame + 2 < s_vc_frame)
                 vc_free_entry(&s_vct[i]);
-        if (s_vc_bytes + bytes > vc_budget_bytes()) return;
+        if (s_dvc_bytes + bytes > vc_budget_bytes()) return;
     }
     VPSlot* verts = (VPSlot*)malloc((size_t)bytes);
     if (!verts) return;
@@ -9302,7 +9302,7 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     tmp.first = first; tmp.count = count; tmp.kept = kept; tmp.cuts = cuts;
     tmp.last_frame = s_vc_frame; tmp.bytes = bytes; tmp.verts = verts;
     *e = tmp;
-    s_vc_bytes += bytes;
+    s_dvc_bytes += bytes;
 }
 
 /* Non-indexed fill: cache hit, or convert and store (see the cache block). */
@@ -9318,7 +9318,7 @@ static void vc_fill_nonindexed(const rsx_state* state, u32 first, u32 count, VPS
     for (u32 k = 0; k < count; k++)
         read_vp_vertex(state, first + k, &dst[k*16]);
     if (vc_ok) {
-        s_vc_miss++;
+        s_dvc_miss++;
         vc_store(0, s_vf_state_id, 0, first, count, first, first + count - 1, count, 0, dst);
         memcpy(out, dst, (size_t)count * VC_VERT_BYTES);
     }
@@ -9702,7 +9702,7 @@ static u32 vc_fill_indexed(const rsx_state* state, u32 first, u32 in_count, int 
         kept++;
     }
     if (vc_on) {
-        s_vc_miss++;
+        s_dvc_miss++;
         if (kept) vc_store(1, s_vf_state_id, ixh, first, in_count, vmin, vmax, kept, *cuts_io, dst);
         memcpy(out, dst, (size_t)kept * VC_VERT_BYTES);
     }
