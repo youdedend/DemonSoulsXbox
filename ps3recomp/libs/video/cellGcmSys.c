@@ -248,6 +248,10 @@ typedef struct IoMapping {
 } IoMapping;
 
 static IoMapping s_io_mappings[CELL_GCM_MAX_IO_MAPPINGS];
+/* Bumped on every write to what cellGcmResolveLocated reads (the EA/IO page
+ * tables, the local-offset page set, the local base). Lets a caller cache a
+ * resolved address and know it is still valid: see cellGcmMapGeneration. */
+static u32 s_gcm_map_gen = 1;
 static int s_io_mapping_count = 0;
 /* One past the highest slot ever handed out since the table was last cleared:
  * every active slot is below it. Slots are taken first-free, so it stays at
@@ -456,6 +460,7 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
     for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
         s_io_address_table[ea_page + i] = (u16)(io_page + i);
         s_ea_address_table[io_page + i] = (u16)(ea_page + i);
+        s_gcm_map_gen++;
     }
 }
 
@@ -469,6 +474,7 @@ static void clear_offset_table(u32 ea, u32 io, u32 size)
     for (u32 i = 0; i < pages && (ea_page + i) < 65536 && (io_page + i) < 65536; i++) {
         s_io_address_table[ea_page + i] = 0xFFFF;
         s_ea_address_table[io_page + i] = 0xFFFF;
+        s_gcm_map_gen++;
     }
 }
 
@@ -545,12 +551,14 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_gcm_map_gen++;
 
     /*
      * Populate a plausible configuration.
      * In a real implementation these would reflect actual allocated memory.
      */
     s_config.localAddress    = 0xC0000000;  /* typical RSX local mem base */
+    s_gcm_map_gen++;
     s_config.localSize       = 256 * 1024 * 1024;  /* 256 MB */
     s_config.ioAddress       = ioAddress;
     s_config.ioSize          = ioSize;
@@ -564,6 +572,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
      * producing plausible-but-wrong offsets instead of a translation failure. */
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_gcm_map_gen++;
     s_current_display_buffer_id = 0;
     s_flip_handler = NULL;
     s_vblank_handler = NULL;
@@ -4002,6 +4011,7 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
         address < s_config.localAddress + s_config.localSize) {
         u32 loff = address - s_config.localAddress;
         if ((loff >> 20) < sizeof(s_local_offset_page)) s_local_offset_page[loff >> 20] = 1;
+        s_gcm_map_gen++;
         vm_write32(off_ea, loff);
         return CELL_OK;
     }
@@ -4378,6 +4388,13 @@ u32 cellGcmResolveIO(u32 offset)
  * VRAM -- texture bytes that decode as a NOP program, so the menu's UI drew
  * transparent black. An offset the IO table does not map keeps the old
  * guess. */
+/* Mapping generation: changes whenever cellGcmResolveLocated could return a
+ * different address for the same arguments. */
+u32 cellGcmMapGeneration(void)
+{
+    return __atomic_load_n(&s_gcm_map_gen, __ATOMIC_RELAXED);
+}
+
 u32 cellGcmResolveLocated(int local, u32 offset)
 {
     if (local)
@@ -4758,6 +4775,7 @@ void cellGcmTerminate(void)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_gcm_map_gen++;
 
     s_flip_handler     = NULL;
     s_vblank_handler   = NULL;
@@ -4772,6 +4790,7 @@ void cellGcmTerminate(void)
      * producing plausible-but-wrong offsets instead of a translation failure. */
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_gcm_map_gen++;
     s_current_display_buffer_id = 0;
     s_last_flip_time = 0;
 }
