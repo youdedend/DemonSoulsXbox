@@ -3554,13 +3554,14 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
              * offset. The hash covers instruction words only, and a program's
              * code does not change between two draws of one frame, so the
              * FNV walk runs once per program per frame instead of per
-             * draw. Direct-mapped, 512 entries. FP_HASHMEMO=0 restores the
-             * per-draw hash. */
-            static struct { u32 off, stamp, hash; } hm[512];
+             * draw. Direct-mapped, 4096 entries (was 512: ~180 live programs
+             * collided and re-hashed ~100 KB per frame). FP_HASHMEMO=0 restores
+             * the per-draw hash. */
+            static struct { u32 off, stamp, hash; } hm[4096];
             static int hm_on = -1;
             if (hm_on < 0) { const char* e = getenv("FP_HASHMEMO"); hm_on = (e && e[0] == '0') ? 0 : 1; }
             const u32 stamp = (u32)s_d3d.frame_count + 1u;
-            const u32 hs = (off >> 4) & 511u;
+            const u32 hs = ((off >> 4) ^ (off >> 16)) & 4095u;
             if (hm_on && hm[hs].stamp == stamp && hm[hs].off == off) {
                 uhash = hm[hs].hash;
             } else {
