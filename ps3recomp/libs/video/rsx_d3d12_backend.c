@@ -581,6 +581,8 @@ static u64 s_dvc_bytes = 0, s_dvc_hit = 0, s_dvc_miss = 0, s_dvc_reused = 0;
 static u64 s_dvc_stored = 0, s_dvc_rej_span = 0, s_dvc_rej_big = 0, s_dvc_rej_mem = 0;
 static u64 s_dvc_cont = 0;   /* standalone-only cache: continuation batches skipped */
 static u64 s_dvc_evict = 0;  /* valid entries replaced (set full) or swept (budget) */
+static u64 s_dvc_zc = 0, s_dvc_k0 = 0, s_dvc_k2 = 0, s_dvc_k3 = 0;  /* zero-copy arena hits (window) */
+static u64 s_dvc_dyn = 0, s_dvc_dynskip = 0;   /* dynamic tombstones made / stores skipped (window) */
 
 /* [VCACHE] one line per GUEST-PROF window (kept out of render_frame). The
  * stored/rej/evict/cont counts are window totals; hit/miss/reused are per frame. */
@@ -588,14 +590,17 @@ static void vcache_window_line(double nfr)
 {
     if (!vcache_enabled()) return;
     const u64 tot = s_dvc_hit + s_dvc_miss;
-    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB | stored=%llu evict=%llu rej_span=%llu rej_big=%llu rej_mem=%llu cont_skip=%llu wraps=%u%c",
+    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB | stored=%llu evict=%llu rej_span=%llu rej_big=%llu rej_mem=%llu cont_skip=%llu wraps=%u zcopy=%.0f/frame k0=%.0f k2=%.0f k3=%.0f dyn=%llu dyn_skip=%llu%c",
             (double)s_dvc_hit / nfr, (double)s_dvc_miss / nfr,
             tot ? 100.0 * (double)s_dvc_hit / (double)tot : 0.0,
             (double)s_dvc_reused / nfr, (double)s_dvc_bytes / 1048576.0,
             (unsigned long long)s_dvc_stored, (unsigned long long)s_dvc_evict,
             (unsigned long long)s_dvc_rej_span, (unsigned long long)s_dvc_rej_big,
-            (unsigned long long)s_dvc_rej_mem, (unsigned long long)s_dvc_cont, s_vc_wraps, 10);
+            (unsigned long long)s_dvc_rej_mem, (unsigned long long)s_dvc_cont, s_vc_wraps,
+            (double)s_dvc_zc / nfr, (double)s_dvc_k0 / nfr, (double)s_dvc_k2 / nfr, (double)s_dvc_k3 / nfr,
+            (unsigned long long)s_dvc_dyn, (unsigned long long)s_dvc_dynskip, 10);
     s_dvc_hit = s_dvc_miss = s_dvc_reused = 0;
+    s_dvc_zc = s_dvc_k0 = s_dvc_k2 = s_dvc_k3 = s_dvc_dyn = s_dvc_dynskip = 0;
     s_dvc_stored = s_dvc_evict = s_dvc_rej_span = s_dvc_rej_big = s_dvc_rej_mem = s_dvc_cont = 0;
 }
 static int vdup_enabled(void)
@@ -4917,7 +4922,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
 /* Snapshot the VP constant bank + viewport epilogue for one draw into its
  * vp_cb slot. Runs at record time so every draw keeps the constants that
  * were live when the guest issued it. */
-/* DES_CB_DEDUP (default ON; DES_CB_DEDUP=0 = off, original path).
+/* DES_CB_DEDUP (default OFF; DES_CB_DEDUP=1 = on, original path otherwise).
  * vp_record_cb builds each per-draw slot into a static staging buffer. If the
  * bytes equal the last slot written THIS frame (exact memcmp against a 8448 B
  * copy held in CPU memory), the draw reuses that earlier slot and the
@@ -4933,7 +4938,7 @@ static int cbd_enabled(void)
 {
     if (s_cbd_on < 0) {
         const char* e = getenv("DES_CB_DEDUP");
-        s_cbd_on = !(e && e[0] == '0' && e[1] == 0);
+        s_cbd_on = (e && e[0] == '1');
     }
     return s_cbd_on;
 }
@@ -9228,6 +9233,9 @@ extern uint8_t* vm_base;
 #define VC_TABLE      32768u
 #define VC_SAMPLES    8u
 #define VC_WAYS       4u
+/* Indexed-list runs (kind 1) are not cached: their hit would have to copy out of
+ * the write-combined arena. Zero-copy binding is only wired for kinds 0, 2, 3. */
+#define VC_KIND1_CACHE 0
 #define VC_VERT_BYTES ((u64)sizeof(VPSlot) * 16u)
 
 typedef struct {
@@ -9246,6 +9254,7 @@ typedef struct {
     u32     vb_off;                 /* arena: first VP vertex (256 B) of the kept run */
     u32     ib_off;                 /* arena: first index of the icount slot indices */
     u32     icount;
+    u32     dynamic;                /* 1 = guest bytes changed in place: tombstone, 0 arena bytes */
 } VCEntry;
 
 static VCEntry* s_vct;
@@ -9390,7 +9399,17 @@ static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
     for (u32 w = 0; w < VC_WAYS; w++) {
         VCEntry* e = &s_vct[base + w];
         if (!vc_same_key(e, kind, st, ix, first, count)) continue;
-        if (!vc_check(e)) { vc_free_entry(e); return NULL; }
+        /* Tombstone (known mutable): no hash, no arena lookup. */
+        if (e->dynamic) return NULL;
+        if (!vc_check(e)) {
+            /* Guest bytes changed in place: dynamic/skinned. Keep the key as a
+             * 0-byte tombstone so vc_store does not re-reserve arena space. */
+            if (e->used) s_dvc_bytes -= e->bytes;
+            e->bytes = 0;
+            e->dynamic = 1;
+            s_dvc_dyn++;
+            return NULL;
+        }
         e->hits++;
         e->last_frame = s_vc_frame;
         return e;
@@ -9456,6 +9475,7 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     VCEntry* e = NULL;
     for (u32 w = 0; w < VC_WAYS && !e; w++)
         if (vc_same_key(&s_vct[base + w], kind, st, ix, first, count)) e = &s_vct[base + w];
+    if (e && e->dynamic) { s_dvc_dynskip++; return; }
     for (u32 w = 0; w < VC_WAYS && !e; w++)
         if (!s_vct[base + w].used) e = &s_vct[base + w];
     if (!e) {
@@ -9488,7 +9508,7 @@ static int vc_fill_nonindexed(const rsx_state* state, u32 first, u32 count, VPSl
         VCEntry* e = vc_lookup(0, s_vf_state_id, 0, first, count);
         if (e) {
             s_arena_draw = 1; s_arena_vb = e->vb_off;
-            s_dvc_hit++;
+            s_dvc_hit++; s_dvc_zc++; s_dvc_k0++;
             s_dvc_reused += e->kept;
             return 1;
         }
@@ -9840,7 +9860,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
             s_ix_run_valid = 0;
             s_ix_nverts = e->kept;
             s_arena_draw = 1; s_arena_vb = e->vb_off; s_arena_ib = e->ib_off;
-            s_dvc_hit++;
+            s_dvc_hit++; s_dvc_zc++; s_dvc_k2++;
             s_dvc_reused += e->kept;
             return count;
         }
@@ -9900,19 +9920,9 @@ static u32 vc_fill_indexed(const rsx_state* state, u32 first, u32 in_count, int 
                            u32* cuts_io, VPSlot* out)
 {
     if (vcache_enabled() && in_count > VC_MAX_VERTS) s_dvc_rej_big++;
-    const int vc_on = vc_eligible(in_count) && vc_stage_ready();
+    const int vc_on = VC_KIND1_CACHE && vc_eligible(in_count) && vc_stage_ready();
     u64 ixh = 0;
-    if (vc_on) {
-        ixh = vc_index_key(s_rst_ix, rst, state->restart_index, in_count);
-        VCEntry* e = vc_lookup(1, s_vf_state_id, ixh, first, in_count);
-        if (e) {
-            memcpy(out, (VPSlot*)vc_vb_arena_mapped + (u64)e->vb_off * 16, (size_t)e->kept * VC_VERT_BYTES);
-            *cuts_io = e->cuts;
-            s_dvc_hit++;
-            s_dvc_reused += e->kept;
-            return e->kept;
-        }
-    }
+    if (vc_on) ixh = vc_index_key(s_rst_ix, rst, state->restart_index, in_count);
     VPSlot* dst = vc_on ? s_vc_stage : out;
     u32 kept = 0, vmin = 0xFFFFFFFFu, vmax = 0;
     for (u32 k = 0; k < in_count; k++) {
@@ -10192,15 +10202,12 @@ static int strip_ix_emit(const rsx_state* state, u32 ncorners)
                             1469598103934665603ull);
         VCEntry* e = vc_lookup(3, s_vf_state_id, key, 0, ncorners);
         if (e) {
-            /* Unique vertices <= corners <= maxv, so the room always fits. */
-            s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
-            s_ix_nverts = e->kept;
-            memcpy(&vb[(u64)s_ix_vbase * 16], (VPSlot*)vc_vb_arena_mapped + (u64)e->vb_off * 16, (size_t)e->kept * VC_VERT_BYTES);
-            memcpy(ib, (u32*)vc_ib_arena_mapped + e->ib_off, (size_t)ncorners * sizeof(u32));
-            s_d3d.vp_vb_offset += e->kept * VP_VERT_STRIDE;
-            s_d3d.vp_ib_offset += ncorners;
+            /* Zero-copy arena hit: the draw reads the stored run in place. No
+             * write to vp_vb/vp_ib and no read from the arena. */
             s_ix_run_valid = 0;
-            s_dvc_hit++;
+            s_ix_nverts = e->kept;
+            s_arena_draw = 1; s_arena_vb = e->vb_off; s_arena_ib = e->ib_off;
+            s_dvc_hit++; s_dvc_zc++; s_dvc_k3++;
             s_dvc_reused += e->kept;
             return 1;
         }
@@ -10643,7 +10650,6 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         emitted = upload_tris_vp_ix(s_d3d.current_rsx_state, first, count, ix_cont);
         ix_used = emitted != 0;
     }
-    const int arena_ix = s_arena_draw; const u32 arena_ix_vb = s_arena_vb, arena_ix_ib = s_arena_ib; s_arena_draw = 0;
     if (ix_used) { /* the indexed run took it */ }
     else if (primitive == RSX_PRIMITIVE_QUADS)        emitted = upload_quads_vp_indexed(s_d3d.current_rsx_state, first, count);
     else if (primitive == RSX_PRIMITIVE_TRIANGLES)    emitted = upload_tris_vp_indexed(s_d3d.current_rsx_state, first, count);
@@ -10661,6 +10667,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
             printf("[D3D12] draw_indexed: skipping prim=%u (not wired)\n", primitive);
         return;
     }
+    const int arena_ix = s_arena_draw; const u32 arena_ix_vb = s_arena_vb, arena_ix_ib = s_arena_ib; s_arena_draw = 0;
     gp_vtx_add(_gvt);
     vs_end(vs_t0, emitted);
     if (ix_used && ix_cont) {          /* a batch of the previous record's run */
