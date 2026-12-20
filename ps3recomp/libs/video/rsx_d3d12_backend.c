@@ -25,6 +25,7 @@
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
 #include "rsx_texture_layout.h"
+#include "vp_index.h"
 #include "rsx_strip_restart.h"
 #include <stdio.h>
 #include <string.h>
@@ -236,7 +237,15 @@ typedef struct {
  * so multi-unit fragment programs see all their textures (demosaic's
  * interpolation passes sample 3 units). */
 #define DRAW_SRV_BASE 40
-#define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * 16)
+/* Spare 16-slot windows past the per-draw ones: a TEX_DEPTH blank in the execute
+ * pass moves its draw onto a private copy of its table first (SRV dedup shares
+ * windows between draws, so a blank must never reach a shared window). One spare
+ * per draw at most, so MAX_DRAWS spares can never run out in a frame. */
+#define SRV_SPARE_WINS MAX_DRAWS
+#define SRV_HEAP_SIZE (DRAW_SRV_BASE + (MAX_DRAWS + SRV_SPARE_WINS) * 16)
+/* Window currently bound in root table 1 (~0u = unknown: rebound next draw).
+ * Reset wherever the heap or a root table is set outside the per-draw bind. */
+static u32 s_srv_bound_win = ~0u;
 static void srv_cache_reset(void);   /* defined with srv_write_ex; called by heap creation */
 
 /* Per-frame VP texture slot: a guest texture uploaded for this frame's VP
@@ -2407,7 +2416,7 @@ static void cap_readback_write(ID3D12Resource* res, u32 w, u32 h, u32 dxgi,
 
     wait_for_gpu();
     s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
-    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
+    s_srv_bound_win = ~0u; s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
 
     D3D12_RESOURCE_BARRIER b = {0};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3442,6 +3451,46 @@ static void apso_shutdown(void)
     s_apso_thread = NULL;
 }
 
+/* Field-for-field key equality of the PSO cache (everything that selects a
+ * pipeline; fp_addr is not part of the key). */
+static int vpfp_key_eq(const VPFPEntry* a, const VPFPEntry* b)
+{
+    return a->vs_idx == b->vs_idx && a->vs_hash == b->vs_hash && a->gen == b->gen &&
+           a->blend == b->blend && a->nrt == b->nrt && a->rtfmt == b->rtfmt &&
+           a->ctrl == b->ctrl && a->ucode_hash == b->ucode_hash && a->cmask == b->cmask &&
+           a->cull == b->cull && a->cube_mask == b->cube_mask && a->zs == b->zs &&
+           a->gamma == b->gamma && a->alpha == b->alpha && a->po == b->po &&
+           memcmp(a->shp, b->shp, sizeof a->shp) == 0 && a->force == b->force;
+}
+
+/* O(1) candidate index over s_d3d.vp_fp, keyed by ucode_hash (chains ascending,
+ * verified on use -- see vp_index.h). s_vpfp_mut counts membership changes
+ * (insert / evict); s_vpfi_dirty forces a rebuild. Both change only under
+ * s_vpfp_lock. */
+static vpidx_link s_vpfi_head[4096];
+static vpidx_link s_vpfi_next[VP_FP_CACHE];
+static unsigned   s_vpfi_bucket[VP_FP_CACHE];
+static int        s_vpfi_dirty = 1;
+static int        s_vpfi_n = -1;          /* vp_fp_n the chains were built for */
+static u32        s_vpfp_mut = 0;
+/* 1-entry last-hit memo: the entry index, the membership counter and the full
+ * key it was recorded under. */
+static int        s_vpfp_last_idx = -1;
+static u32        s_vpfp_last_mut = 0;
+static VPFPEntry  s_vpfp_last_key;
+static unsigned vpfi_bucket(u32 h)
+{
+    return (h ^ (h >> 12)) & 4095u;
+}
+static void vpfi_ensure(void)   /* caller holds s_vpfp_lock */
+{
+    if (!s_vpfi_dirty && s_vpfi_n == s_d3d.vp_fp_n) return;
+    for (int i = 0; i < s_d3d.vp_fp_n; i++) s_vpfi_bucket[i] = vpfi_bucket(s_d3d.vp_fp[i].ucode_hash);
+    vpidx_rebuild(s_vpfi_head, s_vpfi_next, 4096u, s_vpfi_bucket, s_d3d.vp_fp_n);
+    s_vpfi_n = s_d3d.vp_fp_n;
+    s_vpfi_dirty = 0;
+}
+
 static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
                                           u32 cube_mask, u64 zs, int force,
@@ -3583,25 +3632,32 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * decompile + D3DCompile (179 draws -> seconds per frame on its menu). */
     apso_init_once();
     int hit = 0; ID3D12PipelineState* hit_pso = NULL;
+    VPFPEntry want;
+    memset(&want, 0, sizeof want);
+    want.vs_idx = vs_idx; want.vs_hash = vs_hash; want.gen = s_d3d.vp_gen;
+    want.blend = blend; want.nrt = nrt; want.rtfmt = (u32)rtfmt; want.ctrl = ctrl;
+    want.ucode_hash = uhash; want.cmask = cmask; want.cull = cull;
+    want.cube_mask = cube_mask; want.zs = zs; want.gamma = gamma_key;
+    want.alpha = alpha_key; want.po = po_key; memcpy(want.shp, shp, sizeof(shp));
+    want.force = (u8)force;
     AcquireSRWLockExclusive(&s_vpfp_lock);
-    for (int i = 0; i < s_d3d.vp_fp_n; i++)
-        if (s_d3d.vp_fp[i].ucode_hash != uhash) continue;   /* cheap reject first */
-        else if (s_d3d.vp_fp[i].vs_idx == vs_idx &&
-            s_d3d.vp_fp[i].vs_hash == vs_hash && s_d3d.vp_fp[i].gen == s_d3d.vp_gen &&
-            s_d3d.vp_fp[i].blend == blend && s_d3d.vp_fp[i].nrt == nrt &&
-            s_d3d.vp_fp[i].rtfmt == (u32)rtfmt && s_d3d.vp_fp[i].ctrl == ctrl &&
-            s_d3d.vp_fp[i].ucode_hash == uhash && s_d3d.vp_fp[i].cmask == cmask &&
-            s_d3d.vp_fp[i].cull == cull &&
-            s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs &&
-            s_d3d.vp_fp[i].gamma == gamma_key &&
-            s_d3d.vp_fp[i].alpha == alpha_key &&
-            s_d3d.vp_fp[i].po == po_key &&
-            memcmp(s_d3d.vp_fp[i].shp, shp, sizeof(shp)) == 0 &&
-            s_d3d.vp_fp[i].force == (u8)force) {
+    if (s_vpfp_last_idx >= 0 && s_vpfp_last_idx < s_d3d.vp_fp_n &&
+        s_vpfp_last_mut == s_vpfp_mut && vpfp_key_eq(&s_vpfp_last_key, &want)) {
+        /* Same key, same entry set: the probe below would return this entry. */
+        s_d3d.vp_fp[s_vpfp_last_idx].last = (u32)s_d3d.frame_count;   /* LRU touch */
+        hit_pso = s_d3d.vp_fp[s_vpfp_last_idx].pso; hit = 1;
+    } else {
+        vpfi_ensure();
+        for (vpidx_link _c = s_vpfi_head[vpfi_bucket(uhash)]; _c; _c = s_vpfi_next[_c - 1]) {
+            const int i = (int)_c - 1;
+            if (s_d3d.vp_fp[i].ucode_hash != uhash || !vpfp_key_eq(&s_d3d.vp_fp[i], &want))
+                continue;
             s_d3d.vp_fp[i].last = (u32)s_d3d.frame_count;   /* LRU touch */
             hit_pso = s_d3d.vp_fp[i].pso; hit = 1;
+            s_vpfp_last_idx = i; s_vpfp_last_mut = s_vpfp_mut; s_vpfp_last_key = want;
             break;
         }
+    }
     ReleaseSRWLockExclusive(&s_vpfp_lock);
     if (hit) return hit_pso;
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
@@ -4196,6 +4252,8 @@ store:   /* fail paths arrive with pso == NULL; the entry below still gets
      * gameplay at cap 256 recompiled ~83 pipelines EVERY frame because FIFO
      * rotated out entries that were still drawing) */
     AcquireSRWLockExclusive(&s_vpfp_lock);
+    s_vpfp_mut++;            /* membership changes below (insert, maybe evict) */
+    s_vpfi_dirty = 1;
     if (s_d3d.vp_fp_n >= VP_FP_CACHE) {
         u32 oldest = s_d3d.vp_fp[0].last; int oi = 0;
         for (int i = 1; i < VP_FP_CACHE; i++)
@@ -4290,6 +4348,26 @@ static u32 tex_csum(const u8* base, u32 nbytes)
     return h;
 }
 
+/* O(1) candidate index over s_d3d.vp_tex, keyed by the bound offset (vp_index.h
+ * explains the chain contract). Membership-changing writes set s_vti_dirty;
+ * vti_ensure() rebuilds before the next lookup. */
+static vpidx_link s_vti_head[1024];
+static vpidx_link s_vti_next[VP_TEX_SLOTS];
+static unsigned   s_vti_bucket[VP_TEX_SLOTS];
+static int        s_vti_dirty = 1;
+static unsigned vti_bucket(u32 key)
+{
+    u32 h = key * 2654435761u;
+    return (h ^ (h >> 15)) & 1023u;
+}
+static void vti_ensure(void)
+{
+    if (!s_vti_dirty) return;
+    for (int i = 0; i < VP_TEX_SLOTS; i++) s_vti_bucket[i] = vti_bucket(s_d3d.vp_tex[i].key);
+    vpidx_rebuild(s_vti_head, s_vti_next, 1024u, s_vti_bucket, VP_TEX_SLOTS);
+    s_vti_dirty = 0;
+}
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
@@ -4346,7 +4424,11 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
      * here was a GCC/Clang extension MSVC rejects.) */
     #define TEX_CSUM(base, nbytes) tex_csum((base), (nbytes))
     int slot = -1, freeslot = -1;
-    for (int i = 0; i < VP_TEX_SLOTS; i++) {
+    vti_ensure();
+    /* Candidates in ascending slot order: the first verified match is the one
+     * a front-to-back scan would have found. */
+    for (vpidx_link _c = s_vti_head[vti_bucket(key_off)]; _c; _c = s_vti_next[_c - 1]) {
+        const int i = (int)_c - 1;
         VPTexSlot* c = &s_d3d.vp_tex[i];
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
             && c->cube == cube) {
@@ -4364,13 +4446,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
             if (cs == c->csum) { c->used = 1; return i; }
             slot = i; break;                      /* stale: fall through and redo */
         }
-        /* A new texture takes an empty slot, else the one used least
-         * recently. Taking the first slot not used this frame evicted
-         * textures the next frame needed again. */
-        if (!c->used && (freeslot < 0 ||
-                         (s_d3d.vp_tex[freeslot].res &&
-                          (!c->res || c->last_frame < s_d3d.vp_tex[freeslot].last_frame))))
-            freeslot = i;
+    }
+    /* No match: pick the slot to (re)use. Only reached on a miss. */
+    if (slot < 0) {
+        for (int i = 0; i < VP_TEX_SLOTS; i++) {
+            VPTexSlot* c = &s_d3d.vp_tex[i];
+            if (!c->used && (freeslot < 0 ||
+                             (s_d3d.vp_tex[freeslot].res &&
+                              (!c->res || c->last_frame < s_d3d.vp_tex[freeslot].last_frame))))
+                freeslot = i;
+        }
     }
     /* TEX_OFF_BIAS=1: sample the image one whole level-0 BELOW the bound offset.
      * Measured on the Rubber Ducky demo: at the bind offset every texture reads
@@ -4473,6 +4558,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     if (slot < 0) slot = freeslot;
     if (slot < 0) return -1;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
+    s_vti_dirty = 1;   /* res/key may change below: rebuild before the next lookup */
     t->last_frame = s_d3d.frame_count;
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
@@ -5613,6 +5699,19 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
 typedef struct { ID3D12Resource* res; DXGI_FORMAT fmt; UINT mapping; int cube; int valid; } SrvCacheEnt;
 static SrvCacheEnt s_srv_cache[SRV_HEAP_SIZE];
 static u32 s_srv_writes = 0, s_srv_skips = 0;   /* [GUEST-PROF] window */
+/* SRV dedup, per prepass (s_srv_pend_gen). s_srv_win_of[d] is the window draw d
+ * binds in the execute pass: its own (_d) or an earlier identical draw's. */
+static u32 s_srv_win_of[MAX_DRAWS];
+static u32 s_srv_pend_gen = 0;
+static int s_srv_spare_next = 0;
+static u32 s_srv_dedup_hits = 0, s_srv_dedup_draws = 0;
+static u32 s_srv_private = 0, s_srv_spare_over = 0;   /* [GUEST-PROF] window */
+#define SRV_DEDUP_N 2048
+typedef struct { u32 gen, owner; } SrvDedupEnt;
+static SrvDedupEnt s_srv_dedup[SRV_DEDUP_N];
+static SrvCacheEnt s_srv_pend[16];      /* the draw's table as it is being built */
+static u32 s_srv_pend_base = 0;
+static int s_srv_pend_on = 0;
 
 static void srv_cache_reset(void)
 {
@@ -5625,6 +5724,12 @@ static void srv_cache_reset(void)
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
                          UINT mapping, int cube)
 {
+    /* Prepass table build: record the unit, write nothing (see srv_pend_flush). */
+    if (s_srv_pend_on && heap_slot >= s_srv_pend_base && heap_slot < s_srv_pend_base + 16u) {
+        SrvCacheEnt* p = &s_srv_pend[heap_slot - s_srv_pend_base];
+        p->res = res; p->fmt = fmt; p->mapping = mapping; p->cube = cube; p->valid = 1;
+        return;
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
     sv.Format = fmt;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -5658,6 +5763,66 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
 static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping)
 {
     srv_write_ex(heap_slot, res, fmt, mapping, 0);
+}
+
+static u32 srv_pend_hash(void)
+{
+    u64 h = 1469598103934665603ull;
+    for (int k = 0; k < 16; k++) {
+        const SrvCacheEnt* p = &s_srv_pend[k];
+        h ^= (u64)(size_t)p->res; h *= 1099511628211ull;
+        h ^= ((u64)p->fmt << 40) ^ ((u64)p->mapping << 8) ^ (u64)(u32)p->cube;
+        h *= 1099511628211ull;
+    }
+    return (u32)(h ^ (h >> 32));
+}
+
+/* Does window w already hold exactly the pending table? The cache mirrors the
+ * heap for every window written this frame (srv_write_ex keeps it current). */
+static int srv_pend_equals_win(u32 w)
+{
+    for (int k = 0; k < 16; k++) {
+        const SrvCacheEnt* c = &s_srv_cache[DRAW_SRV_BASE + w * 16u + (u32)k];
+        const SrvCacheEnt* p = &s_srv_pend[k];
+        if (!c->valid || c->res != p->res || c->fmt != p->fmt ||
+            c->mapping != p->mapping || c->cube != p->cube)
+            return 0;
+    }
+    return 1;
+}
+
+/* Commit the pending table to draw window w (cache-compared writes). */
+static void srv_pend_flush(u32 w)
+{
+    for (int k = 0; k < 16; k++) {
+        const SrvCacheEnt* p = &s_srv_pend[k];
+        srv_write_ex(DRAW_SRV_BASE + w * 16u + (u32)k, p->res, p->fmt, p->mapping, p->cube);
+    }
+}
+
+/* Window that draw d binds, made private before a TEX_DEPTH blank: a copy of
+ * its current table goes to a spare window and the draw moves there. Returns
+ * the window to blank. */
+static u32 srv_private_win(u32 d)
+{
+    const u32 src = s_srv_win_of[d];
+    if (src >= MAX_DRAWS) return src;               /* already private */
+    if (s_srv_spare_next >= SRV_SPARE_WINS) {       /* unreachable: one spare per draw */
+        s_srv_spare_over++;
+        return src;
+    }
+    const u32 w = MAX_DRAWS + (u32)s_srv_spare_next++;
+    for (int k = 0; k < 16; k++) {
+        const SrvCacheEnt* c = &s_srv_cache[DRAW_SRV_BASE + src * 16u + (u32)k];
+        if (c->valid)
+            srv_write_ex(DRAW_SRV_BASE + w * 16u + (u32)k, c->res, c->fmt, c->mapping, c->cube);
+        else
+            srv_write_ex(DRAW_SRV_BASE + w * 16u + (u32)k, NULL,
+                         DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
+    }
+    s_srv_win_of[d] = w;
+    s_srv_private++;
+    return w;
 }
 
 static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to)
@@ -6458,7 +6623,7 @@ static void render_frame(void)
 
     /* Reset command allocator and list */
     s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
-    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
+    s_srv_bound_win = ~0u; s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
     s_d3d.tex_ring_used[fi] = 0;   /* this frame index's copies are done */
 
     /* Upload the bound font atlas into an R8_UNORM texture and create its SRV.
@@ -6728,8 +6893,12 @@ static void render_frame(void)
      * (tex_slot 1000+idx) -- no guest-memory upload. */
     double _pre0 = perf_on() ? perf_now() : 0.0;
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
+    s_srv_pend_gen++;                 /* new dedup generation: no sharing across prepasses */
+    s_srv_spare_next = 0;
+    s_srv_bound_win = ~0u;
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
+        s_srv_win_of[_d] = _d;        /* default: this draw's own window */
         if (!dr->is_vp || dr->is_clear) continue;
         /* Debug: RTT_VIEWRT=<hex raw offset> makes display draws sample that
          * offscreen RT at t0 (the composite blit then shows it fullscreen). */
@@ -6816,6 +6985,15 @@ static void render_frame(void)
          * colour copy (nothing reads them). Non-VP draws keep all 16. */
         const u32 samp_mask = dr->is_vp ? fp_sample_mask(dr->fp_addr) : 0xFFFFu;
         int srv_null[16] = {0};   /* set below when a unit binds a NULL SRV */
+        /* Build this draw's table in s_srv_pend: every unit starts as a NULL SRV
+         * (what the loop writes for unbound units); bound units overwrite it. */
+        for (int _k = 0; _k < 16; _k++) {
+            s_srv_pend[_k].res = NULL; s_srv_pend[_k].fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            s_srv_pend[_k].mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            s_srv_pend[_k].cube = 0; s_srv_pend[_k].valid = 1;
+        }
+        s_srv_pend_base = DRAW_SRV_BASE + _d * 16u;
+        s_srv_pend_on = 1;
         for (int _u = 0; _u < 16; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * 16 + (u32)_u;
             dr->tex_rt[_u] = -1;
@@ -6964,6 +7142,20 @@ static void render_frame(void)
             srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
+        s_srv_pend_on = 0;
+        {
+            const u32 hb = srv_pend_hash() & (SRV_DEDUP_N - 1u);
+            s_srv_dedup_draws++;
+            if (s_srv_dedup[hb].gen == s_srv_pend_gen &&
+                srv_pend_equals_win(s_srv_dedup[hb].owner)) {
+                s_srv_win_of[_d] = s_srv_dedup[hb].owner;   /* shared: zero writes */
+                s_srv_dedup_hits++;
+            } else {
+                srv_pend_flush(_d);
+                s_srv_dedup[hb].gen = s_srv_pend_gen;
+                s_srv_dedup[hb].owner = _d;
+            }
+        }
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         /* [TEX11] ON by default: the first 5 draws of the two Tutorial scene
          * programs (fp_01569101 / fp_01579B01), units 11 (world irradiance)
@@ -7077,9 +7269,10 @@ static void render_frame(void)
          * draws. Safe to set even if no draw is textured. */
         if (s_d3d.tex_ready && s_d3d.srv_heap) {
             ID3D12DescriptorHeap* heaps[] = { s_d3d.srv_heap };
-            s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, 1, heaps);
+            s_srv_bound_win = ~0u; s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, 1, heaps);
             D3D12_GPU_DESCRIPTOR_HANDLE gh;
             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh);
+            s_srv_bound_win = ~0u;
             s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
         }
 
@@ -7206,9 +7399,10 @@ static void render_frame(void)
             s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
                 s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb));
             ID3D12DescriptorHeap* heaps[] = { s_d3d.srv_heap, s_d3d.samp_heap };
-            s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, heaps);
+            s_srv_bound_win = ~0u; s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, heaps);
             D3D12_GPU_DESCRIPTOR_HANDLE gh;
             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh);
+            s_srv_bound_win = ~0u;
             s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
             int samp_bound[16] = { -1, -1, -1, -1, -1, -1, -1, -1,
                                    -1, -1, -1, -1, -1, -1, -1, -1 };
@@ -7251,7 +7445,7 @@ static void render_frame(void)
                     ds_convert(ds, dr->tex_rt[_u]);
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
                     { ID3D12DescriptorHeap* hp2[] = { s_d3d.srv_heap, s_d3d.samp_heap };
-                      s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
+                      s_srv_bound_win = ~0u; s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
                     for (int _s = 0; _s < 16; _s++) samp_bound[_s] = -1;
                     force_rebind = 1;
                 }
@@ -7270,7 +7464,7 @@ static void render_frame(void)
                         if (_dsd < 0) continue;
                         off_ds_transition(_dsd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         if (off_ds_find(dr->zeta_off) == _dsd)
-                            srv_write(DRAW_SRV_BASE + d * 16 + _u, NULL,
+                            srv_write(DRAW_SRV_BASE + srv_private_win(d) * 16 + _u, NULL,
                                       DXGI_FORMAT_R8G8B8A8_UNORM,
                                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                     }
@@ -7544,8 +7738,11 @@ static void render_frame(void)
                         off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
-                gh.ptr += (u64)(DRAW_SRV_BASE + d * 16) * s_d3d.srv_inc;
-                s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                gh.ptr += (u64)(DRAW_SRV_BASE + s_srv_win_of[d] * 16u) * s_d3d.srv_inc;
+                if (s_srv_win_of[d] != s_srv_bound_win) {   /* identical table: already bound */
+                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                    s_srv_bound_win = s_srv_win_of[d];
+                }
                 if (s_d3d.samp_heap) {
                     D3D12_GPU_DESCRIPTOR_HANDLE sb;
                     s_d3d.samp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &sb);
@@ -7759,10 +7956,14 @@ static void render_frame(void)
                     getenv("DES_SHADER_CACHE_DIR") ? "on" : "off", 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
                     (double)s_srv_writes / nfr, (double)s_srv_skips / nfr, 10);
+            fprintf(stderr, "[GUEST-PROF] srv dedup per frame: shared %.0f of %.0f draws, private blanks %.0f, spare overflow %u%c",
+                    (double)s_srv_dedup_hits / nfr, (double)s_srv_dedup_draws / nfr,
+                    (double)s_srv_private / nfr, (unsigned)s_srv_spare_over, 10);
             fprintf(stderr, "[GUEST-PROF] VP_INMASK calls %u hit %u analyze %u inexact %u | flip holds %u per %.1f frames%c",
                     s_vim_calls, s_vim_hit, s_vim_analyze, s_vim_inexact, s_flip_holds, nfr, 10);
             s_vim_calls = s_vim_hit = s_vim_analyze = s_vim_inexact = 0; s_flip_holds = 0;
             s_srv_writes = s_srv_skips = 0;
+            s_srv_dedup_hits = s_srv_dedup_draws = s_srv_private = 0;
             fprintf(stderr, "[CBDEDUP] vp_skip %.0f/frame fp_skip %.0f/frame on=%d%c",
                     (double)s_cbd_vp_skip / nfr, (double)s_cbd_fp_skip / nfr, cbd_enabled(), 10);
             s_cbd_vp_skip = s_cbd_fp_skip = 0;
