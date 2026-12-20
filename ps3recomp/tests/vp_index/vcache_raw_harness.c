@@ -40,13 +40,13 @@ static u32 rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; retu
 /* Same mixing as vc_mix in rsx_d3d12_backend.c (FNV-1a over 64-bit words). */
 static u64 vc_mix(u64 h, u64 v) { h ^= v; h *= 1099511628211ull; return h; }
 
-static u64 raw_key(const u32* seq, u32 n, int rst, u32 rv, int fan, u32 cap,
+/* The key has NO output cap: vp_vb's remaining space changes every draw. */
+static u64 raw_key(const u32* seq, u32 n, int rst, u32 rv, int fan,
                    const rsx_strip_run* run) {
     u64 h = 1469598103934665603ull;
     h = vc_mix(h, (u64)(rst ? 1u : 0u));
     h = vc_mix(h, rv);
     h = vc_mix(h, (u64)(fan ? 1u : 0u));
-    h = vc_mix(h, cap);
     h = vc_mix(h, (u64)(run->open ? 1u : 0u));
     h = vc_mix(h, run->seg_len);
     h = vc_mix(h, run->last0);
@@ -113,9 +113,10 @@ static void test_replay(void) {
         u32 w_fresh = rsx_expand_strip_chunk(ix, n, rst, rv, fan, &run_fresh, out_fresh, cap);
 
         /* cache lookup keyed on the raw inputs, taken before expansion */
-        u64 key = raw_key(ix, n, rst, rv, fan, cap, &cont);
+        u64 key = raw_key(ix, n, rst, rv, fan, &cont);
         RawEnt* e = &cache[key & (CACHE_N - 1)];
-        if (e->used && e->key == key) {
+        /* A hit replays only when the stored corners fit this draw's cap. */
+        if (e->used && e->key == key && e->icount <= cap) {
             /* hit: replay the stored corners and carry-out run */
             CHECK(e->icount == w_fresh, "hit count %u vs fresh %u (iter %d)", e->icount, w_fresh, iter);
             int same = 1;
@@ -127,8 +128,9 @@ static void test_replay(void) {
             CHECK(rok, "hit carry-out differs (iter %d)", iter);
             memcpy(out_hit, e->corners, sizeof(u32) * e->icount);
             (void)out_hit;
-        } else {
-            /* miss: store under the raw key */
+        } else if (w_fresh < cap) {
+            /* miss, untruncated: store under the raw key. A run truncated by
+             * the cap is never stored. */
             if (e->used) free(e->corners);
             e->used = 1; e->key = key; e->icount = w_fresh; e->run_out = run_fresh;
             e->corners = (u32*)malloc(sizeof(u32) * (w_fresh ? w_fresh : 1));
@@ -145,24 +147,25 @@ static void test_key_sensitivity(void) {
     u32 seq[64];
     for (u32 k = 0; k < 64; k++) seq[k] = rnd() % 100;
     rsx_strip_run run = {1, 5, 7, 9, 3};
-    u64 base = raw_key(seq, 64, 1, 0xFFFF, 0, 384, &run);
+    u64 base = raw_key(seq, 64, 1, 0xFFFF, 0, &run);
     for (int trial = 0; trial < 2000; trial++) {
         u32 s2[64]; memcpy(s2, seq, sizeof s2);
         int field = (int)(rnd() % 10);
-        int rst = 1, fan = 0; u32 rv = 0xFFFF, cap = 384; rsx_strip_run r2 = run;
+        if (field == 4) continue;   /* the cap is not a key input: see test_cap_independent */
+        int rst = 1, fan = 0; u32 rv = 0xFFFF; rsx_strip_run r2 = run;
         switch (field) {
         case 0: s2[rnd() % 64] ^= 1u; break;
         case 1: rst = 0; break;
         case 2: rv ^= 1u; break;
         case 3: fan = 1; break;
-        case 4: cap += 3; break;
+        case 4: rst = 1; break;   /* cap is not a key input (checked in the cap test) */
         case 5: r2.open ^= 1; break;
         case 6: r2.seg_len += 1; break;
         case 7: r2.last0 ^= 1u; break;
         case 8: r2.last1 ^= 1u; break;
         default: r2.apex ^= 1u; break;
         }
-        u64 k2 = raw_key(s2, 64, rst, rv, fan, cap, &r2);
+        u64 k2 = raw_key(s2, 64, rst, rv, fan, &r2);
         if (field == 0 && memcmp(s2, seq, sizeof s2) == 0) continue;
         CHECK(k2 != base, "key unchanged when field %d changed", field);
     }
@@ -191,6 +194,57 @@ static int check_entry(MapEnt* e, int* skipped) {
     e->gen = gen;
     e->cached = resolve(e->page);
     return 1;   /* the resolve was just repeated: nothing to verify against */
+}
+
+/* Two frames with different caps. A strip whose corners fit a draw's cap must
+ * hit 100% under that cap, whatever cap the frame that stored it used. A strip
+ * truncated by a small cap must never be stored, so it cannot poison later
+ * frames. Regression for the cap-in-key bug (k3=0 on device at 52cad22). */
+static void test_cap_independent(void) {
+    static u32 out[1024];
+    static RawEnt c2[256];
+    int fits = 0, hits = 0, trunc_frames = 0, poisoned = 0;
+    for (int i = 0; i < POOL_N; i++) {
+        PoolReq* q = &pool[i];
+        rsx_strip_run zero0 = {0, 0, 0, 0, 0};
+        u64 key = raw_key(q->ix, q->n, q->rst, q->rv, q->fan, &zero0);
+        RawEnt* e = &c2[key & 255];
+        if (e->used && e->key != key) continue;        /* slot taken by another pool entry */
+        /* frame A: a big cap (the normal case): untruncated, so stored */
+        const u32 big = 1024u;
+        u32 wA = rsx_expand_strip_chunk(q->ix, q->n, q->rst, q->rv, q->fan, &(rsx_strip_run){0,0,0,0,0}, out, big);
+        if (wA < big && !e->used) {
+            e->used = 1; e->key = key; e->icount = wA;
+            e->corners = malloc(sizeof(u32) * (wA ? wA : 1));
+            if (e->corners) memcpy(e->corners, out, sizeof(u32) * wA);
+        }
+        if (!e->used) continue;
+        /* frames B..: different caps */
+        const u32 caps[4] = { wA, wA + 3u, big, (wA > 6u) ? wA - 3u : 3u };
+        for (int f = 0; f < 4; f++) {
+            const u32 capB = caps[f];
+            if (wA <= capB) {
+                fits++;
+                if (e->icount <= capB) hits++;
+                CHECK(e->icount <= capB, "cap %u: fitting strip (%u corners) did not hit", capB, wA);
+                u32 wf = rsx_expand_strip_chunk(q->ix, q->n, q->rst, q->rv, q->fan, &(rsx_strip_run){0,0,0,0,0}, out, capB);
+                CHECK(wf == e->icount, "cap %u: replay count %u vs fresh %u", capB, e->icount, wf);
+                for (u32 k = 0; k < e->icount; k++)
+                    CHECK(e->corners[k] == out[k], "cap %u: replay corner %u differs", capB, k);
+            } else {
+                trunc_frames++;
+                /* truncated frame: the store gate (w < cap) must refuse it */
+                u32 wt = rsx_expand_strip_chunk(q->ix, q->n, q->rst, q->rv, q->fan, &(rsx_strip_run){0,0,0,0,0}, out, capB);
+                if (wt < capB) poisoned++;   /* only a complete run may be stored */
+                CHECK(e->icount == wA, "truncated frame changed the stored entry");
+            }
+        }
+    }
+    CHECK(fits > 0, "no fitting strips exercised");
+    CHECK(hits == fits, "cap-independent hits %d of %d fitting frames", hits, fits);
+    CHECK(trunc_frames > 0, "no truncated frames exercised");
+    CHECK(poisoned == 0, "a truncated run would have been stored");
+    for (int i = 0; i < 256; i++) if (c2[i].used) free(c2[i].corners);
 }
 
 static void test_map_gen(int negative) {
@@ -236,6 +290,7 @@ static void test_map_gen(int negative) {
 int main(void) {
     test_key_sensitivity();
     test_replay();
+    test_cap_independent();
     test_map_gen(0);
     test_map_gen(1);
     printf("vcache_raw_harness: %d checks, %d failures\n", checks, fails);

@@ -9744,13 +9744,16 @@ static u64 vc_index_key(const u32* seq, int rst, u32 restart_index, u32 in_count
  * cap, fan/strip, and the carry-in run). Same inputs give the same corners. */
 #define VC_RAW_ST_XOR 0x5A17C0DE00000000ull   /* raw-key domain: never aliases expanded keys */
 static u64 vc_raw_strip_key(const u32* seq, u32 n, int rst, u32 restart_index,
-                            int fan, u32 cap, const rsx_strip_run* run)
+                            int fan, const rsx_strip_run* run)
 {
+    /* No output cap in the key: vp_vb's remaining space changes every draw.
+     * A stored entry is only ever the untruncated expansion (see the store
+     * gate in strip_ix_emit), and a hit is taken only when its corner count fits
+     * the current cap, so the replay equals a fresh expansion under any cap. */
     u64 h = 1469598103934665603ull;
     h = vc_mix(h, (u64)(rst ? 1u : 0u));
     h = vc_mix(h, restart_index);
     h = vc_mix(h, (u64)(fan ? 1u : 0u));
-    h = vc_mix(h, cap);
     h = vc_mix(h, (u64)(run->open ? 1u : 0u));
     h = vc_mix(h, run->seg_len);
     h = vc_mix(h, run->last0);
@@ -10579,7 +10582,7 @@ static int s_strip_ix_ok;
  * of the stamp table, vp_ib full, no corners); the caller then expands. A strip
  * run never continues into a later batch, so s_ix_run_valid stays 0. */
 static int strip_ix_emit(const rsx_state* state, u32 ncorners,
-                         int rkeyed, u64 rkey, u32 rfirst, u32 rcount,
+                         int rkeyed, int rstore, u64 rkey, u32 rfirst, u32 rcount,
                          const rsx_strip_run* run_out)
 {
     if (!ncorners || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped) return 0;
@@ -10638,9 +10641,10 @@ static int strip_ix_emit(const rsx_state* state, u32 ncorners,
         memcpy(ib, s_vc_istage, (size_t)ncorners * sizeof(u32));
         s_dvc_miss++;
         const u64 st_use = rkeyed ? (s_vf_state_id ^ VC_RAW_ST_XOR) : s_vf_state_id;
-        vc_store(3, st_use, key, kfirst, kcount, vmin, vmax,
-                 s_vc_stage, n, 0, s_vc_istage, ncorners);
-        if (rkeyed && run_out) {
+        if (!rkeyed || rstore)
+            vc_store(3, st_use, key, kfirst, kcount, vmin, vmax,
+                     s_vc_stage, n, 0, s_vc_istage, ncorners);
+        if (rkeyed && rstore && run_out) {
             VCEntry* ne = vc_find_fresh(3, st_use, key, kfirst, kcount);
             if (ne) {
                 ne->run_open = (u32)(run_out->open ? 1u : 0u); ne->run_seg = run_out->seg_len;
@@ -10711,8 +10715,11 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     u64 rkey = 0;
     VCEntry* rhit = NULL;
     if (rkeyed) {
-        rkey = vc_raw_strip_key(s_rst_ix, count, rst, state->restart_index, fan, cap, &run);
+        rkey = vc_raw_strip_key(s_rst_ix, count, rst, state->restart_index, fan, &run);
         rhit = vc_lookup(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count);
+        /* The stored corners are the untruncated expansion; they replay under
+         * this draw's cap only when they fit in it. */
+        if (rhit && rhit->icount > cap) rhit = NULL;
     }
     u32 ncorners;
     if (rhit) {
@@ -10749,7 +10756,9 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
         return ncorners;
     }
     /* Indexed form first (vp_ib); otherwise the unindexed expansion below. */
-    if (strip_ix_emit(state, ncorners, rkeyed, rkey, first, count, &run)) {
+    /* Store the raw key only for an untruncated expansion (ncorners below the
+     * cap): a truncated run would replay wrong under a larger cap. */
+    if (strip_ix_emit(state, ncorners, rkeyed, rkeyed && ncorners < cap, rkey, first, count, &run)) {
         s_strip_ix_ok = 1; return ncorners;
     }
 
