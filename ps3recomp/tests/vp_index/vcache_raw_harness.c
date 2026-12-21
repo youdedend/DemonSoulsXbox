@@ -310,7 +310,15 @@ typedef struct {
 #define ST_EDIT_FRAME 1500
 #define ST_REMAP_FRAME 2600
 /* returns the frame a dynamic verdict was reached on, per slot (0 = never) */
-static void stagger_run(int mutant, u32 detect_edit[ST_SLOTS], u32 detect_remap[ST_SLOTS],
+/* Mirror of vc_stagger_on() + the kind guard in vc_lookup (rsx_d3d12_backend.c).
+ * env: the DES_VCACHE_STAGGER value, NULL when unset. Default OFF; only "1"
+ * opts in; kind 0 (non-indexed) is never staggered. */
+static int vc_stagger_policy(const char* env, int kind, int stable, u32 f, int slot) {
+    const int on = (env && env[0] == '1') ? 1 : 0;
+    return kind != 0 && on && stable >= 4 && (((u32)slot + f) & 7u) != 0;
+}
+
+static void stagger_run(int stag_enabled, int mutant, u32 detect_edit[ST_SLOTS], u32 detect_remap[ST_SLOTS],
                         u32* false_dyn) {
     SEnt e[ST_SLOTS];
     memset(e, 0, sizeof e);
@@ -327,7 +335,7 @@ static void stagger_run(int mutant, u32 detect_edit[ST_SLOTS], u32 detect_remap[
         for (int s = 0; s < ST_SLOTS; s++) {
             SEnt* x = &e[s];
             if (x->dyn) continue;
-            const int stag = x->stable >= 4 && (((u32)s + f) & 7u) != 0;
+            const int stag = vc_stagger_policy(stag_enabled ? "1" : NULL, 1, x->stable, f, s);
             int ok = 1;
             /* address check: runs on every hit (the mutant skips it when staggered) */
             if (!(mutant && stag)) {
@@ -351,8 +359,9 @@ static void stagger_run(int mutant, u32 detect_edit[ST_SLOTS], u32 detect_remap[
 }
 
 static void test_stagger(void) {
+    /* Explicit opt-in (DES_VCACHE_STAGGER=1): the stagger is modelled ON. */
     u32 edit[ST_SLOTS], remap[ST_SLOTS], fd;
-    stagger_run(0, edit, remap, &fd);
+    stagger_run(1, 0, edit, remap, &fd);
     CHECK(fd == 0, "stagger: %u static entries turned dynamic before any change", fd);
     CHECK(edit[3] >= ST_EDIT_FRAME && edit[3] <= ST_EDIT_FRAME + 7,
           "stagger: content edit caught at frame %u (bound %u..%u)", edit[3],
@@ -366,10 +375,32 @@ static void test_stagger(void) {
      * remap verdict. The test requires the mutant to be caught (its verdict is
      * late), which proves the same-frame assertion above is load-bearing. */
     u32 edit2[ST_SLOTS], remap2[ST_SLOTS], fd2;
-    stagger_run(1, edit2, remap2, &fd2);
+    stagger_run(1, 1, edit2, remap2, &fd2);
     u32 late = 0;
     for (int i = 0; i < ST_SLOTS; i++) if (i != 3 && remap2[i] > ST_REMAP_FRAME) late++;
     CHECK(late > 0, "negative control: skipping the address check was not caught (no late remap verdict)");
+
+    /* Default (DES_VCACHE_STAGGER unset): every hit runs the content hash, so an
+     * in-place edit is caught on its own frame, never later. */
+    u32 edit3[ST_SLOTS], remap3[ST_SLOTS], fd3;
+    stagger_run(0, 0, edit3, remap3, &fd3);
+    CHECK(fd3 == 0, "default-off: %u static entries turned dynamic", fd3);
+    CHECK(edit3[3] == ST_EDIT_FRAME, "default-off: content edit caught at frame %u, expected %u", edit3[3], ST_EDIT_FRAME);
+    printf("stagger default off: content edit caught on its own frame (%u)\n", edit3[3]);
+
+    /* Policy: default unset/"0" -> never; "1" -> stagger for stable non-indexed-free
+     * entries; kind 0 is never staggered even when opted in. */
+    int any_default = 0, any_kind0 = 0, any_opt = 0;
+    for (u32 f = 1; f <= 64; f++)
+        for (int sl = 0; sl < 8; sl++) {
+            any_default |= vc_stagger_policy(NULL, 1, 8, f, sl);
+            any_default |= vc_stagger_policy("0", 1, 8, f, sl);
+            any_kind0   |= vc_stagger_policy("1", 0, 8, f, sl);
+            any_opt     |= vc_stagger_policy("1", 1, 8, f, sl);
+        }
+    CHECK(!any_default, "policy: staggered while DES_VCACHE_STAGGER is unset or 0");
+    CHECK(!any_kind0, "policy: kind 0 (non-indexed) was staggered with DES_VCACHE_STAGGER=1");
+    CHECK(any_opt, "policy: DES_VCACHE_STAGGER=1 did not enable the stagger for indexed draws");
 }
 
 int main(void) {
