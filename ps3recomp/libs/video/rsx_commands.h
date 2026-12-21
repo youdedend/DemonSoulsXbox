@@ -406,6 +406,10 @@ typedef struct rsx_state {
     u32 vertex_constants_lo;
     u32 vertex_constants_hi;
     int vertex_constants_dirty;
+    /* VP constant-bank generation (Task 1a): a fresh value from one global
+     * counter at EVERY write to the inputs of the VP CB bank -- vertex_constants
+     * (rsx_vp_const_word) and viewport_scale/offset/w/h. 0 = never written. */
+    u32 vp_cb_gen;
 
     /* Captured RSX vertex program microcode (NV40 ISA), filled by
      * NV4097_SET_TRANSFORM_PROGRAM. Words are host-endian (as delivered by the

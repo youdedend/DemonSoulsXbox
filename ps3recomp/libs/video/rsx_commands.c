@@ -376,6 +376,16 @@ static inline void rsx_vp_ucode_word(rsx_state* state, u32 data)
 }
 
 /* NV4097_SET_TRANSFORM_CONSTANT[reg_offset]: one lane of a vertex constant. */
+/* Task 1a: every write to a VP-CB input bumps the state's generation. One
+ * global counter, so a memset-to-zero reset never reuses an old value. */
+static u32 s_vp_cb_gen_ctr = 0;
+static inline void rsx_vp_cb_touch(rsx_state* state)
+{
+    u32 g = ++s_vp_cb_gen_ctr;
+    if (!g) g = ++s_vp_cb_gen_ctr;
+    state->vp_cb_gen = g;
+}
+
 static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
 {
     u32 slot = state->transform_constant_load + (reg_offset >> 2);
@@ -389,6 +399,7 @@ static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
           int _hit = _en && (getenv("TCONST_ALL") ? (_n<_max) : (slot>=12 && slot<=30 && _n<400));
           if(_hit){ _n++; fprintf(stderr,"[TCONST] load=%u slot=%u lane=%u = %.4f\n", state->transform_constant_load, slot, lane, f); } }
         state->vertex_constants[slot][lane] = f;
+        rsx_vp_cb_touch(state);
         { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && slot==256 && lane==0 && PS3_LOG_FIRST(_sq, 500))
             fprintf(stderr, "[SEQ] upload c256.x=%.4f (load=%u)\n", f, state->transform_constant_load); }
         if (!state->vertex_constants_dirty) {
@@ -620,23 +631,27 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     if (method >= 0x0A20 && method < 0x0A30) {
         u32 f = data; float v; memcpy(&v, &f, 4);
         state->viewport_offset[(method - 0x0A20) >> 2] = v;
+        rsx_vp_cb_touch(state);
         return 0;
     }
     if (method >= 0x0A30 && method < 0x0A40) {
         u32 f = data; float v; memcpy(&v, &f, 4);
         state->viewport_scale[(method - 0x0A30) >> 2] = v;
+        rsx_vp_cb_touch(state);
         return 0;
     }
 
     if (method == NV4097_SET_VIEWPORT_HORIZONTAL) {
         state->viewport_x = data & 0xFFFF;
         state->viewport_w = (data >> 16) & 0xFFFF;
+        rsx_vp_cb_touch(state);
         state->viewport_dirty = 1;
         return 0;
     }
     if (method == NV4097_SET_VIEWPORT_VERTICAL) {
         state->viewport_y = data & 0xFFFF;
         state->viewport_h = (data >> 16) & 0xFFFF;
+        rsx_vp_cb_touch(state);
         state->viewport_dirty = 1;
         return 0;
     }

@@ -2407,11 +2407,24 @@ static int dl_dedup_on(void)
     if (on < 0) { const char* e = getenv("DL_STATE_DEDUP"); on = (e && e[0] == '0') ? 0 : 1; }
     return on;
 }
+static D3D12_VIEWPORT s_dl_vp; static D3D12_RECT s_dl_sc; static int s_dl_vp_ok;
 static void dl_reset(void)
 {
     s_dl_pso = NULL; s_dl_pso_ok = 0;
     s_dl_stencil_ok = 0;
     s_dl_cb_ok[0] = s_dl_cb_ok[1] = s_dl_cb_ok[2] = 0;
+    s_dl_vp_ok = 0;
+}
+/* Task 2b: RSSetViewports + RSSetScissorRects, skipped when both equal the
+ * values already set. Every other raw viewport/scissor call clears s_dl_vp_ok. */
+static void dl_set_viewport(const D3D12_VIEWPORT* vp, const D3D12_RECT* sc)
+{
+    if (dl_dedup_on() && s_dl_vp_ok && memcmp(&s_dl_vp, vp, sizeof *vp) == 0 &&
+        memcmp(&s_dl_sc, sc, sizeof *sc) == 0) return;
+    s_dl_vp_ok = 0;
+    s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, vp);
+    s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, sc);
+    s_dl_vp = *vp; s_dl_sc = *sc; s_dl_vp_ok = 1;
 }
 static void dl_set_pso(ID3D12PipelineState* pso)
 {
@@ -5163,6 +5176,32 @@ static int cbd_enabled(void)
 }
 static void cbd_frame_begin(void) { s_cbd_vp_slot = s_cbd_fp_slot = 0xFFFFFFFFu; }
 
+/* Task 1a: O(1) VP-bank reuse. The VP bank is a pure function of
+ * st->vertex_constants, the viewport arrays, the VP program identity (vs_idx,
+ * vp_gen, uses_c03) and the DES_* debug toggles. rsx_commands.c bumps
+ * st->vp_cb_gen at every write to those inputs, so within one frame a draw whose
+ * (state, generation, program) matches the previous VP write reuses that slot
+ * with no staging, no memcmp and no write-combined copy. DES_VP_CB_GEN=0 turns
+ * this off. DBG_ZOOM (debug camera) reads live lock state, so it disables it. */
+typedef struct {
+    const rsx_state* st; u32 gen; u32 frame; u32 parity; u32 slot;
+    int vs_idx; u32 vp_gen; int uses_c03; int valid;
+} VPGenMemo;
+static VPGenMemo s_vpg;
+static u32 s_vpg_skips = 0, s_vpg_writes = 0;   /* [VPCBGEN] window */
+
+static int vp_cb_gen_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("DES_VP_CB_GEN");
+        const char* z = getenv("DBG_ZOOM");
+        on = (e && e[0] == '0') ? 0 : 1;
+        if (z && z[0]) on = 0;
+    }
+    return on;
+}
+
 static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -5327,6 +5366,22 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
           fpa[2] = 0.0f;   /* pixel-center bias: 0 = HALF centers */
           fpa[3] = 0.0f; }
     }
+    /* Task 1a: reuse the VP slot written earlier this frame when no VP input
+     * has changed since (see VPGenMemo). Only on the direct path: DES_CB_DEDUP
+     * stages and compares its own copy. */
+    const int uses_c03_now = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)
+                                 ? s_d3d.vp_vs[vs_idx].uses_c03 : s_d3d.vp_uses_c03;
+    const int vpg_on = dr && !cbd_on && vp_cb_gen_on();
+    int vpg_hit = 0;
+    if (vpg_on && st->vp_cb_gen != 0 && s_vpg.valid && s_vpg.st == st &&
+        s_vpg.gen == st->vp_cb_gen && s_vpg.frame == (u32)s_d3d.frame_count &&
+        s_vpg.parity == (u32)s_d3d.vp_parity && s_vpg.vs_idx == vs_idx &&
+        s_vpg.vp_gen == s_d3d.vp_gen && s_vpg.uses_c03 == uses_c03_now) {
+        dr->cb_slot = s_vpg.slot;
+        s_vpg_skips++;
+        vpg_hit = 1;
+    }
+    if (!vpg_hit) {
     char* dst = cbd_on ? (char*)s_cbd_vp_stage
         : (char*)s_d3d.vp_cb_mapped + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;
     memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
@@ -5499,6 +5554,15 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
                   st ? st->viewport_offset[2] : 0.0f,
                   st ? st->viewport_w : 0u, st ? st->viewport_h : 0u, 10);
       } }
+
+    if (vpg_on) {   /* this slot now holds the VP bank for (st, gen, program) */
+        s_vpg.st = st; s_vpg.gen = st->vp_cb_gen; s_vpg.frame = (u32)s_d3d.frame_count;
+        s_vpg.parity = (u32)s_d3d.vp_parity; s_vpg.slot = slot; s_vpg.vs_idx = vs_idx;
+        s_vpg.vp_gen = s_d3d.vp_gen; s_vpg.uses_c03 = uses_c03_now;
+        s_vpg.valid = (st->vp_cb_gen != 0);
+        s_vpg_writes++;
+    }
+    }   /* !vpg_hit */
 
     /* DES_CB_DEDUP commit: exact byte compare against the last slot written
      * this frame. Equal -> reuse that slot, no write-combined copy. */
@@ -5834,6 +5898,10 @@ static u32 s_srv_writes = 0, s_srv_skips = 0;   /* [GUEST-PROF] window */
 /* SRV dedup, per prepass (s_srv_pend_gen). s_srv_win_of[d] is the window draw d
  * binds in the execute pass: its own (_d) or an earlier identical draw's. */
 static u32 s_srv_win_of[MAX_DRAWS];
+/* Task 2a: per draw, the TEX_DEPTH units whose window slot was blanked in the
+ * prepass (they are part of the dedup key, so every draw with the same blank
+ * pattern shares one table). The execute pass skips its private copy for them. */
+static u32 s_srv_blank_bits[MAX_DRAWS];
 static u32 s_srv_pend_gen = 0;
 static int s_srv_spare_next = 0;
 static u32 s_srv_dedup_hits = 0, s_srv_dedup_draws = 0;
@@ -6157,6 +6225,7 @@ static void ds_convert(int i, int rt)
     cl->lpVtbl->OMSetRenderTargets(cl, 1, &rh, FALSE, NULL);
     D3D12_VIEWPORT vp = {0, 0, (float)r->w, (float)r->h, 0.0f, 1.0f};
     D3D12_RECT sc = {0, 0, (LONG)r->w, (LONG)r->h};
+    s_dl_vp_ok = 0;
     cl->lpVtbl->RSSetViewports(cl, 1, &vp);
     cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
     dl_reset();
@@ -7278,6 +7347,22 @@ static void render_frame(void)
             srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
+        /* Task 2a: TEX_DEPTH blank BEFORE dedup. A unit that samples the surface
+         * the draw writes as its depth target reads NULL (the same predicate the
+         * execute pass applies). Writing that NULL into the pending table puts it
+         * in the dedup key, so every draw with this blank pattern shares a table
+         * instead of taking a private copy in the execute pass. */
+        s_srv_blank_bits[_d] = 0;
+        if (tex_depth_on()) {
+            for (int _u = 0; _u < 16; _u++) {
+                if (!dr->tex[_u].set || (dr->tex[_u].fmt & 0x9F) != 0x90) continue;
+                const int _dsd = off_ds_find(dr->tex[_u].raw);
+                if (_dsd < 0 || off_ds_find(dr->zeta_off) != _dsd) continue;
+                s_srv_blank_bits[_d] |= 1u << _u;
+                srv_write(DRAW_SRV_BASE + _d * 16u + (u32)_u, NULL,
+                          DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            }
+        }
         s_srv_pend_on = 0;
         {
             const u32 hb = srv_pend_hash() & (SRV_DEDUP_N - 1u);
@@ -7394,6 +7479,7 @@ static void render_frame(void)
     /* Set viewport and scissor */
     D3D12_VIEWPORT viewport = {0, 0, (float)s_d3d.width, (float)s_d3d.height, 0.0f, 1.0f};
     D3D12_RECT scissor = {0, 0, (LONG)s_d3d.width, (LONG)s_d3d.height};
+    s_dl_vp_ok = 0;
     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &viewport);
     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &scissor);
 
@@ -7577,6 +7663,12 @@ static void render_frame(void)
             D3D12_CPU_DESCRIPTOR_HANDLE cur_dsv = dsv_handle;
             double _rec0 = perf_on() ? perf_now() : 0.0;
             int seen_small_vp = 0, captured = 0;
+            /* Task 2b: GPU virtual addresses of the fixed per-frame buffers, read
+             * once here instead of per draw (these resources are not replaced
+             * inside the draw loop). */
+            const u64 va_vp_cb   = s_d3d.vp_cb   ? s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)     : 0;
+            const u64 va_vp_fpcb = s_d3d.vp_fpcb ? s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb) : 0;
+            const u64 va_vp_ib   = s_d3d.vp_ib   ? s_d3d.vp_ib->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_ib)     : 0;
             for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
                 if (!dr->is_vp) continue;
@@ -7606,7 +7698,8 @@ static void render_frame(void)
                         const int _dsd = off_ds_find(dr->tex[_u].raw);
                         if (_dsd < 0) continue;
                         off_ds_transition(_dsd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                        if (off_ds_find(dr->zeta_off) == _dsd)
+                        if (off_ds_find(dr->zeta_off) == _dsd &&
+                            !(s_srv_blank_bits[d] & (1u << _u)))
                             srv_write(DRAW_SRV_BASE + srv_private_win(d) * 16 + _u, NULL,
                                       DXGI_FORMAT_R8G8B8A8_UNORM,
                                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
@@ -7676,6 +7769,7 @@ static void render_frame(void)
                     dl_reset();
                     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, dr->no_color ? 0 : nrt,
                                                                dr->no_color ? NULL : rh, FALSE, &cur_dsv);
+                    s_dl_vp_ok = 0;
                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &vp);
                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &sc);
                     if (wantz >= 0) {
@@ -7869,8 +7963,8 @@ static void render_frame(void)
                                     (int)_sb, (double)_sf);
                         }
                     }
-                    s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
-                    s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
+                    s_dl_vp_ok = 0;
+                    dl_set_viewport(&dvp, &dsc);
                 }
                 /* Per-draw textures: bind this draw's t0-t3 SRV window.
                  * Any sampled offscreen RT transitions to PSR first (never
@@ -7900,11 +7994,9 @@ static void render_frame(void)
                     }
                 }
                 /* Per-draw constants: this draw's vp_cb + FP texscale slots. */
-                dl_set_cb(0, s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
-                    + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_CB_STRIDE);
+                dl_set_cb(0, va_vp_cb + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_CB_STRIDE);
                 if (s_d3d.vp_fpcb)
-                    dl_set_cb(2, s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
-                        + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->fpcb_slot) * VP_FPCB_STRIDE);
+                    dl_set_cb(2, va_vp_fpcb + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->fpcb_slot) * VP_FPCB_STRIDE);
                 /* DRAWARGS=<N>: the arguments actually handed to the GPU, plus
                  * the target they are aimed at. A zero vertex count, or a start
                  * vertex past the buffer, rasterises nothing while every other
@@ -7953,8 +8045,7 @@ static void render_frame(void)
                         D3D12_INDEX_BUFFER_VIEW ibv;
                         if (want_ib == 2) ibv = ibv_arena;
                         else {
-                            ibv.BufferLocation = s_d3d.vp_ib->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_ib)
-                                               + (u64)s_d3d.vp_parity * VP_MAX_INDICES * 4;
+                            ibv.BufferLocation = va_vp_ib + (u64)s_d3d.vp_parity * VP_MAX_INDICES * 4;
                             ibv.SizeInBytes = VP_MAX_INDICES * 4;
                             ibv.Format = DXGI_FORMAT_R32_UINT;
                         }
@@ -7987,6 +8078,7 @@ static void render_frame(void)
                 s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_handle, FALSE, &dsv_handle);
                 D3D12_VIEWPORT vp = {0, 0, (float)s_d3d.width, (float)s_d3d.height, 0.0f, 1.0f};
                 D3D12_RECT sc = {0, 0, (LONG)s_d3d.width, (LONG)s_d3d.height};
+                s_dl_vp_ok = 0;
                 s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &vp);
                 s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &sc);
             }
@@ -8111,6 +8203,9 @@ static void render_frame(void)
             fprintf(stderr, "[CBDEDUP] vp_skip %.0f/frame fp_skip %.0f/frame on=%d%c",
                     (double)s_cbd_vp_skip / nfr, (double)s_cbd_fp_skip / nfr, cbd_enabled(), 10);
             s_cbd_vp_skip = s_cbd_fp_skip = 0;
+            fprintf(stderr, "[VPCBGEN] skip %.0f/frame direct-write %.0f/frame on=%d%c",
+                    (double)s_vpg_skips / nfr, (double)s_vpg_writes / nfr, vp_cb_gen_on(), 10);
+            s_vpg_skips = s_vpg_writes = 0;
             s_vtx_fills = s_vtx_fetch = s_vc_look = s_vc_hit = 0;
             fprintf(stderr, "[SHADDIAG] shadow zeta=0x%X depth-only binds %u, colour binds onto it %u, texture samples of it %u%c",
                     s_shd_zeta, s_shd_depth_binds, s_shd_col_binds, s_shd_samples, 10);
@@ -9609,6 +9704,11 @@ typedef struct {
     /* Raw-key strips (kind 3): the rsx_strip_run carried OUT of this chunk, so a
      * hit can continue the next chunk exactly as the expansion would have. */
     u32     run_open, run_seg, run_last0, run_last1, run_apex;
+    /* Task 3: staggered verification. stable counts the distinct frames a full
+     * check has passed; from 4 on, the sampled hash runs on 1 frame in 8. Reset
+     * to 0 by vc_store (the entry is rebuilt). chk_frame = last frame counted. */
+    u8      stable;
+    u32     chk_frame;
 } VCEntry;
 
 static VCEntry* s_vct;
@@ -9677,7 +9777,24 @@ static u64 vc_span_hash(const VCEntry* e)
     return h;
 }
 
-static int vc_check(VCEntry* e)
+/* DES_VCACHE_STAGGER: 1 on UWP by default, DES_VCACHE_STAGGER=0 turns it off. */
+static int vc_stagger_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("DES_VCACHE_STAGGER");
+#if defined(PS3RECOMP_UWP)
+        on = (e && e[0] == '0') ? 0 : 1;
+#else
+        on = (e && e[0] == '1') ? 1 : 0;
+#endif
+    }
+    return on;
+}
+
+/* skip_hash: the map-generation and attribute checks run as usual; only the
+ * 8-sample content hash is left out (staggered frames of a stable entry). */
+static int vc_check(VCEntry* e, int skip_hash)
 {
     if (e->n_attr != s_vf.nactive) return 0;
     /* The resolve is a pure function of (loc, off_base, stride, vmin, vmax) and
@@ -9697,7 +9814,7 @@ static int vc_check(VCEntry* e)
             return 0;
     }
     if (!same_map) e->map_gen = gen;   /* every attribute re-resolved to the stored address */
-    if (vc_span_hash(e) != e->sample_hash) return 0;
+    if (!skip_hash && vc_span_hash(e) != e->sample_hash) return 0;
     return 1;
 }
 
@@ -9801,7 +9918,12 @@ static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
         if (!vc_same_key(e, kind, st, ix, first, count)) continue;
         /* Tombstone (known mutable): no hash, no arena lookup. */
         if (e->dynamic) return NULL;
-        if (!vc_check(e)) {
+        /* Task 3: a stable entry (passed 4+ full checks) is content-verified on
+         * 1 frame in 8, staggered by slot index. The map-generation and
+         * attribute checks still run on every hit. */
+        const int stag = vc_stagger_on() && e->stable >= 4 &&
+                         (((u32)(e - s_vct) + s_vc_frame) & 7u) != 0;
+        if (!vc_check(e, stag)) {
             /* Guest bytes changed in place: dynamic/skinned. Keep the key as a
              * 0-byte tombstone so vc_store does not re-reserve arena space. */
             if (e->used) s_dvc_bytes -= e->bytes;
@@ -9809,6 +9931,10 @@ static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
             e->dynamic = 1;
             s_dvc_dyn++;
             return NULL;
+        }
+        if (!stag && e->chk_frame != s_vc_frame) {   /* a full check, once per frame */
+            e->chk_frame = s_vc_frame;
+            if (e->stable < 255) e->stable++;
         }
         e->hits++;
         e->last_frame = s_vc_frame;

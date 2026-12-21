@@ -287,12 +287,98 @@ static void test_map_gen(int negative) {
     drop_bump_mutant = 0;
 }
 
+/* ---------------- 4: staggered verification (Task 3) ----------------
+ * Model of vc_lookup's stagger. A stable entry (4+ full checks passed on
+ * distinct frames) runs the 8-sample content hash only when
+ * ((slot + frame) & 7) == 0. The map-generation / address check runs on every
+ * hit, as in vc_check. Checks:
+ *   - a static entry never turns dynamic (no false positive);
+ *   - a content edit on a stable entry is caught within 8 frames, never earlier;
+ *   - a DMA remap is caught on the frame it happens (the map check is not
+ *     staggered);
+ *   - negative control: a mutant that skips the map check on staggered frames
+ *     must detect the remap later than its frame, and the test must see that. */
+typedef struct {
+    int stable; u32 chk_frame;
+    u32 content, stored_content;     /* content version now / when stored */
+    u32 gen, ea;                     /* map generation and address when stored/checked */
+    int dyn;
+} SEnt;
+
+#define ST_SLOTS 8
+#define ST_FRAMES 4000
+#define ST_EDIT_FRAME 1500
+#define ST_REMAP_FRAME 2600
+/* returns the frame a dynamic verdict was reached on, per slot (0 = never) */
+static void stagger_run(int mutant, u32 detect_edit[ST_SLOTS], u32 detect_remap[ST_SLOTS],
+                        u32* false_dyn) {
+    SEnt e[ST_SLOTS];
+    memset(e, 0, sizeof e);
+    u32 map_gen = 1, map_val = 100;     /* the DMA mapping of this range */
+    for (int i = 0; i < ST_SLOTS; i++) {
+        e[i].content = e[i].stored_content = 1;
+        e[i].gen = map_gen; e[i].ea = map_val;
+        detect_edit[i] = detect_remap[i] = 0;
+    }
+    *false_dyn = 0;
+    for (u32 f = 1; f <= ST_FRAMES; f++) {
+        if (f == ST_EDIT_FRAME) e[3].content++;                 /* edit slot 3 in place */
+        if (f == ST_REMAP_FRAME) { map_val = 200; map_gen++; }   /* remap every address */
+        for (int s = 0; s < ST_SLOTS; s++) {
+            SEnt* x = &e[s];
+            if (x->dyn) continue;
+            const int stag = x->stable >= 4 && (((u32)s + f) & 7u) != 0;
+            int ok = 1;
+            /* address check: runs on every hit (the mutant skips it when staggered) */
+            if (!(mutant && stag)) {
+                if (x->gen != map_gen) { x->gen = map_gen; if (x->ea != map_val) ok = 0; }
+            }
+            /* content hash: only on full checks */
+            if (ok && !stag && x->content != x->stored_content) ok = 0;
+            if (!ok) {
+                x->dyn = 1;
+                if (s == 3 && f >= ST_EDIT_FRAME && f < ST_REMAP_FRAME && detect_edit[s] == 0) detect_edit[s] = f;
+                if (f >= ST_REMAP_FRAME && detect_remap[s] == 0) detect_remap[s] = f;
+                if (f < ST_EDIT_FRAME && s == 3) (*false_dyn)++;
+                if (f < ST_REMAP_FRAME && s != 3) (*false_dyn)++;
+                continue;
+            }
+            if (!stag && x->chk_frame != f) { x->chk_frame = f; if (x->stable < 255) x->stable++; }
+        }
+    }
+    /* slot 3 is removed by its edit; the remap then takes out the rest. Any
+     * remaining entry that was dynamic before its event is a false positive. */
+}
+
+static void test_stagger(void) {
+    u32 edit[ST_SLOTS], remap[ST_SLOTS], fd;
+    stagger_run(0, edit, remap, &fd);
+    CHECK(fd == 0, "stagger: %u static entries turned dynamic before any change", fd);
+    CHECK(edit[3] >= ST_EDIT_FRAME && edit[3] <= ST_EDIT_FRAME + 7,
+          "stagger: content edit caught at frame %u (bound %u..%u)", edit[3],
+          ST_EDIT_FRAME, ST_EDIT_FRAME + 7);
+    for (int i = 0; i < ST_SLOTS; i++) if (i != 3)   /* slot 3 is already tombstoned by its edit */
+        CHECK(remap[i] == ST_REMAP_FRAME, "stagger: slot %d remap caught at frame %u, not %u", i, remap[i], ST_REMAP_FRAME);
+    printf("stagger: content edit caught %u frame(s) after the edit (bound 7); remap caught on its frame\n",
+           edit[3] - ST_EDIT_FRAME);
+
+    /* negative control: skipping the address check on staggered frames delays the
+     * remap verdict. The test requires the mutant to be caught (its verdict is
+     * late), which proves the same-frame assertion above is load-bearing. */
+    u32 edit2[ST_SLOTS], remap2[ST_SLOTS], fd2;
+    stagger_run(1, edit2, remap2, &fd2);
+    u32 late = 0;
+    for (int i = 0; i < ST_SLOTS; i++) if (i != 3 && remap2[i] > ST_REMAP_FRAME) late++;
+    CHECK(late > 0, "negative control: skipping the address check was not caught (no late remap verdict)");
+}
+
 int main(void) {
     test_key_sensitivity();
     test_replay();
     test_cap_independent();
     test_map_gen(0);
     test_map_gen(1);
+    test_stagger();
     printf("vcache_raw_harness: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

@@ -13,7 +13,8 @@
 #include "vp_index.h"
 
 static int fails = 0, checks = 0;
-#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (fails < 20) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr);} } } while (0)
+static int quiet = 0;
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (!quiet && fails < 20) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr);} } } while (0)
 static uint32_t rng = 12345u;
 static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 
@@ -208,6 +209,53 @@ static void srv_frame(void) {
               "cache != heap at slot %d", s);
 }
 
+/* Task 2a model: TEX_DEPTH blanks are applied in the PREPASS, before the dedup
+ * key is formed (the backend's s_srv_blank_bits). The execute pass takes no
+ * private copy for a prepass-blanked unit. mutant_keyless: the blank is written
+ * after the key (the old placement) while the execute pass still skips the copy,
+ * so a shared window loses its blank -- the content check must catch it. */
+static int mutant_keyless = 0;
+static int blank_bits[MAXD];
+static void srv_frame_blankkey(void) {
+    pend_gen++; spare_next = 0; bound = ~0u;
+    int nd = 4 + (int)(rnd() % (MAXD - 4));
+    int priv_before = privs;
+    for (uint32_t d = 0; d < (uint32_t)nd; d++) {
+        win_of[d] = d; blank_bits[d] = 0;
+        isvp[d] = (rnd() % 5) != 0;
+        if (!isvp[d]) continue;
+        pend_base = d * 16; pend_on = 1;
+        const int pi = (int)(rnd() % POOLN);          /* most draws reuse a pooled table */
+        for (int k = 0; k < 16; k++) pend[k] = pool[pi][k];
+        /* TEX_DEPTH predicate: some bound units sample the draw's own depth target */
+        for (int k = 0; k < 16; k++)
+            if (pend[k].res != 0 && rnd() % 4 == 0) blank_bits[d] |= 1 << k;
+        if (!mutant_keyless)
+            for (int k = 0; k < 16; k++)
+                if (blank_bits[d] & (1 << k)) { Cell n = (Cell){0, 0x1Cu, 0, 0, 1}; hw(d * 16 + k, n); }
+        pend_on = 0;
+        uint32_t hb = phash() & 63u;
+        if (dd[hb].gen == pend_gen && pend_eq_win(dd[hb].owner)) { win_of[d] = dd[hb].owner; hits++; }
+        else { pend_flush(d); dd[hb].gen = pend_gen; dd[hb].owner = d; }
+        for (int k = 0; k < 16; k++) want[d][k] = pend[k];
+        if (mutant_keyless)   /* blank after the key: shared windows never see it */
+            for (int k = 0; k < 16; k++)
+                if (blank_bits[d] & (1 << k)) { Cell n = (Cell){0, 0x1Cu, 0, 0, 1}; want[d][k] = n; }
+    }
+    /* execute: no private copy for a prepass-blanked unit (no privatization here) */
+    for (uint32_t d = 0; d < (uint32_t)nd; d++) {
+        if (!isvp[d]) continue;
+        uint32_t w = win_of[d];
+        for (int k = 0; k < 16; k++) {
+            Cell h = heap_[w * 16 + k];
+            CHECK(h.valid && h.res == want[d][k].res && h.fmt == want[d][k].fmt && h.map == want[d][k].map && h.cube == want[d][k].cube,
+                  "blankkey draw %u unit %d: window %u content differs from intended", d, k, w);
+        }
+    }
+    /* no private copy was needed for any draw of this frame */
+    CHECK(privs == priv_before, "blankkey frame made %d private copies", privs - priv_before);
+}
+
 int main(void) {
     /* texture index vs linear scan, with mutations and key collisions */
     for (int it = 0; it < 200000; it++) {
@@ -232,5 +280,25 @@ int main(void) {
     pool_init();
     for (int f = 0; f < 3000; f++) srv_frame();
     printf("checks %d, failures %d, shared draws %d, private blanks %d\n", checks, fails, hits, privs);
+    /* Task 2a: blank-in-key dedup. Every frame must be correct and make zero
+     * private copies; the negative control (blank outside the key) must fail. */
+    {
+        int f0 = fails, h0 = hits;
+        pool_init();
+        mutant_keyless = 0;
+        for (int f = 0; f < 3000; f++) srv_frame_blankkey();
+        CHECK(hits > h0, "blank-key dedup shared nothing");
+        printf("blank-key: checks %d, failures %d (+%d), shared %d\n", checks, fails, fails - f0, hits - h0);
+        int f1 = fails;
+        quiet = 1;                      /* the control's failures are expected: not printed */
+        mutant_keyless = 1;
+        for (int f = 0; f < 3000; f++) srv_frame_blankkey();
+        mutant_keyless = 0;
+        quiet = 0;
+        int caught = fails - f1;
+        fails = f1;                     /* do not count the expected failures */
+        printf("negative control (blank outside key): %d content failures caught\n", caught);
+        CHECK(caught > 0, "negative control: keyless blank was not caught");
+    }
     return fails ? 1 : 0;
 }
