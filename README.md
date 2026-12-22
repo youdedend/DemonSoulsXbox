@@ -33,16 +33,16 @@
 
 | Subsystem | Implementation & Status |
 |---|---|
-| **Graphics (RSX → D3D12)** | Native Direct3D 12 backend (`rsx_d3d12_backend`), NV40 vertex/fragment shader decompilation to HLSL/DXBC, asynchronous PSO compilation (`DES_ASYNC_PSO`), 2048px PCF shadows, anisotropic filtering (up to 16×), GPU vertex-cache arena (`DES_VCACHE`), SRV descriptor deduplication, and VP constant-bank generation reuse. |
+| **Graphics (RSX → D3D12)** | Native Direct3D 12 backend (`rsx_d3d12_backend`), NV40 vertex/fragment shader decompilation to HLSL/DXBC, asynchronous PSO compilation (`DES_ASYNC_PSO`), **multi-core pipelined Render Thread (`DES_RENDER_THREAD`)**, 2048px PCF shadows, anisotropic filtering (up to 16×), **internal resolution scaling (`720p` / `1080p` / `1440p` / `4K`)**, GPU vertex-cache arena (`DES_VCACHE`), per-bank SRV descriptor deduplication, and VP constant-bank generation reuse. |
+| **HD Texture Packs** | Built-in **DDS Texture Replacement (`DES_TEXPACK`)** supporting `BC1`/`BC2`/`BC3`/`BC7` (DX10) & `RGBA8`/`BGRA8` packs from `LocalState\textures\<hash16>.dds` with configurable VRAM budget (`DES_TEXPACK_MB`, default `1024 MB`), optional `DES_TEXDUMP=1` dumper, and zero overhead when the folder is empty. |
 | **Audio (CellAudio → XAudio2)** | Native XAudio2 2.9 backend + `SPU_FAST_AUDIO_FLOAT` / MXCSR fast-path for `synth2` SPU audio mixing — real-time 187.5 blocks/s with zero underruns and zero looping artifacts. |
 | **Frame Pacing** | Original **30 FPS** pacing or experimental adaptive **60 FPS** (`DES_60FPS=1`) with guest-flip-driven timestep smoothing (`1.00×` real-time speed). |
-| **Xbox Launcher UI** | Built-in controller-driven UWP shell with automatic USB / `LocalState` game discovery, live `des.ini` settings editor, and optional FPS / performance HUD. |
+| **Xbox Launcher UI** | Built-in controller-driven UWP shell with automatic USB / `LocalState` game discovery, live `des.ini` settings editor (10 rows including Resolution & HD Texture Packs), and optional FPS / performance HUD. |
 | **Memory Footprint** | Runs comfortably within Xbox Series S Dev Mode's **5 GiB** Game Mode budget (~2.4 GiB peak commit). |
 
 ### Active Roadmap
-- **CPU Optimization & Multi-Core RSX/D3D12 Pipeline:** Offloading `render_frame` and parallel D3D12 command-list recording across Zen 2 cores to push dense areas (6,500+ draws/frame) to locked 60+ FPS.
-- **Internal Resolution Scaling:** Wiring `DES_RES` (`1080p` / `1440p` / `4K`) into the D3D12 offscreen render targets.
-- **High-Resolution Texture Packs:** Hash-based DDS (`BC7`/`BC3`) texture replacement within the 5 GiB memory budget.
+- **SPU / PPU Speedups:** Profiling and accelerating `SpursTaskCommandDispatcher` and `HighGraphics` on Zen 2 (`x86-64-v3`) to push dense areas (6,500+ draws/frame) to higher sustained frame rates.
+- **Brightness / Gamma Pass:** Dedicated post-process display pass for `DES_GAMMA`.
 
 ---
 
@@ -64,6 +64,8 @@ Copy your decrypted *Demon's Souls* (`BLUS30443`) dump (`PS3_GAME/USRDIR/...`) t
 - An external **USB drive** (NTFS formatted with proper Xbox read permissions), **or**
 - The app's `LocalState` folder via **Device Portal → File Explorer → LocalAppData → DemonSoulsXbox → LocalState**.
 
+*(Optional)* To use an **HD Texture Pack**, place `<16-hex-hash>.dds` files (`BC1`/`BC2`/`BC3`/`BC7`/`RGBA8`) inside `LocalState\textures\` and ensure **HD Texture Packs** is enabled in **Options → Game Settings**.
+
 Launch **Demon's Souls** from Dev Home, select your game folder in the built-in launcher, and play.
 
 ---
@@ -75,12 +77,15 @@ Settings can be configured directly from the in-app **Options → Game Settings*
 | Key | Values | Default | Description |
 |---|---|---|---|
 | `DES_60FPS` | `0` / `1` | `0` | `0` = Original 30 FPS pacing, `1` = Experimental adaptive 60 FPS. |
+| `DES_RES` | `auto`, `720p`, `1080p`, `1440p`, `4k` | `auto` | Internal D3D12 render-target resolution (`1.0×` / `1.5×` / `2.0×` / `3.0×`). |
 | `TEX_DEPTH` | `1` / `0` | `1` | `1` = 2048px PCF shadow map, `0` = Shadows off (faster). |
 | `DES_VSYNC` | `1` / `0` | `1` | Wait for display VSync before presenting. |
 | `DES_ANISO` | `auto`, `1`, `4`, `8`, `16` | `auto` | Anisotropic texture filtering quality. |
 | `DES_HUD` | `0` / `1` / `2` | `2` | `0` = Off, `1` = FPS Only, `2` = Full Debug HUD. |
 | `PS3_NO_SAIL` | `1` / `0` | `1` | `1` = Skip FMV cutscenes, `0` = Enable cutscenes. |
-| `DES_RES` | `auto`, `720p`, `1080p`, `1440p`, `4k` | `auto` | Stored target resolution *(D3D12 internal scaling coming soon)*. |
+| `DES_TEXPACK` | `1` / `0` | `1` | Enable custom DDS HD texture packs from `LocalState\textures\`. |
+| `DES_TEXPACK_MB` | `512`, `1024`, `1536`, `2048` | `1024` | VRAM budget cap for HD texture packs (keep ≤ 1024 MB on Series S). |
+| `DES_RENDER_THREAD` | `1` / `0` | `1` | Run D3D12 `render_frame` on a dedicated second CPU core. |
 
 ---
 
