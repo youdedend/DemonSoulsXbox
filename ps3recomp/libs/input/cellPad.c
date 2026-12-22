@@ -2545,6 +2545,25 @@ int ps3_host_pad_debug(int* rx, int* ry, int* polls, int* mdx, int* mdy)
     return s_host_state[0].connected ? (s_dbg_kb ? 2 : 1) : 0;
 }
 
+/* Per-flip mod-menu tick (project/ds_modmenu.cpp dsmod_step_here). NULL while the menu is off. Project sets it, so
+ * this file never links project code. */
+void (*volatile g_ps3_modmenu_tick)(void);
+/* Arms the menu from DES_MODMENU. Project registers it at static init; cellPadInit calls it once, which is after
+ * des.ini has been applied. */
+void (*g_ps3_modmenu_arm)(void);
+static u32 s_modmenu_tick_flip;
+static int s_modmenu_tick_seen;
+/* The tick runs once per guest flip (cellGcm_flip_request_count), however often the game polls the pad. */
+static void pad_modmenu_tick_once(void)
+{
+    const u32 f = cellGcm_flip_request_count();
+    if (s_modmenu_tick_seen && f == s_modmenu_tick_flip) return;
+    s_modmenu_tick_seen = 1;
+    s_modmenu_tick_flip = f;
+    void (*t)(void) = g_ps3_modmenu_tick;
+    if (t) t();
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
@@ -2552,6 +2571,7 @@ int ps3_host_pad_debug(int* rx, int* ry, int* polls, int* mdx, int* mdy)
 s32 cellPadInit(u32 max_connect)
 {
     printf("[cellPad] Init(max_connect=%u)\n", max_connect);
+    if (g_ps3_modmenu_arm) g_ps3_modmenu_arm();   /* DES_MODMENU, read now that des.ini is applied (no-op when off) */
     /* Startup-stall audit (ps3recomp #405: ~40 s black start from SDL gamepad
      * init under InitOnceExecuteOnce -- that path does not exist here: Windows
      * incl. UWP takes the XInput backend, xinputuap linked, no DLL load, no
@@ -3094,7 +3114,10 @@ skip_inject: ;
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
     }
     /* the mod menu (DES_MODMENU=1): chord, masking while open; one load when it is off */
-    if (port_no == 0 && __builtin_expect(g_ps3_modmenu_allow, 0)) pad_modmenu_apply(data, setting);
+    if (port_no == 0 && __builtin_expect(g_ps3_modmenu_allow, 0)) {
+        pad_modmenu_apply(data, setting);
+        pad_modmenu_tick_once();
+    }
     }  /* end connected block */
 
 emit:

@@ -66,6 +66,18 @@ static inline int rsx_res_scale_named(const char* e, float* out)
     return 0;
 }
 
+/* The internal scale as the environment says it now: DES_RES (a named resolution) first, else DES_RES_SCALE, else
+ * LD_RES_SCALE. Reads the environment on every call (no latch), so a value set after startup, such as one from
+ * des.ini, is what a late reader sees. Always >= 1.0. */
+static inline float rsx_res_scale_from_env(void)
+{
+    float named = 0.0f;
+    if (rsx_res_scale_named(getenv("DES_RES"), &named)) return named;
+    const char* e = getenv("DES_RES_SCALE");
+    if (!e || !*e) e = getenv("LD_RES_SCALE");
+    return rsx_res_scale_parse(e);
+}
+
 /* Guest viewport/scissor rect (x, y, w, h in guest pixels) -> the rect in a scaled target of
  * host_w x host_h that was allocated for a guest_w x guest_h surface. Proportional to host/guest,
  * each edge clamped to the host target. The scissor of a scaled draw is this same rect. */

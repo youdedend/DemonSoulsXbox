@@ -4694,8 +4694,13 @@ static u8* s_texpack_buf;            /* scratch: one DDS file at a time, grown o
 static size_t s_texpack_buf_cap;
 #define TEXPACK_MAX_FILE (128u * 1024u * 1024u)
 
+static int s_texpack_ready;          /* texpack_init has run for this game launch (see rsx_d3d12_on_game_launch) */
+
 static void texpack_init(void)
 {
+    /* Re-runnable: the index is rebuilt from the folder, so a second run (after des.ini) never duplicates entries. */
+    s_texpack_ix.n = 0;
+    s_texpack_ready = 1;
     const char* on = getenv("DES_TEXPACK");
     const char* d  = getenv("DES_TEXPACK_DIR");
     const char* td = getenv("DES_TEXDUMP");
@@ -4721,9 +4726,15 @@ static void texpack_init(void)
         rsx_texpack_index_sort(&s_texpack_ix);
         s_texpack_count = s_texpack_ix.n;
     }
-    printf("[TEXPACK] indexed=%u dir=%s cap=%.0f MB dump=%d\n", s_texpack_count,
-           s_texpack_dir[0] ? s_texpack_dir : "(none)",
+    printf("[TEXPACK] dir=%s files=%u cap=%.0f MB dump=%d\n",
+           s_texpack_dir[0] ? s_texpack_dir : "(none)", s_texpack_count,
            (double)s_texpack_cap / 1048576.0, s_texdump_on);
+}
+
+/* Lazy first use (a bind before rsx_d3d12_on_game_launch): index the folder once, after des.ini if it is set. */
+static void texpack_ensure(void)
+{
+    if (!s_texpack_ready) texpack_init();
 }
 
 /* Read one whole file into the scratch buffer. Returns 1 and sets out and outlen, or 0. */
@@ -4807,6 +4818,7 @@ static int texpack_resolve(VPTexSlot* t, u32 off, u32 w, u32 h, u32 fmt, int cub
                            const rsx_tex_layout* tl, u32 nb, rsx_dds_info* tpi)
 {
     extern uint8_t* vm_base;
+    texpack_ensure();
     if (t->tpbytes) { s_texpack_bytes -= t->tpbytes; t->tpbytes = 0; }
     if (cube || !s_d3d.device) return 0;
     const u8* src = vm_base + off;
@@ -9439,7 +9451,7 @@ static int d3d12_init(void* ud, u32 width, u32 height)
 {
     (void)ud;
     printf("[D3D12] Backend init(%ux%u)\n", width, height);
-    texpack_init();   /* HD texture packs: index DES_TEXPACK_DIR once (no-op when empty) */
+    /* No env reads here: DES_RES / DES_TEXPACK* come from des.ini, which loads after this (rsx_d3d12_on_game_launch). */
     return 0;
 }
 
@@ -12402,24 +12414,29 @@ void rsx_d3d12_backend_ui_handles(void** device, void** cmd_queue, void** swap_c
  * once. Applied to offscreen colour and depth targets that pass the rules in rsx_res_scale.h:
  * off_rt_get / off_ds_get allocate them at host size, the draw viewport and scissor scale with
  * them, and the display surfaces are never scaled. At 1.0 nothing changes. */
+static int   s_res_scale_latched;    /* 0 until the first d3d12_res_scale() after a game launch */
+static float s_res_scale = 1.0f;
+
 float d3d12_res_scale(void)
 {
-    static float s = 0.0f;
-    if (s == 0.0f) {
-        /* The Resolution row (DES_RES) wins when it names a resolution. Otherwise the dev knobs:
-         * DES_RES_SCALE, then LD_RES_SCALE. Unset / auto -> 1.0x. */
-        float named = 0.0f;
-        if (rsx_res_scale_named(getenv("DES_RES"), &named)) {
-            s = named;
-            printf("[D3D12] internal resolution scale: %.2fx (DES_RES)\n", s);
-        } else {
-            const char* e = getenv("DES_RES_SCALE");
-            if (!e || !*e) e = getenv("LD_RES_SCALE");
-            s = rsx_res_scale_parse(e);
-            printf("[D3D12] internal resolution scale: %.2fx\n", s);
-        }
+    if (!s_res_scale_latched) {
+        /* DES_RES (named) wins, then DES_RES_SCALE, then LD_RES_SCALE; unset / auto -> 1.0x. Read on the first
+         * use, after des.ini (see rsx_res_scale_from_env in rsx_res_scale.h). */
+        s_res_scale = rsx_res_scale_from_env();
+        s_res_scale_latched = 1;
+        printf("[D3D12] internal resolution scale: %.2fx\n", s_res_scale);
     }
-    return s;
+    return s_res_scale;
+}
+
+/* Called once, right after des.ini has been applied: re-resolves DES_RES / DES_RES_SCALE / LD_RES_SCALE and the
+ * DES_TEXPACK* knobs from the now-final environment. Safe to call before the backend exists. */
+void rsx_d3d12_on_game_launch(void)
+{
+    s_res_scale_latched = 0;
+    (void)d3d12_res_scale();
+    s_texpack_ready = 0;
+    texpack_init();
 }
 
 /* Host size of a guest offscreen target at the current scale (see rsx_res_scale.h). */
@@ -12448,7 +12465,6 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d.core_window = core_window; /* preserve the shell's owned hand-off */
 #endif
     D3D_LOG("[D3D12] rsx_d3d12_backend_init: %ux%u\n", width, height);
-    (void)d3d12_res_scale();
     s_d3d.width = width;
     s_d3d.height = height;
     s_d3d.clear_color[0] = 0.0f;

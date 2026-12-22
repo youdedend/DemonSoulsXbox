@@ -31,6 +31,9 @@ FILE* uwp_fopen(const char* path, const char* mode);
 /* FromApp open for all paths; preserves POSIX creation and binary flags. */
 int uwp_open(const char* path, int flags, int mode);
 
+/* Quiet regular-file existence probe (no log on a miss); 1 = exists and opens for reading. */
+int uwp_probe_file(const char* path);
+
 /* POSIX pauses and environment over the UCRT (xbox/uwp_fs.c). The runtime's
  * POSIX-branch call sites spell these; the UCRT has only Sleep / _putenv_s. */
 int usleep(unsigned int usec);

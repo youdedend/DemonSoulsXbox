@@ -471,6 +471,20 @@ int uwp_open(const char* path, int flags, int mode)
     return result;
 }
 
+/* Quiet existence probe for a regular file (the mods override check). Same route as uwp_open, but a miss is not
+ * logged: the override asks for many paths that do not exist, and those misses are expected. Returns 1 when the
+ * file opens for reading (a directory does not open without backup semantics), else 0. */
+int uwp_probe_file(const char* path)
+{
+    WCHAR wide[4096];
+    if (!path || !MultiByteToWideChar(CP_ACP, 0, path, -1, wide, 4096)) return 0;
+    HANDLE h = CreateFile2FromAppW(wide, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    CloseHandle(h);
+    return 1;
+}
+
 /* --------------------------------------------------------------- POSIX time */
 
 /*

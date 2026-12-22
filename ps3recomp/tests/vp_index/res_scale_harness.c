@@ -12,6 +12,9 @@
 #include <math.h>
 #include "rsx_res_scale.h"
 #include <stdlib.h>
+#ifndef _WIN32
+int setenv(const char* name, const char* value, int overwrite);   /* POSIX; the host build is c11 */
+#endif
 
 static int checks = 0, fails = 0;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -128,6 +131,43 @@ int main(void)
     for (size_t k = 0; k < 4; k++) {
         int r = rsx_res_scale_target(1280, 720, 1, scl[k], &ow, &oh);
         CHECK(r == 0 && ow == 1280 && oh == 720);
+    }
+
+    /* Late environment (des.ini is applied after the backend init): the resolver reads the value as it is now,
+     * never a value latched earlier. Uses the real getenv, with _putenv_s-equivalent setenv on the host. */
+    {
+#ifdef _WIN32
+        _putenv_s("DES_RES", "1080p");
+        _putenv_s("DES_RES_SCALE", "");
+        _putenv_s("LD_RES_SCALE", "");
+#else
+        setenv("DES_RES", "1080p", 1); setenv("DES_RES_SCALE", "", 1); setenv("LD_RES_SCALE", "", 1);
+#endif
+        CHECK(rsx_res_scale_from_env() == 1.5f);                 /* DES_RES names 1080p */
+#ifdef _WIN32
+        _putenv_s("DES_RES", "4k");
+#else
+        setenv("DES_RES", "4k", 1);
+#endif
+        CHECK(rsx_res_scale_from_env() == 3.0f);                 /* a later write is seen, no latch */
+#ifdef _WIN32
+        _putenv_s("DES_RES", "auto"); _putenv_s("DES_RES_SCALE", "2.0");
+#else
+        setenv("DES_RES", "auto", 1); setenv("DES_RES_SCALE", "2.0", 1);
+#endif
+        CHECK(rsx_res_scale_from_env() == 2.0f);                 /* auto falls through to DES_RES_SCALE */
+#ifdef _WIN32
+        _putenv_s("DES_RES", ""); _putenv_s("DES_RES_SCALE", ""); _putenv_s("LD_RES_SCALE", "1.5");
+#else
+        setenv("DES_RES", "", 1); setenv("DES_RES_SCALE", "", 1); setenv("LD_RES_SCALE", "1.5", 1);
+#endif
+        CHECK(rsx_res_scale_from_env() == 1.5f);                 /* LD_RES_SCALE fallback */
+#ifdef _WIN32
+        _putenv_s("LD_RES_SCALE", "");
+#else
+        setenv("LD_RES_SCALE", "", 1);
+#endif
+        CHECK(rsx_res_scale_from_env() == 1.0f);                 /* nothing set: 1.0x (bit-identical) */
     }
 
     printf("res_scale_harness: %d checks, %d failures\n", checks, fails);

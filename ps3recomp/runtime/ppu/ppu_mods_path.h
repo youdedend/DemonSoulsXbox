@@ -74,4 +74,21 @@ static int mods_resolve(const char* root, const char* guest,
     return 1;
 }
 
+/* Returns 1 when <root> holds at least one override file (checked by the caller, which can cache it). */
+typedef int (*mods_has_files_fn)(const char* root, void* ud);
+
+/* Demon's Souls copies the parts/<name>.partsbnd.dcx files into /dev_hdd1/cache/<md5> and reads those copies, which would bypass the
+ * USRDIR override. While DES_MODS_DIR is set and holds files, a read-only open or stat of a cache copy must fail with
+ * ENOENT, so the game rebuilds from the USRDIR file that the override then serves. Returns 1 when the caller must
+ * refuse. Unset, empty or file-less roots return 0 and the cache is untouched. The original game files are never
+ * modified or deleted. */
+static int mods_cache_refused(const char* root, const char* guest,
+                              mods_has_files_fn has_files, void* ud)
+{
+    static const char cache[] = "/dev_hdd1/cache/";
+    if (!root || !*root || !guest || !has_files) return 0;
+    if (strncmp(guest, cache, sizeof cache - 1) != 0) return 0;
+    return has_files(root, ud) ? 1 : 0;
+}
+
 #endif /* PS3RECOMP_PPU_MODS_PATH_H */

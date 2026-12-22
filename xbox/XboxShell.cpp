@@ -1971,6 +1971,7 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
 
     g_runtimeLogReady.store(true);
     apply_ini(F + "\\des.ini");
+    rsx_d3d12_on_game_launch();   /* DES_RES / DES_TEXPACK* now see the des.ini values */
     /* The runtime's default 64-KiB stdio buffers would hide the latest guest
      * lines from Device Portal until its timer fires. These shared log handles
      * are unbuffered; preserve that contract when ppu_run() initializes stdio. */

@@ -71,6 +71,8 @@ extern "C" int des_screen_picture(int*, int*) { return 0; }
 
 extern "C" {
 extern volatile int g_ps3_modmenu_allow;
+extern void (*volatile g_ps3_modmenu_tick)(void);   /* cellPad.c: the per-flip tick (dsmod_step_here) */
+extern void (*g_ps3_modmenu_arm)(void);             /* cellPad.c: called from cellPadInit */
 int ps3_savedata_busy(void);        /* cellSaveData.c: saves in flight */
 unsigned ps3_savedata_seq(void);    /* cellSaveData.c: saves started so far */
 extern volatile int g_ps3_modmenu_open;
@@ -752,7 +754,27 @@ extern "C" void dsmod_step(ppu_context* ctx)
 
 extern "C" void dsmod_step_here(void)
 {
-    if (__builtin_expect(g_state == 0, 1)) return;
+    if (__builtin_expect(g_state == 0, 1)) {
+        /* init refused (boss rush, co-op, not the US disc): stop the per-flip call so the pad path is one load again */
+        if (g_ps3_modmenu_allow) { g_ps3_modmenu_allow = 0; g_ps3_modmenu_tick = nullptr; }
+        return;
+    }
     ppu_context* ctx = g_active_ctx;
     if (ctx) dsmod_step(ctx);
 }
+
+/* Arms the menu at guest start (cellPad.c calls this from cellPadInit, after des.ini). DES_MODMENU unset or 0:
+ * nothing is set, so the pad path, the tick and the overlay stay at zero work. Idempotent. */
+extern "C" void dsmod_arm(void)
+{
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (!env_on("DES_MODMENU")) return;
+    g_ps3_modmenu_tick = &dsmod_step_here;
+    g_ps3_modmenu_allow = 1;
+    fprintf(stderr, "[modmenu] active (SELECT + L3)\n");
+}
+
+/* Registers the arm hook with cellPad.c at static init. The environment is only read in dsmod_arm. */
+static const bool s_dsmod_arm_registered = (g_ps3_modmenu_arm = &dsmod_arm, true);

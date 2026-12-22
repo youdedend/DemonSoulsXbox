@@ -299,14 +299,64 @@ static int mods_is_file(const char* p, void*)
 {
 #if defined(PS3RECOMP_UWP)
     /* The AppContainer blocks CRT stat on USB paths; uwp_open (CreateFile2FromAppW) reaches them. */
-    int fd = uwp_open(p, O_RDONLY | O_BINARY, 0);
-    if (fd < 0) return 0;
-    close(fd);
-    return 1;
+    return uwp_probe_file(p);   /* quiet: a miss is expected and is not logged */
 #else
     fs_stat64_t st;
     return FS_STAT64(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
 #endif
+}
+
+/* DES_MODS_DIR holds at least one file: the root or one level below it. Scanned once, bounded, and cached. */
+static int mods_root_has_files(const char* root, void*)
+{
+    static std::atomic<int> s_has{-1};
+    int known = s_has.load();
+    if (known >= 0) return known;
+    int found = 0;
+    DIR* d = opendir(root);
+    unsigned seen = 0;
+    char child[1100], sub[1100];
+    while (d && !found && seen++ < 512) {
+        struct dirent* e = readdir(d);
+        if (!e) break;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(child, sizeof child, "%s/%s", root, e->d_name);
+        if (mods_is_file(child, nullptr)) { found = 1; break; }
+        DIR* sd = opendir(child);
+        unsigned n2 = 0;
+        while (sd && !found && n2++ < 512) {
+            struct dirent* f = readdir(sd);
+            if (!f) break;
+            if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..")) continue;
+            snprintf(sub, sizeof sub, "%s/%s", child, f->d_name);
+            if (mods_is_file(sub, nullptr)) found = 1;
+        }
+        if (sd) closedir(sd);
+    }
+    if (d) closedir(d);
+    s_has.store(found);
+    return found;
+}
+
+static unsigned s_mods_cache_refused;
+
+static void mods_probe(void)
+{
+    s_mods_probed = 1;
+    const char* e = getenv("DES_MODS_DIR");
+    if (e && *e) s_mods_root = e;
+}
+
+/* 1 when a read-only open/stat of a /dev_hdd1/cache copy must fail with ENOENT (see ppu_mods_path.h). */
+static inline int mods_cache_block(const char* gpath)
+{
+    if (!s_mods_probed) mods_probe();
+    if (!s_mods_root) return 0;                       /* DES_MODS_DIR unset: one branch, nothing else */
+    if (!mods_cache_refused(s_mods_root, gpath, mods_root_has_files, nullptr)) return 0;
+    s_mods_cache_refused++;
+    if (s_mods_cache_refused <= 4)
+        fprintf(stderr, "[MODS] cache copy refused (rebuilds from USRDIR): %s\n", gpath);
+    return 1;
 }
 
 static void mods_apply_slow(char* hpath, size_t cap, const char* gpath)
@@ -324,11 +374,7 @@ static void mods_apply_slow(char* hpath, size_t cap, const char* gpath)
 
 static inline void mods_apply(char* hpath, size_t cap, const char* gpath)
 {
-    if (!s_mods_probed) {
-        s_mods_probed = 1;
-        const char* e = getenv("DES_MODS_DIR");
-        if (e && *e) s_mods_root = e;
-    }
+    if (!s_mods_probed) mods_probe();
     if (!s_mods_root) return;
     mods_apply_slow(hpath, cap, gpath);
 }
@@ -341,8 +387,10 @@ static void cellFsOpen(ppu_context* ctx)
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
     /* Read-only opens only: a write, create or truncate never goes to the mods folder. */
-    if ((flags & 0x3) == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC)))
+    if ((flags & 0x3) == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC))) {
+        if (mods_cache_block(gpath)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
         mods_apply(hpath, sizeof hpath, gpath);
+    }
 
     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
      * file and that is opened in its place. */
@@ -437,8 +485,14 @@ static void cellFsSdataOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    uint32_t sflags = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
+    /* Read-only only, as cellFsOpen: the mods override and the cache refusal apply here too. */
+    if ((sflags & 0x3) == CELL_FS_O_RDONLY && !(sflags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC))) {
+        if (mods_cache_block(gpath)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
+        mods_apply(hpath, sizeof hpath, gpath);
+    }
 
     /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
      * into a cache file and that is opened in its place. This used to be a
@@ -808,6 +862,7 @@ static void cellFsStat(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
     host_path(hpath, sizeof hpath, gpath);
+    if (mods_cache_block(gpath)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
     mods_apply(hpath, sizeof hpath, gpath);   /* stat is read-only: the mods override applies */
     fs_stat64_t st;
     if (FS_STAT64(hpath, &st) != 0) {

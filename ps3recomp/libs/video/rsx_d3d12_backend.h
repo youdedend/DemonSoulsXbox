@@ -43,6 +43,10 @@ void rsx_d3d12_backend_set_log_callback(void (*cb)(const char*));
  * Returns 0 on success, -1 on failure. */
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title);
 
+/* Call once after des.ini has been applied and before the guest runs. Re-reads DES_RES, DES_RES_SCALE, LD_RES_SCALE,
+ * DES_TEXPACK, DES_TEXPACK_DIR and DES_TEXPACK_MB (the backend init runs before des.ini, so it must not latch them). */
+void rsx_d3d12_on_game_launch(void);
+
 /* UWP only: hand the backend the CoreWindow (as IUnknown*) the swap chain
  * should bind to with CreateSwapChainForCoreWindow. The IFrameworkView shell
  * calls this on the UI thread after CoreWindow is up, before the frame clock

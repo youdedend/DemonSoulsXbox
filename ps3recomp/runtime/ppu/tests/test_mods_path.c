@@ -21,6 +21,15 @@ static int fake_is_file(const char* p, void* ud)
 #define ROOT "E:/mods"
 #define PARTS "/dev_bdvd/PS3_GAME/USRDIR/parts/am_a_8020.partsbnd.dcx"
 
+struct probe { int calls; int has; };
+static const char CACHE[] = "/dev_hdd1/cache/3f9c0a6e2b1d4e77a8c5d0e1f2a3b4c5";
+static int probe_has(const char* root, void* ud)
+{
+    struct probe* p = (struct probe*)ud;
+    p->calls++;
+    return root && *root && p->has;
+}
+
 int main(void)
 {
     char out[1100], rel[512];
@@ -74,6 +83,34 @@ int main(void)
     CHECK(mods_resolve(ROOT, "USRDIR/chr\\c0000.chrbnd", out, sizeof out, rel, sizeof rel,
                        fake_is_file, &f) == 1 && strcmp(out, ROOT "/chr/c0000.chrbnd") == 0,
           "backslash in rel folds to '/' and resolves");
+
+    /* 7. /dev_hdd1/cache bypass: active only while DES_MODS_DIR is set and holds files. */
+    {
+        struct probe pr;
+        memset(&pr, 0, sizeof pr); pr.has = 1;
+        CHECK(mods_cache_refused(ROOT, CACHE, probe_has, &pr) == 1 && pr.calls == 1,
+              "DES_MODS_DIR set with files: /dev_hdd1/cache/<md5> is refused");
+    }
+    {
+        struct probe pr;
+        memset(&pr, 0, sizeof pr); pr.has = 1;
+        CHECK(mods_cache_refused(NULL, CACHE, probe_has, &pr) == 0 && pr.calls == 0,
+              "DES_MODS_DIR unset: cache copy untouched, no probe");
+        CHECK(mods_cache_refused("", CACHE, probe_has, &pr) == 0 && pr.calls == 0,
+              "DES_MODS_DIR empty: cache copy untouched, no probe");
+    }
+    {
+        struct probe pr;
+        memset(&pr, 0, sizeof pr); pr.has = 0;
+        CHECK(mods_cache_refused(ROOT, CACHE, probe_has, &pr) == 0 && pr.calls == 1,
+              "DES_MODS_DIR set but file-less: cache copy untouched");
+    }
+    {
+        struct probe pr;
+        memset(&pr, 0, sizeof pr); pr.has = 1;
+        CHECK(mods_cache_refused(ROOT, "/dev_hdd1/save/game.sav", probe_has, &pr) == 0,
+              "non-cache path is never refused");
+    }
 
     printf(fails ? "FAILED %d\n" : "ok all mods path checks\n", fails);
     return fails ? 1 : 0;
