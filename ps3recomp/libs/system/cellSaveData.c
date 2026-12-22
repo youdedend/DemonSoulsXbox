@@ -980,6 +980,9 @@ static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* p
  * waits for this to reach 0 so it never cuts a save file short. */
 static volatile int s_savedata_busy;
 int ps3_savedata_busy(void) { return __atomic_load_n(&s_savedata_busy, __ATOMIC_ACQUIRE); }
+/* saves started so far (the mod menu checks that a backup did not run while a save was moving: ds_modmenu.cpp) */
+static volatile unsigned s_savedata_seq;
+unsigned ps3_savedata_seq(void) { return __atomic_load_n(&s_savedata_seq, __ATOMIC_ACQUIRE); }
 
 static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataSetBuf* setBuf,
@@ -994,6 +997,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
                              void* userdata)
 {
     __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&s_savedata_seq, 1u, __ATOMIC_ACQ_REL);
     const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata);
     __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
     return r;

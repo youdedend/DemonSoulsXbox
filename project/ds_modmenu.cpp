@@ -66,6 +66,8 @@
 #include "ds_modmenu_guest.h"   /* Windows: calls by guest address, no weak symbols */
 #include "ds_overlay.h"   /* the one image slot, shared with the trophy popup */
 extern "C" int des_screen_picture(int* aw, int* ah);   /* libs/video/des_screen.c: 0 = 16:9 guest picture, else the DES_SCREEN shape */
+/* This tree has no DES_SCREEN shape (the upstream des_screen.c is not carried): the guest picture is always 16:9. */
+extern "C" int des_screen_picture(int*, int*) { return 0; }
 
 extern "C" {
 extern volatile int g_ps3_modmenu_allow;
@@ -81,6 +83,9 @@ unsigned long long ps3_qpc_us(void);
 void ps3_indirect_call(ppu_context* ctx);
 int coop_mode(void);
 uint32_t des_easy_damage(uint32_t chr, uint32_t damage);   /* the lifted hit hook's scaler: 100 -> the percent once g_des_player_chr is set */
+/* Fallback for a lift without the Easy-mode hit scaler (the lifted-code patch defines the real one, which wins at link
+ * time): no change, i.e. Easy mode off. */
+extern "C" __attribute__((weak)) uint32_t des_easy_damage(uint32_t chr, uint32_t damage) { (void)chr; return damage; }
 }
 
 /* The player lookup and the map lookup are lifted functions whose names differ per region (US func_004142A8 /
