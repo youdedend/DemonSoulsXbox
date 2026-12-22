@@ -4,11 +4,14 @@
  *       -Ips3recomp/libs/video -o res_scale_harness ps3recomp/tests/vp_index/res_scale_harness.c && ./res_scale_harness
  * Checks: parse rules (missing/garbage/NaN -> 1.0, clamp 3.0); scale 1.0 is the identity for every
  * size (bit-identical guarantee); shadow maps, tiny luminance targets, float readback targets and
- * oversized targets stay 1x; canvas-size colour/depth targets scale with rounding. */
+ * oversized targets stay 1x; canvas-size colour/depth targets scale with rounding; the DES_RES row
+ * names map to scales; viewport/scissor rects scale with host/guest, clamped, at 1.0x/1.5x/2.0x/3.0x
+ * for 1280x720 and 640x360, including sub-viewports. */
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include "rsx_res_scale.h"
+#include <stdlib.h>
 
 static int checks = 0, fails = 0;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -57,6 +60,75 @@ int main(void)
     CHECK(rsx_res_scale_target(1280, 127, 0, 2.0f, &ow, &oh) == 0);
     CHECK(rsx_res_scale_target(1281, 720, 0, 2.0f, &ow, &oh) == 0);       /* above canvas */
     CHECK(rsx_res_scale_target(0, 720, 0, 2.0f, &ow, &oh) == 0);
+
+    /* DES_RES row names */
+    float rs = -1.0f;
+    CHECK(rsx_res_scale_named(NULL, &rs) == 0);
+    CHECK(rsx_res_scale_named("", &rs) == 0);
+    CHECK(rsx_res_scale_named("auto", &rs) == 0);
+    CHECK(rsx_res_scale_named("8k", &rs) == 0);
+    CHECK(rsx_res_scale_named("720p-extra-long", &rs) == 0);
+    CHECK(rsx_res_scale_named("720p", &rs) == 1 && rs == 1.0f);
+    CHECK(rsx_res_scale_named("1080p", &rs) == 1 && rs == 1.5f);
+    CHECK(rsx_res_scale_named("1440P", &rs) == 1 && rs == 2.0f);
+    CHECK(rsx_res_scale_named("4K", &rs) == 1 && rs == 3.0f);
+
+    /* viewport / scissor scaling */
+    static const float gsz[][2] = {{1280.0f,720.0f},{640.0f,360.0f}};
+    static const float scl[] = {1.0f, 1.5f, 2.0f, 3.0f};
+    for (size_t g = 0; g < 2; g++) {
+        for (size_t k = 0; k < 4; k++) {
+            float gw = gsz[g][0], gh = gsz[g][1];
+            unsigned tw = 0, th = 0;
+            int sc = rsx_res_scale_target((unsigned)gw, (unsigned)gh, 0, scl[k], &tw, &th);
+            float hw = (float)tw, hh = (float)th;
+            float ox, oy, ow2, oh2;
+            /* full-surface viewport */
+            rsx_res_scale_rect(0.0f, 0.0f, gw, gh, gw, gh, hw, hh, &ox, &oy, &ow2, &oh2);
+            if (sc) {
+                CHECK(ox == 0.0f && oy == 0.0f);
+                CHECK(fabsf(ow2 - hw) < 1e-3f && fabsf(oh2 - hh) < 1e-3f);
+            } else {
+                /* 1.0x and unscaled targets keep the guest rect exactly (identity) */
+                CHECK(ow2 == gw && oh2 == gh);
+            }
+            /* sub-viewport (top-right quarter, guest coords) */
+            rsx_res_scale_rect(gw * 0.5f, 0.0f, gw * 0.5f, gh * 0.5f, gw, gh, hw, hh, &ox, &oy, &ow2, &oh2);
+            if (sc) {
+                CHECK(fabsf(ox - hw * 0.5f) < 1e-3f && fabsf(oy) < 1e-3f);
+                CHECK(fabsf(ow2 - hw * 0.5f) < 1e-3f && fabsf(oh2 - hh * 0.5f) < 1e-3f);
+            } else {
+                CHECK(ox == gw * 0.5f && ow2 == gw * 0.5f);
+            }
+            /* viewport past the surface is clamped to the host target */
+            rsx_res_scale_rect(gw * 0.9f, gh * 0.9f, gw * 0.5f, gh * 0.5f, gw, gh, hw, hh, &ox, &oy, &ow2, &oh2);
+            CHECK(ox + ow2 <= hw + 1e-3f && oy + oh2 <= hh + 1e-3f);
+            CHECK(ow2 >= 0.0f && oh2 >= 0.0f);
+            /* negative origin is clamped to 0 */
+            rsx_res_scale_rect(-10.0f, -10.0f, gw, gh, gw, gh, hw, hh, &ox, &oy, &ow2, &oh2);
+            CHECK(ox == 0.0f && oy == 0.0f);
+        }
+    }
+    /* the scaled-target sizes the backend expects */
+    unsigned tw2, th2;
+    CHECK(rsx_res_scale_target(1280, 720, 0, 3.0f, &tw2, &th2) == 1 && tw2 == 3840 && th2 == 2160);
+    CHECK(rsx_res_scale_target(640, 360, 0, 1.5f, &tw2, &th2) == 1 && tw2 == 960 && th2 == 540);
+    CHECK(rsx_res_scale_target(640, 360, 0, 3.0f, &tw2, &th2) == 1 && tw2 == 1920 && th2 == 1080);
+    /* 1.0x identity with sub-viewport through the rect helper */
+    CHECK(rsx_res_scale_px(640, 1.0f) == 640);
+
+    /* unscaled classes at every scale: shadow maps, tiny targets, float readback */
+    static const unsigned unscaled[][2] = {{2048,2048},{16,16},{64,64}};
+    for (size_t i = 0; i < 3; i++) {
+        for (size_t k = 0; k < 4; k++) {
+            int r = rsx_res_scale_target(unscaled[i][0], unscaled[i][1], 0, scl[k], &ow, &oh);
+            CHECK(r == 0 && ow == unscaled[i][0] && oh == unscaled[i][1]);
+        }
+    }
+    for (size_t k = 0; k < 4; k++) {
+        int r = rsx_res_scale_target(1280, 720, 1, scl[k], &ow, &oh);
+        CHECK(r == 0 && ow == 1280 && oh == 720);
+    }
 
     printf("res_scale_harness: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;

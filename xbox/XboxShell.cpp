@@ -1215,22 +1215,16 @@ void XboxShell::persist_preferences() {
 }
 
 void XboxShell::apply_quality_settings() {
-    using namespace xbox::hw;
-    const int selectedPreset = m_ui.settings().performancePreset;
-    const QualityPreset requested = selectedPreset == 0 ? QualityPreset::Quality
-        : selectedPreset == 2 ? QualityPreset::Performance : QualityPreset::Balanced;
-    const auto preset = GetDefaultPreset(m_tier, m_safeMode ? QualityPreset::Performance : requested);
-    const unsigned nativeH = 720;
-    unsigned quarters = preset.internalHeight * 4u / nativeH;
-    if (quarters < 4) quarters = 4;
-    if (quarters > 16) quarters = 16;
-    char scale[8];
-    std::snprintf(scale, sizeof scale, "%u.%02u", quarters / 4u, (quarters % 4u) * 25u);
-    if (!m_safeMode) {
-        _putenv_s("DES_RES_SCALE", scale);
-    } else {
+    // Internal resolution is the Resolution row (DES_RES, read by the D3D12 backend: 720p = 1x,
+    // 1080p = 1.5x, 1440p = 2x, 4k = 3x). The quality preset does not pick it any more: the
+    // preset's internal height used to set DES_RES_SCALE here (Series X Balanced -> 1.50x by
+    // default), which broke the 1.0x default. auto / unset keeps native 1.0x.
+    if (m_safeMode) {
+        _putenv_s("DES_RES", "auto");     // safe mode ignores the row
         _putenv_s("DES_RES_SCALE", "1.00");
         _putenv_s("LD_RES_SCALE", "1.00");
+    } else {
+        _putenv_s("DES_RES_SCALE", "1.00");
     }
 }
 

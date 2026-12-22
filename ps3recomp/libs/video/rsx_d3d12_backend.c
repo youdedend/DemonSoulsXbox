@@ -272,7 +272,10 @@ static int s_ix_run_valid;
 typedef struct {
     ID3D12Resource*       res;
     ID3D12Resource*       up;          /* init-upload staging (kept alive) */
-    u32                   off, w, h;   /* raw RSX offset + dims */
+    u32                   off;         /* raw RSX offset */
+    u32                   w, h;        /* HOST texture dims (== guest unless scaled) */
+    u32                   guest_w, guest_h; /* guest surface dims: the lookup key */
+    int                   scaled;      /* host = guest * DES_RES_SCALE (rsx_res_scale.h) */
     u32                   dxgi;        /* DXGI_FORMAT of the resource */
     D3D12_RESOURCE_STATES st;          /* tracked resource state */
     int                   used;        /* referenced this frame */
@@ -283,6 +286,28 @@ typedef struct {
                                         * surface pitch register at record */
 } OffRT;
 #define MAX_OFF_RTS  16  /* demosaic double-buffers its 6-surface pass chain */
+/* Host-size rules (defined with the rest of the internal-resolution code below). */
+float d3d12_res_scale(void);
+int   d3d12_scale_target(u32 w, u32 h, int float_readback, u32* out_w, u32* out_h);
+/* Float-RT CPU readback budget in texels (RSX_ENGINE_FLOAT_WRITEBACK, default 4096, 0 = off). */
+static int float_rb_max_texels(void)
+{
+    static int max_texels = -1;
+    if (max_texels < 0) {
+        const char* e = getenv("RSX_ENGINE_FLOAT_WRITEBACK");
+        max_texels = e ? atoi(e) : 4096;
+    }
+    return max_texels;
+}
+/* A float32 target small enough to be read back to guest memory (float_rb_record_copies). Such a
+ * target is never scaled: the readback copies its texels to guest pitch 1:1. */
+static int float_rb_eligible(u32 dxgi, u32 w, u32 h)
+{
+    const int max_texels = float_rb_max_texels();
+    if (max_texels <= 0) return 0;
+    const int f32 = (dxgi == DXGI_FORMAT_R32_FLOAT) || (dxgi == DXGI_FORMAT_R32G32B32A32_FLOAT);
+    return f32 && (u64)w * h <= (u64)max_texels;
+}
 
 /* Depth surface, one per guest zeta offset. The pass chain keeps several
  * (God of War HD: the scene's 2x-AA depth at 0x17F0000 and the resolved depth
@@ -290,7 +315,10 @@ typedef struct {
  * depth buffer that is reset whenever a pass changes targets. */
 typedef struct {
     ID3D12Resource*       res;         /* R24G8_TYPELESS: a D24S8 DSV and two SRVs */
-    u32                   off, w, h;
+    u32                   off;
+    u32                   w, h;        /* HOST dims (== guest unless scaled) */
+    u32                   guest_w, guest_h; /* guest dims: the lookup / grow key */
+    int                   scaled;
     D3D12_RESOURCE_STATES st;
     int                   cleared;     /* initialised to 1.0/0 on first use */
     u32                   gen;         /* bumped by every draw or clear that writes it */
@@ -309,7 +337,11 @@ typedef struct {
  * windows between draws, so a blank must never reach a shared window). One spare
  * per draw at most, so MAX_DRAWS spares can never run out in a frame. */
 #define SRV_SPARE_WINS MAX_DRAWS
-#define SRV_HEAP_SIZE (DRAW_SRV_BASE + (MAX_DRAWS + SRV_SPARE_WINS) * 16)
+/* Two disjoint banks of windows, one per render job parity (s_frame_bank in {0,1}). Bank b is
+ * GPU-fenced by s_parity_fence[b] before job b is recorded, so a frame never rewrites a window the
+ * GPU still reads for the previous frame (the other bank). See srv_win_base(). */
+#define SRV_BANK_WINS (MAX_DRAWS + SRV_SPARE_WINS)
+#define SRV_HEAP_SIZE (DRAW_SRV_BASE + 2 * SRV_BANK_WINS * 16)
 /* Window currently bound in root table 1 (~0u = unknown: rebound next draw).
  * Reset wherever the heap or a root table is set outside the per-draw bind. */
 static u32 s_srv_bound_win = ~0u;
@@ -5919,10 +5951,14 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
     { static int f8 = -1;
       if (f8 < 0) { const char* e = getenv("RT_FORCE_RGBA8"); f8 = e ? atoi(e) : 0; }
       if (f8) want_fmt = DXGI_FORMAT_R8G8B8A8_UNORM; }
+    /* Host texture size: w,h are the guest surface. The lookup below keys on the guest size, so a
+     * scaled target (host > guest) never misses and is never recreated just for its size. */
+    u32 hw = w, hh = h;
+    const int scaled = d3d12_scale_target(w, h, float_rb_eligible((u32)want_fmt, w, h), &hw, &hh);
     int slot = off_rt_find(off);
     if (slot >= 0) {
         OffRT* r = &s_d3d.off_rt[slot];
-        if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) { r->used = 1; return slot; }
+        if (r->guest_w == w && r->guest_h == h && r->dxgi == (u32)want_fmt) { r->used = 1; return slot; }
         /* The frame in flight still references this resource -- releasing it here
          * is "was deleted prior to closing the command list" (D3D12 message 921),
          * and every draw recorded against it silently lands nowhere while the
@@ -5951,7 +5987,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC td = {0};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+    td.Width = hw; td.Height = hh; td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = want_fmt; td.SampleDesc.Count = 1;
     td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -5962,7 +5998,8 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
             D3D12_RESOURCE_STATE_COPY_DEST, &cv,
             &IID_ID3D12Resource, (void**)&r->res)))
         return -1;
-    r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt;
+    r->off = off; r->w = hw; r->h = hh; r->guest_w = w; r->guest_h = h; r->scaled = scaled;
+    r->dxgi = (u32)want_fmt;
     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
     r->used = 1;
     rdoc_name((ID3D12Object*)r->res, "rt 0x%08X %ux%u rsxfmt %02X", off, w, h, rsx_fmt);
@@ -5978,13 +6015,15 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
         u32 bpp = (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8u :
                   (want_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16u :
                   (want_fmt == DXGI_FORMAT_R32_FLOAT) ? 4u : 4u;
-        u32 pitch = (w * bpp + 255) & ~255u;
+        u32 pitch = (hw * bpp + 255) & ~255u;
         u32 src = cellGcmResolveOffset(off);
-        if (vm_base && src != 0xFFFFFFFFu) {
+        /* One host row of guest texels, resampled nearest-neighbour when scaled. */
+        u8* rowbuf = scaled ? (u8*)malloc((size_t)hw * bpp) : NULL;
+        if (vm_base && src != 0xFFFFFFFFu && (!scaled || rowbuf)) {
             D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC bd = {0};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            bd.Width = (u64)pitch * h; bd.Height = 1; bd.DepthOrArraySize = 1;
+            bd.Width = (u64)pitch * hh; bd.Height = 1; bd.DepthOrArraySize = 1;
             bd.MipLevels = 1; bd.SampleDesc.Count = 1;
             bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(
@@ -5994,24 +6033,30 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
                 void* mp = NULL; D3D12_RANGE nr = {0,0};
                 if (SUCCEEDED(r->up->lpVtbl->Map(r->up, 0, &nr, &mp)) && mp) {
                     const u8* sp = vm_base + src;
-                    for (u32 y = 0; y < h; y++) {
-                        const u8* srow = sp + (u64)y * w * bpp;
+                    for (u32 y = 0; y < hh; y++) {
+                        const u32 gy = scaled ? (u32)(((u64)y * h) / hh) : y;
+                        const u8* srow = sp + (u64)gy * w * bpp;
+                        if (scaled) {
+                            for (u32 x = 0; x < hw; x++)
+                                memcpy(rowbuf + (size_t)x * bpp, srow + (size_t)(((u64)x * w) / hw) * bpp, bpp);
+                            srow = rowbuf;
+                        }
                         u8* drow = (u8*)mp + (u64)y * pitch;
                         if (want_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
                             /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
-                            for (u32 x = 0; x < w; x++) {
+                            for (u32 x = 0; x < hw; x++) {
                                 drow[x*4+0] = srow[x*4+1];
                                 drow[x*4+1] = srow[x*4+2];
                                 drow[x*4+2] = srow[x*4+3];
                                 drow[x*4+3] = srow[x*4+0];
                             }
                         } else if (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                            for (u32 x = 0; x < w * 4; x++) {   /* u16 halves, BE */
+                            for (u32 x = 0; x < hw * 4; x++) {   /* u16 halves, BE */
                                 drow[x*2+0] = srow[x*2+1];
                                 drow[x*2+1] = srow[x*2+0];
                             }
                         } else {                                 /* u32 floats, BE */
-                            u32 nw = (w * bpp) / 4;
+                            u32 nw = (hw * bpp) / 4;
                             for (u32 x = 0; x < nw; x++) {
                                 drow[x*4+0] = srow[x*4+3];
                                 drow[x*4+1] = srow[x*4+2];
@@ -6027,14 +6072,15 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
                     csrc.pResource = r->up;
                     csrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                     csrc.PlacedFootprint.Footprint.Format   = want_fmt;
-                    csrc.PlacedFootprint.Footprint.Width    = w;
-                    csrc.PlacedFootprint.Footprint.Height   = h;
+                    csrc.PlacedFootprint.Footprint.Width    = hw;
+                    csrc.PlacedFootprint.Footprint.Height   = hh;
                     csrc.PlacedFootprint.Footprint.Depth    = 1;
                     csrc.PlacedFootprint.Footprint.RowPitch = pitch;
                     s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &cdst, 0, 0, 0, &csrc, NULL);
                 }
             }
         }
+        free(rowbuf);
         {
             D3D12_RESOURCE_BARRIER b = {0};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -6089,6 +6135,12 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
  * RT / DS / slot 0 writers go straight to the heap. */
 typedef struct { ID3D12Resource* res; DXGI_FORMAT fmt; UINT mapping; int cube; int valid; } SrvCacheEnt;
 static SrvCacheEnt s_srv_cache[SRV_HEAP_SIZE];
+/* Absolute heap slot of descriptor 0 of draw window `win` in the current render job's bank. Every
+ * draw-window write and bind goes through this, so frame N (bank b) never touches bank 1-b. */
+static inline u32 srv_win_base(u32 win)
+{
+    return DRAW_SRV_BASE + ((u32)s_frame_bank * SRV_BANK_WINS + win) * 16u;
+}
 static u32 s_srv_writes = 0, s_srv_skips = 0;   /* [GUEST-PROF] window */
 /* Task 2a: the previous VP draw of this prepass (see rsx_prep_reuse.h). */
 static int s_pp_prev_ok = 0; static u32 s_pp_prev_d = 0; static PrepKey s_pp_prev_key;
@@ -6180,7 +6232,7 @@ static u32 srv_pend_hash(void)
 static int srv_pend_equals_win(u32 w)
 {
     for (int k = 0; k < 16; k++) {
-        const SrvCacheEnt* c = &s_srv_cache[DRAW_SRV_BASE + w * 16u + (u32)k];
+        const SrvCacheEnt* c = &s_srv_cache[srv_win_base(w) + (u32)k];
         const SrvCacheEnt* p = &s_srv_pend[k];
         if (!c->valid || c->res != p->res || c->fmt != p->fmt ||
             c->mapping != p->mapping || c->cube != p->cube)
@@ -6194,7 +6246,7 @@ static void srv_pend_flush(u32 w)
 {
     for (int k = 0; k < 16; k++) {
         const SrvCacheEnt* p = &s_srv_pend[k];
-        srv_write_ex(DRAW_SRV_BASE + w * 16u + (u32)k, p->res, p->fmt, p->mapping, p->cube);
+        srv_write_ex(srv_win_base(w) + (u32)k, p->res, p->fmt, p->mapping, p->cube);
     }
 }
 
@@ -6211,11 +6263,11 @@ static u32 srv_private_win(u32 d)
     }
     const u32 w = MAX_DRAWS + (u32)s_srv_spare_next++;
     for (int k = 0; k < 16; k++) {
-        const SrvCacheEnt* c = &s_srv_cache[DRAW_SRV_BASE + src * 16u + (u32)k];
+        const SrvCacheEnt* c = &s_srv_cache[srv_win_base(src) + (u32)k];
         if (c->valid)
-            srv_write_ex(DRAW_SRV_BASE + w * 16u + (u32)k, c->res, c->fmt, c->mapping, c->cube);
+            srv_write_ex(srv_win_base(w) + (u32)k, c->res, c->fmt, c->mapping, c->cube);
         else
-            srv_write_ex(DRAW_SRV_BASE + w * 16u + (u32)k, NULL,
+            srv_write_ex(srv_win_base(w) + (u32)k, NULL,
                          DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0);
     }
     s_srv_win_of[d] = w;
@@ -6280,9 +6332,9 @@ static int off_ds_get(u32 off, u32 w, u32 h)
     if (i >= 0) {
         OffDS* z = &s_d3d.off_ds[i];
         z->last_frame = s_d3d.frame_count;
-        if (w <= z->w && h <= z->h) return i;
-        if (z->w > w) w = z->w;
-        if (z->h > h) h = z->h;
+        if (w <= z->guest_w && h <= z->guest_h) return i;   /* guest sizes: host is derived */
+        if (z->guest_w > w) w = z->guest_w;
+        if (z->guest_h > h) h = z->guest_h;
     } else {
         for (i = 0; i < MAX_OFF_DS && s_d3d.off_ds[i].res; i++) {}
         if (i >= MAX_OFF_DS) {
@@ -6304,10 +6356,13 @@ static int off_ds_get(u32 off, u32 w, u32 h)
                 s_d3d.device, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.ds_heap)))
             return -1;
     }
+    /* Depth is never float readback, so the scale rule is the plain one (shadow maps > 1280 stay 1x). */
+    u32 hw = w, hh = h;
+    const int scaled = d3d12_scale_target(w, h, 0, &hw, &hh);
     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC td = {0};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+    td.Width = hw; td.Height = hh; td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = DXGI_FORMAT_R24G8_TYPELESS; td.SampleDesc.Count = 1;
     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     D3D12_CLEAR_VALUE cv = {0};
@@ -6318,7 +6373,7 @@ static int off_ds_get(u32 off, u32 w, u32 h)
             s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv,
             &IID_ID3D12Resource, (void**)&z->res)))
         return -1;
-    z->off = off; z->w = w; z->h = h;
+    z->off = off; z->w = hw; z->h = hh; z->guest_w = w; z->guest_h = h; z->scaled = scaled;
     z->st = D3D12_RESOURCE_STATE_DEPTH_WRITE;
     z->cleared = 0; z->gen = 0; z->conv_gen = 0xFFFFFFFFu;
     z->last_frame = s_d3d.frame_count;
@@ -6603,6 +6658,15 @@ static void composite_present(u32 fi)
     u32 cw = r->w < s_d3d.width  ? r->w : s_d3d.width;
     u32 ch = r->h < s_d3d.height ? r->h : s_d3d.height;
     if (!cw || !ch) return;
+    /* A scaled RT is host-sized: a box copy would show only its top-left corner of the frame, and
+     * CopyTextureRegion cannot resample. Skip the fallback composite and say so once. */
+    if (r->scaled) {
+        static int ws = 0;
+        if (PS3_LOG_FIRST(ws, 2))
+            fprintf(stderr, "[COMPOSITE] RT 0x%08X is scaled (%ux%u host) -- box composite skipped%c",
+                    want, r->w, r->h, 10);
+        return;
+    }
     { static int n = 0;
       if (PS3_LOG_FIRST(n, 3)) fprintf(stderr, "[COMPOSITE] RT 0x%08X %ux%u -> backbuffer%c",
                            want, cw, ch, 10); }
@@ -6827,11 +6891,7 @@ static void float_rb_store_done(void)
  * the command list. Stores happen next flip -- never a GPU wait here. */
 static void float_rb_record_copies(void)
 {
-    static int max_texels = -1;
-    if (max_texels < 0) {
-        const char* e = getenv("RSX_ENGINE_FLOAT_WRITEBACK");
-        max_texels = e ? atoi(e) : 4096;
-    }
+    const int max_texels = float_rb_max_texels();
     if (max_texels <= 0 || !s_d3d.device) return;
     for (int s = 0; s < MAX_OFF_RTS; s++) {
         OffRT* r = &s_d3d.off_rt[s];
@@ -6839,6 +6899,9 @@ static void float_rb_record_copies(void)
         const u32 bpp = (r->dxgi == DXGI_FORMAT_R32_FLOAT) ? 4u
                       : (r->dxgi == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16u : 0u;
         if (!bpp) { r->dirty = 0; continue; }        /* never storeable */
+        /* A scaled target is never readback-eligible (float_rb_eligible), so this is a guard only:
+         * its host footprint would not match the guest pitch. */
+        if (r->scaled) { r->dirty = 0; continue; }
         if ((u64)r->w * r->h > (u64)max_texels) continue;  /* retry later */
         int slot = -1;
         for (int i = 0; i < FLOATRB_MAX; i++)
@@ -7285,7 +7348,7 @@ static int render_frame_body(void)
                              * stale copy is worse than none. */
             s_d3d.off_ds[ds].last_frame = s_d3d.frame_count;
             if (dr->tex[_u].raw == s_shd_zeta) s_shd_samples++;
-            off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].w, s_d3d.off_ds[ds].h, 0x08u);
+            off_rt_get(dr->tex[_u].raw, s_d3d.off_ds[ds].guest_w, s_d3d.off_ds[ds].guest_h, 0x08u);
         }
     }
 
@@ -7423,10 +7486,10 @@ static int render_frame_body(void)
             }
             s_pp_prev_key = pk;
         }
-        s_srv_pend_base = DRAW_SRV_BASE + _d * 16u;
+        s_srv_pend_base = srv_win_base(_d);
         s_srv_pend_on = 1;
         for (int _u = 0; _u < 16; _u++) {
-            u32 wslot = DRAW_SRV_BASE + _d * 16 + (u32)_u;
+            u32 wslot = srv_win_base(_d) + (u32)_u;
             dr->tex_rt[_u] = -1;
             if (!(samp_mask & (1u << _u))) continue;
             /* TEX_DEPTH=1: a DEPTH24_D8 (0x90) sample whose guest offset is a
@@ -7584,7 +7647,7 @@ static int render_frame_body(void)
                 const int _dsd = off_ds_find(dr->tex[_u].raw);
                 if (_dsd < 0 || off_ds_find(dr->zeta_off) != _dsd) continue;
                 s_srv_blank_bits[_d] |= 1u << _u;
-                srv_write(DRAW_SRV_BASE + _d * 16u + (u32)_u, NULL,
+                srv_write(srv_win_base(_d) + (u32)_u, NULL,
                           DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
             }
         }
@@ -7947,7 +8010,7 @@ prep_reuse_done:
                         off_ds_transition(_dsd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         if (off_ds_find(dr->zeta_off) == _dsd &&
                             !(s_srv_blank_bits[d] & (1u << _u)))
-                            srv_write(DRAW_SRV_BASE + srv_private_win(d) * 16 + _u, NULL,
+                            srv_write(srv_win_base(srv_private_win(d)) + _u, NULL,
                                       DXGI_FORMAT_R8G8B8A8_UNORM,
                                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                     }
@@ -8136,20 +8199,39 @@ prep_reuse_done:
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
                 {
-                    float tw = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].w : (float)s_d3d.width;
-                    float th = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].h : (float)s_d3d.height;
-                    if (cur_nc && cur_z >= 0) {
-                        tw = (float)s_d3d.off_ds[cur_z].w;
-                        th = (float)s_d3d.off_ds[cur_z].h;
+                    /* The target this draw renders into. gtw/gth: its GUEST extent, which the
+                     * guest rect is written against. tw/th: its HOST extent (equal unless the
+                     * target is scaled, DES_RES_SCALE). The depth surface wins when it is bound. */
+                    const int on_ds = (cur_nc && cur_z >= 0);
+                    const int on_rt = !on_ds && cur_rt >= 0;
+                    const int scaled = (on_rt && s_d3d.off_rt[cur_rt].scaled) ||
+                                       (on_ds && s_d3d.off_ds[cur_z].scaled);
+                    float gtw = (float)s_d3d.width, gth = (float)s_d3d.height;
+                    float tw = gtw, th = gth;
+                    if (on_rt) {
+                        gtw = (float)s_d3d.off_rt[cur_rt].guest_w; gth = (float)s_d3d.off_rt[cur_rt].guest_h;
+                        tw  = (float)s_d3d.off_rt[cur_rt].w;       th  = (float)s_d3d.off_rt[cur_rt].h;
+                    }
+                    if (on_ds) {
+                        gtw = (float)s_d3d.off_ds[cur_z].guest_w; gth = (float)s_d3d.off_ds[cur_z].guest_h;
+                        tw  = (float)s_d3d.off_ds[cur_z].w;       th  = (float)s_d3d.off_ds[cur_z].h;
                     }
                     D3D12_VIEWPORT dvp = {0, 0, tw, th, 0.0f, 1.0f};
                     if (dr->vp_w >= 2 && dr->vp_h >= 2 &&
-                        (float)(dr->vp_x + dr->vp_w) <= tw + 0.5f &&
-                        (float)(dr->vp_y + dr->vp_h) <= th + 0.5f) {
+                        (float)(dr->vp_x + dr->vp_w) <= gtw + 0.5f &&
+                        (float)(dr->vp_y + dr->vp_h) <= gth + 0.5f) {
                         dvp.TopLeftX = (float)dr->vp_x;
                         dvp.TopLeftY = (float)dr->vp_y;
                         dvp.Width    = (float)dr->vp_w;
                         dvp.Height   = (float)dr->vp_h;
+                        /* Scaled offscreen target: the guest rect in host pixels, proportional to
+                         * host/guest and clamped to the host target. The scissor below is this same
+                         * rect, so it scales with it. Unscaled targets are untouched (host == guest). */
+                        if (scaled) {
+                            rsx_res_scale_rect(dvp.TopLeftX, dvp.TopLeftY, dvp.Width, dvp.Height,
+                                               gtw, gth, tw, th,
+                                               &dvp.TopLeftX, &dvp.TopLeftY, &dvp.Width, &dvp.Height);
+                        }
                         /* Fullscreen (display target only): the guest draws its
                          * display surface at its own surface clip (Demon's
                          * Souls: 1280x720), so the frame lands in the
@@ -8223,7 +8305,7 @@ prep_reuse_done:
                         off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
-                gh.ptr += (u64)(DRAW_SRV_BASE + s_srv_win_of[d] * 16u) * s_d3d.srv_inc;
+                gh.ptr += (u64)srv_win_base(s_srv_win_of[d]) * s_d3d.srv_inc;
                 if (s_srv_win_of[d] != s_srv_bound_win) {   /* identical table: already bound */
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
                     s_srv_bound_win = s_srv_win_of[d];
@@ -12091,16 +12173,25 @@ void rsx_d3d12_backend_ui_handles(void** device, void** cmd_queue, void** swap_c
 #endif
 
 /* Internal resolution scale (DES_RES_SCALE, fallback LD_RES_SCALE; 1.0 = off). Read once, logged
- * once. Only the parsing and the target rules are wired so far (rsx_res_scale.h): surfaces are
- * still created at guest size, so the scale is reported but not yet applied to the render targets. */
+ * once. Applied to offscreen colour and depth targets that pass the rules in rsx_res_scale.h:
+ * off_rt_get / off_ds_get allocate them at host size, the draw viewport and scissor scale with
+ * them, and the display surfaces are never scaled. At 1.0 nothing changes. */
 float d3d12_res_scale(void)
 {
     static float s = 0.0f;
     if (s == 0.0f) {
-        const char* e = getenv("DES_RES_SCALE");
-        if (!e || !*e) e = getenv("LD_RES_SCALE");
-        s = rsx_res_scale_parse(e);
-        printf("[D3D12] internal resolution scale: %.2fx\n", s);
+        /* The Resolution row (DES_RES) wins when it names a resolution. Otherwise the dev knobs:
+         * DES_RES_SCALE, then LD_RES_SCALE. Unset / auto -> 1.0x. */
+        float named = 0.0f;
+        if (rsx_res_scale_named(getenv("DES_RES"), &named)) {
+            s = named;
+            printf("[D3D12] internal resolution scale: %.2fx (DES_RES)\n", s);
+        } else {
+            const char* e = getenv("DES_RES_SCALE");
+            if (!e || !*e) e = getenv("LD_RES_SCALE");
+            s = rsx_res_scale_parse(e);
+            printf("[D3D12] internal resolution scale: %.2fx\n", s);
+        }
     }
     return s;
 }

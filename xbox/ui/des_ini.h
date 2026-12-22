@@ -43,7 +43,7 @@ inline const std::vector<DesField>& DesFields() {
             "30 FPS is the original pacing. 60 FPS is experimental.", false,
             {{"0", "30 FPS (Original)"}, {"1", "60 FPS (Experimental)"}}});
         f.push_back({"DES_RES", "Resolution", "auto",
-            "Not applied in this build yet: the console output mode is fixed. Auto keeps today's choice.", false,
+            "Internal render resolution. Auto keeps native 720p (1.0x). 1080p, 1440p and 4K render larger internally and downscale to the output. Off-screen targets and shadow maps keep their size.", true,
             {{"auto", "Auto (today)"}, {"720p", "720p"}, {"1080p", "1080p"},
              {"1440p", "1440p"}, {"4k", "4K"}}});
         f.push_back({"DES_VSYNC", "VSync", "1",
