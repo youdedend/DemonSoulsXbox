@@ -76,3 +76,42 @@ that `wait_for_gpu` answers. The protocol alone does not guarantee it.
 `ps3recomp/tests/vp_index/render_thread_harness.c` (TSan clean, ASan/UBSan clean, mutant detected):
 12,000 frames per configuration, random producer and consumer jitter, flip-holds, drains, 60
 restart cycles, synchronous mode, and a negative control with the I1 wait disabled.
+
+## Round 5: render-thread split (this commit)
+
+Implemented in `rsx_d3d12_backend.c`:
+
+- **Banks.** `FrameBank s_banks[2]` (static) holds `draws[]`, `draw_count`, `vb_offset`,
+  `vp_vb_offset`, `vp_ib_offset`, `vp_parity` (== bank index), and `present_this_frame`.
+  `BK` selects the consumer's bank while a job runs and the producer's bank otherwise.
+- **Snapshot.** `RenderJob` holds a full copy of `current_rsx_state` (about 25 KB, `vp_ucode`
+  included) and a texture snapshot. The render side reads only the copy (`CUR_RST`).
+  This is wider than the four fields in the spec; a full copy is cheap and avoids missing a
+  field the render path reads.
+- **Textures.** The producer writes `tex_bound`, `tex_src_offset`, `tex_w`, `tex_h`, and
+  `tex_gen` (bumped on each B8 bind). The consumer owns `tex_ready`, `tex_done_gen`, and
+  `tex_res_w/h`. This replaces the shared `tex_dirty` flag, which had two writers.
+- **Flow-back.** The consumer writes `presented` / `device_lost` into the job. The producer
+  applies `mark_flip_presented()` in `rt_sync_flow()` (before `flip_batch_ready()` and before
+  each submit). Flip globals are written only by the producer.
+- **Drains (producer only).** VCACHE arena wrap (`vc_wrap_pending`); `vp_vs` insert/evict;
+  `compile_vp`; the first legacy `vb` write each frame; RSX_CAP arm; shutdown
+  (`rp_shutdown`).
+- **Slot discipline.** Job k uses slot (k-1)&1. `rt_wait_slot` waits for job k-1 before the
+  producer fills the slot.
+
+Deviations from the spec and known gaps:
+
+1. **Device loss drops the frame** in both modes. The old synchronous path kept the batch
+   pending for a retry. A bank has already been handed off and reset by then, so the
+   retry cannot be kept without a second copy. `[RTHREAD] render job N lost the device`
+   is logged (rate-limited).
+2. The clear-path reset that used to run after `render_frame()` is removed. The producer
+   reset in `rt_submit` now covers it. One extra `vb_peak_sample()` and `vdup_frame_end()`
+   call per clear is gone. This changes diagnostic counters and the `vdup` generation
+   count, not the output.
+3. Diagnostic counters (`g_gp_*`, `frame_count`, `s_lock_*`) still cross threads
+   without atomics. They are not correctness-bearing. The backend is Win32-only and was not
+   run under TSan.
+4. The apso worker thread (pre-existing) is unchanged.
+5. Nothing here has run on a device. The harnesses cover the pipe protocol only.
