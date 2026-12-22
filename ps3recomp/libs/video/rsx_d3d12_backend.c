@@ -2271,32 +2271,6 @@ static u64 gpu_fence_signal(void)
     return v;
 }
 
-/* Producer: block until the GPU has finished the last job that used bank b. Steady state
- * returns at once (the job is 2 frames old); a stall shows up in gpu_par_wait on [RTHREAD]. */
-static void gpu_wait_parity(unsigned b, volatile LONG64* counter)
-{
-    const u64 want = s_parity_fence[b & 1u];
-    if (!want || !s_d3d.fence) return;
-    if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= want) return;
-    if (!s_prod_fence_event) s_prod_fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
-    if (!s_prod_fence_event) return;
-    const uint64_t t0 = rp_now_ns();
-    for (int tries = 0; tries < 3; tries++) {
-        s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, want, s_prod_fence_event);
-        DWORD r = WaitForSingleObject(s_prod_fence_event, 2000);
-        if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= want) break;
-        if (r == WAIT_TIMEOUT) {
-            printf("[RTHREAD] gpu bank %u wait STUCK %ds: want %llu got %llu\n", b & 1u, 2 * (tries + 1),
-                   (unsigned long long)want,
-                   (unsigned long long)s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence));
-            fflush(stdout);
-        }
-    }
-    InterlockedIncrement64(&s_gpu_par_waits);
-    if (counter) InterlockedIncrement64(counter);
-    InterlockedAdd64(&s_gpu_par_wait_ns, (LONG64)(rp_now_ns() - t0));
-}
-
 static int fence_completed(u64 *completed)
 {
     if (InterlockedCompareExchange(&s_d3d.fence_device_lost, 0, 0)) return 0;
@@ -9048,6 +9022,34 @@ static int rt_threaded_default(void)
     const char* e = getenv("DES_RENDER_THREAD");
     if (e && *e) d = atoi(e) != 0;
     return d;
+}
+
+/* Producer: block until the GPU has finished the last job that used bank b. Steady state
+ * returns at once (the job is 2 frames old); a stall shows up in gpu_par_wait on [RTHREAD]. */
+static void gpu_wait_parity(unsigned b, volatile LONG64* counter)
+{
+    const u64 want = s_parity_fence[b & 1u];
+    if (!want || !s_d3d.fence) return;
+    u64 completed;
+    if (!fence_completed(&completed)) return;      /* device lost: nothing to wait for */
+    if (completed >= want) return;
+    if (!s_prod_fence_event) s_prod_fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!s_prod_fence_event) return;
+    const uint64_t t0 = rp_now_ns();
+    for (int tries = 0; tries < 3; tries++) {
+        s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, want, s_prod_fence_event);
+        DWORD r = WaitForSingleObject(s_prod_fence_event, 2000);
+        if (!fence_completed(&completed)) break;
+        if (completed >= want) break;
+        if (r == WAIT_TIMEOUT) {
+            printf("[RTHREAD] gpu bank %u wait STUCK %ds: want %llu got %llu\n", b & 1u, 2 * (tries + 1),
+                   (unsigned long long)want, (unsigned long long)completed);
+            fflush(stdout);
+        }
+    }
+    InterlockedIncrement64(&s_gpu_par_waits);
+    if (counter) InterlockedIncrement64(counter);
+    InterlockedAdd64(&s_gpu_par_wait_ns, (LONG64)(rp_now_ns() - t0));
 }
 
 /* Producer: block until job seq-1 is complete. Job seq reuses the slot of seq-2 and
