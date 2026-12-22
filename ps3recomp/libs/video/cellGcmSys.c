@@ -529,8 +529,12 @@ static const int s_valid_pitch_count = sizeof(s_valid_pitches) / sizeof(s_valid_
  * -----------------------------------------------------------------------*/
 
 /* NID: 0xB2E761D4 */
+static unsigned cellgcm_prof_frames(void);
 s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
 {
+    /* [PPU-PROF] frame count source. Set here, not in cellGcmSetWaitFlip: a title that never
+     * calls that wrapper left the count at 0 on every [PPU-PROF] line. */
+    ppu_wait_prof_frames_fn = cellgcm_prof_frames;
     printf("[cellGcmSys] Init(cmdSize=0x%X, ioSize=0x%X, ioAddr=0x%08X)\n",
            cmdSize, ioSize, ioAddress);
 
@@ -767,7 +771,6 @@ static void cellGcmSetWaitFlip_body(void);
 static unsigned cellgcm_prof_frames(void) { return cellGcm_flip_request_count(); }
 void cellGcmSetWaitFlip(void)
 {
-    ppu_wait_prof_frames_fn = cellgcm_prof_frames;   /* [PPU-PROF] frame count source */
     PpuWaitTok _k = ppu_wait_begin();
     cellGcmSetWaitFlip_body();
     ppu_wait_end(_k, PPUW_FLIP);

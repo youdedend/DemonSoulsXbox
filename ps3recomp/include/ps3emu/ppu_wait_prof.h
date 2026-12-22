@@ -23,6 +23,7 @@ typedef struct { unsigned long long t0; int outer; int on; } PpuWaitTok;
 void ppu_wait_begin_slow(PpuWaitTok* k);
 void ppu_wait_end_slow(PpuWaitTok k, int kind);
 void ppu_wait_prof_init_main(void);                 /* sys_ppu_thread.c: boot thread, DES_PPU_PROF=1 */
+void ppu_wait_prof_set_role(const char* guest_name); /* guest thread entry: tags "HighGraphics" for its own [PPU-PROF] line */
 
 static inline PpuWaitTok ppu_wait_begin(void)
 {

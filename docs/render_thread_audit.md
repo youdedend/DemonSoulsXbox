@@ -145,3 +145,63 @@ Question: on `3494779` the user's Xbox Series S report shows `main-loop-sleep` r
 - **Not yet done:** the render-target, viewport, scissor, copy and present wiring. The backend creates all surfaces at guest size, so the scale is reported but has no visual effect. Deferred to a dedicated round, because it cannot be verified visually here.
 
 Verification: `res_scale_harness` (181 checks, ASan/UBSan); `vcache_raw_harness` (47122); `fp_layout_harness` (870); `render_thread_harness` (222, TSan); `vp_index_harness` (negative control detected); zig Windows cross-compile of the 9 touched files plus the backend (no new warnings against `HEAD`); `xbox/ci_check.py`; `xbox_preflight_audit.py`.
+
+## Round 8: GPU lifetime of recording banks (flashing geometry under DES_RENDER_THREAD=1)
+
+Symptom (Xbox Series S, `a358d5a`): geometry shapes flash and explode in and out. Cause: the
+CPU pipe (I1/I2) proves only that the render thread has finished a job. The GPU can still be
+reading that job's bank. Each job's `ExecuteCommandLists` is queued on `cmd_queue` and runs
+asynchronously, so bank `b` (used by job K-2) can be rewritten while job K-1's GPU reads run.
+`move_to_next_frame()` waited only on the new swap-chain buffer's value, not on the job's
+own work, so it did not gate the banks.
+
+**Fix (`rsx_d3d12_backend.c`):**
+- One monotonic fence sequence (`gpu_fence_signal`, `InterlockedIncrement64`). Every `Signal`
+  on `cmd_queue` takes its value from it, so the completed value only moves forward. Before this,
+  `wait_for_gpu_body` and `move_to_next_frame` signalled per-buffer values that could go backwards.
+- `rt_run_job` signals after the job's whole `render_frame_body` (after its `ExecuteCommandLists`
+  and Present) and stores `s_parity_fence[b]` before the pipe marks the job done. The signal also
+  runs when the job returns early (device lost), so the value always exists.
+- `rt_submit(seq)` calls `gpu_wait_parity(seq & 1)` before it resets bank `seq & 1`, the bank that
+  job seq-1 used. The wait uses a producer-owned event (`s_prod_fence_event`), never
+  `s_d3d.fence_event`. Steady state returns at once (job is 2 frames old). A stall is counted in
+  `gpu_par_wait` on `[RTHREAD]`, along with the number of blocked waits.
+- `move_to_next_frame` marks the buffer this frame used with a fresh value, then waits for the new
+  buffer's previous value. When the index does not change (no Present), this matches the old wait.
+
+**Audit of other resources written by the producer or the render thread:**
+
+| Resource | Writer | GPU lifetime status |
+|---|---|---|
+| `vp_vb`, `vp_ib`, `vp_cb`, `vp_fpcb` | producer (recording), banked by `vp_parity` | Fixed by the per-bank fence. |
+| `cbd` (VP/FP constant dedup) | producer, per bank, `cbd_frame_begin` resets cache state only | Safe: cache is CPU state, data lives in the banked `vp_cb`. |
+| `vc_vb_arena` / `vc_ib_arena` | producer, bump allocation; wrap only in `vc_arena_frame_end` | Safe: the wrap calls `wait_for_gpu()` (full GPU drain) after `rp_drain`. Bump allocation never overwrites live data before the wrap. |
+| legacy `vb` (`s_d3d.vb`, `upload_vertices_from_rsx`, `upload_quads_from_rsx`) | producer, **not banked** | Fixed by waiting for the latest job's GPU fence after the existing `rp_drain` guard. **Perf risk:** when a title uses this path every frame, the producer waits for the GPU of the previous frame. The `legacy_vb N` counter on `[RTHREAD]` shows how often. Banking it (per-bank halves) is the proper fix; it needs a capacity decision. |
+| `srv_heap` draw windows (`DRAW_SRV_BASE + d*16`, `srv_write` / `srv_pend_flush`) | render thread, during job K | **OPEN HAZARD, not fixed.** Descriptor ranges use default (volatile) flags. A write for job K can change a slot that the GPU is still reading for job K-1. Writes happen only when a window's binding changes (the `s_srv_cache` skip), so this produces wrong texture for a frame or two, not geometry flashes. A GPU wait before SRV writes would serialise CPU and GPU every frame, so it is not an acceptable fix. Proper fix: per-bank draw SRV windows (heap sized x2, indices offset by bank), and per-bank render-target SRV slots. |
+| `srv_heap` render-target SRVs (`off_rt_get` writes `RT_SRV_BASE + i`) | render thread | Same class as above (open). Descriptor creation during `off_rt_get` is preceded by `wait_for_gpu()` only when the target is recreated. |
+| `samp_heap` | init only (`CreateSampler`) | Safe: never rewritten after init. |
+| RT/DS resources (`off_rt_get`, `off_ds_get`) | render thread | Safe for recreation: `wait_for_gpu()` runs before a resource is released or replaced. |
+| VP / FP caches (`vp_vs`, `vp_root_sig`) | producer | Safe: `rp_drain` before compile writes; PSOs and root signatures are immutable once created. |
+
+**Parity-fence harness** (`render_thread_harness.c`, `test_gpu_fence`): a simulated GPU queue with
+random lag, using the same fence publish/wait order as the backend. At every bank write it checks
+that job K-1 is complete on the CPU (`done >= K-1`) and on the GPU (`gpu_completed >= fence[b]`).
+The GPU checks that each job still finds its seq in the bank it read. With the gate: 0 stale GPU
+reads and 0 invariant violations over 12000 frames, threaded and sync. Negative control (gate
+skipped): ~5-8 thousand stale GPU reads and invariant violations, detected.
+
+Also fixed in the harness: `FlipW.hold` was a plain `volatile int` written by the main thread
+without synchronisation (a real TSan race). It is now `atomic_int`.
+
+**[PPU-PROF] fixes (`sys_ppu_thread.c`, `cellGcmSys.c`):**
+- `frames=0`: the frame source was set only inside `cellGcmSetWaitFlip`. A title that never calls
+  it left the count at 0. It is now set in `cellGcmInit`. The count is the guest flip counter
+  (`cellGcm_flip_request_count`), and the first window rebases so the start is not counted.
+- Per-thread lines: `main` and `HighGraphics` (tagged at guest thread entry) each print their own
+  per-frame ms for usleep, flip_wait, evq, sync, spurs and gcm_pump. The all-threads line is kept
+  and labelled as a background sum.
+
+Verification: `render_thread_harness` (TSan x3 clean; ASan/UBSan clean; mutant detected),
+`vp_index_harness`, `vcache_raw_harness`, `fp_layout_harness`, `res_scale_harness`, zig 0.17.1
+Windows cross-compile with a fresh cache (touched files at `a358d5a` warning counts), `ci_check.py`,
+`xbox_preflight_audit.py`, `test_xaudio2_backend.py`. Not yet verified on device.

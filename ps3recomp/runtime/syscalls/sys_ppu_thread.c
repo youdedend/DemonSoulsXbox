@@ -372,6 +372,7 @@ static void* ppu_host_thread_proc(void* param)
 {
     ppu_thread_info* info = (ppu_thread_info*)param;
     ps3_thread_name("ppu %s", info->name);
+    ppu_wait_prof_set_role(info->name);   /* [PPU-PROF] per-thread lines for main and HighGraphics */
     { extern void ps3_perf_watch_thread(const char*); ps3_perf_watch_thread(info->name); }   /* DES_PERF_STACK_THREADS */
     if (!strcmp(info->name, "HighGraphics")) ps3_hot_thread(0);   /* fix 132: Demon's Souls' render thread */
 
@@ -560,7 +561,17 @@ unsigned (*ppu_wait_prof_frames_fn)(void) = NULL;
 #define PPUW_TLS __thread
 #endif
 static PPUW_TLS int s_ppuw_depth = 0;
-static unsigned long long s_ppuw_us[PPUW_N];
+/* Thread role for the per-thread lines: 0 = other, 1 = main (boot PPU thread), 2 = HighGraphics. */
+static PPUW_TLS int s_ppuw_role = 0;
+enum { PPUW_ROLE_MAIN = 1, PPUW_ROLE_HG = 2, PPUW_ROLES = 2 };
+static unsigned long long s_ppuw_us[PPUW_N];                 /* all threads (background sum) */
+static unsigned long long s_ppuw_role_us[PPUW_ROLES][PPUW_N]; /* main, HighGraphics */
+
+void ppu_wait_prof_set_role(const char* guest_name)
+{
+    if (!ppu_wait_prof_on || !guest_name) return;
+    if (!strcmp(guest_name, "HighGraphics")) s_ppuw_role = PPUW_ROLE_HG;
+}
 
 void ppu_wait_begin_slow(PpuWaitTok* k)
 {
@@ -577,8 +588,10 @@ void ppu_wait_end_slow(PpuWaitTok k, int kind)
         const unsigned long long d = ps3_qpc_us() - k.t0;
 #ifdef _WIN32
         InterlockedExchangeAdd64((volatile LONG64*)&s_ppuw_us[kind], (LONG64)d);
+        if (s_ppuw_role) InterlockedExchangeAdd64((volatile LONG64*)&s_ppuw_role_us[s_ppuw_role - 1][kind], (LONG64)d);
 #else
-        __atomic_fetch_add(&s_ppuw_us[kind], d, __ATOMIC_RELAXED);
+        __atomic_fetch_add((unsigned long long*)&s_ppuw_us[kind], d, __ATOMIC_RELAXED);
+        if (s_ppuw_role) __atomic_fetch_add((unsigned long long*)&s_ppuw_role_us[s_ppuw_role - 1][kind], d, __ATOMIC_RELAXED);
 #endif
     }
 }
@@ -603,7 +616,7 @@ static DWORD WINAPI ppuprof_proc(LPVOID arg)
     static HANDLE last_h[PPU_THREAD_MAX];
     static unsigned long long last_cpu[PPU_THREAD_MAX];
     unsigned long long last_wall = ps3_qpc_us();
-    unsigned last_frames = ppu_wait_prof_frames_fn ? ppu_wait_prof_frames_fn() : 0u;
+    unsigned last_frames = 0; int have_frames = 0;
     unsigned long long last_main = ppuprof_cpu100(s_ppuprof_main_h);
     for (;;) {
         Sleep(5000);
@@ -630,17 +643,31 @@ static DWORD WINAPI ppuprof_proc(LPVOID arg)
             if (pct > 5.0 && wl < sizeof(workers) - 48)
                 wl += (size_t)snprintf(workers + wl, sizeof(workers) - wl, " tid%d(%s)=%.1f%%", i + 1, nm, pct);
         }
-        const unsigned frames_now = ppu_wait_prof_frames_fn ? ppu_wait_prof_frames_fn() : 0u;
-        const unsigned frames = frames_now - last_frames;
-        last_frames = frames_now;
-        double ms[PPUW_N];
-        for (int k = 0; k < PPUW_N; k++)
-            ms[k] = (double)InterlockedExchange64((volatile LONG64*)&s_ppuw_us[k], 0) / 1000.0
-                    / (double)(frames ? frames : 1u);
-        fprintf(stderr, "[PPU-PROF] t=%llu main_cpu=%.1f%% frames=%u per-frame ms: usleep %.2f | flip_wait %.2f"
-                        " | evq %.2f | sync %.2f | spurs %.2f | gcm_pump %.2f | workers:%s%c",
-                (unsigned long long)GetTickCount64(), main_pct, frames,
-                ms[PPUW_USLEEP], ms[PPUW_FLIP], ms[PPUW_EVQ], ms[PPUW_SYNC], ms[PPUW_SPURS], ms[PPUW_PUMP],
+        unsigned frames = 0;
+        if (ppu_wait_prof_frames_fn) {
+            const unsigned now = ppu_wait_prof_frames_fn();
+            if (!have_frames) { have_frames = 1; last_frames = now; }   /* rebase on first sight */
+            frames = now - last_frames;
+            last_frames = now;
+        }
+        const double div = (double)(frames ? frames : 1u) * 1000.0;   /* us -> ms per frame */
+        double all[PPUW_N], mainr[PPUW_N], hgr[PPUW_N];
+        for (int k = 0; k < PPUW_N; k++) {
+            all[k]   = (double)InterlockedExchange64((volatile LONG64*)&s_ppuw_us[k], 0) / div;
+            mainr[k] = (double)InterlockedExchange64((volatile LONG64*)&s_ppuw_role_us[0][k], 0) / div;
+            hgr[k]   = (double)InterlockedExchange64((volatile LONG64*)&s_ppuw_role_us[1][k], 0) / div;
+        }
+        fprintf(stderr, "[PPU-PROF] t=%llu frames=%u main_cpu=%.1f%% | main per-frame ms: usleep %.2f flip_wait %.2f"
+                        " evq %.2f sync %.2f spurs %.2f gcm_pump %.2f%c",
+                (unsigned long long)GetTickCount64(), frames, main_pct,
+                mainr[PPUW_USLEEP], mainr[PPUW_FLIP], mainr[PPUW_EVQ], mainr[PPUW_SYNC], mainr[PPUW_SPURS],
+                mainr[PPUW_PUMP], 10);
+        fprintf(stderr, "[PPU-PROF] HighGraphics per-frame ms: usleep %.2f flip_wait %.2f evq %.2f sync %.2f"
+                        " spurs %.2f gcm_pump %.2f%c",
+                hgr[PPUW_USLEEP], hgr[PPUW_FLIP], hgr[PPUW_EVQ], hgr[PPUW_SYNC], hgr[PPUW_SPURS], hgr[PPUW_PUMP], 10);
+        fprintf(stderr, "[PPU-PROF] all threads per-frame ms (background sum): usleep %.2f flip_wait %.2f"
+                        " evq %.2f sync %.2f spurs %.2f gcm_pump %.2f | workers:%s%c",
+                all[PPUW_USLEEP], all[PPUW_FLIP], all[PPUW_EVQ], all[PPUW_SYNC], all[PPUW_SPURS], all[PPUW_PUMP],
                 workers[0] ? workers : " none", 10);
         last_wall = wall;
     }
@@ -661,6 +688,7 @@ void ppu_wait_prof_init_main(void)
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
                          &s_ppuprof_main_h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
     ppu_wait_prof_on = 1;   /* before any guest thread exists: every thread sees the same setting */
+    s_ppuw_role = PPUW_ROLE_MAIN;   /* this is the boot ("main") PPU thread */
     HANDLE th = CreateThread(NULL, 0, ppuprof_proc, NULL, 0, NULL);
     if (th) CloseHandle(th);
 }

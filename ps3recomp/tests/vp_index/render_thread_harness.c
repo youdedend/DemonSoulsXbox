@@ -21,6 +21,9 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <sched.h>
 #include "rsx_render_pipe.h"
 
 static int fails = 0, checks = 0;
@@ -141,7 +144,7 @@ static void test_stats(void)
  * live_mutant=1 marks the live counter instead (must be detected). */
 typedef struct {
     volatile unsigned live_fc;     /* guest flip counter (producer thread advances it) */
-    volatile int      hold;        /* consumer spins while set */
+    atomic_int        hold;        /* consumer spins while set (atomic: the main thread clears it) */
     unsigned          job_fc[2];   /* fc snapshot per bank (written before publish) */
 } FlipW;
 
@@ -149,7 +152,7 @@ static void flip_consumer(void* ctx, unsigned bank, uint64_t seq)
 {
     FlipW* f = (FlipW*)ctx;
     (void)seq;
-    while (f->hold) spin(100);
+    while (atomic_load(&f->hold)) spin(100);
     (void)bank;
 }
 
@@ -181,7 +184,7 @@ static int test_flip_attribution(int live_mutant)
     } while (0)
 
     /* Flip 1: submit, then the guest advances to 2 while job 1 is held in flight. */
-    f.live_fc = 1; f.hold = 1;
+    f.live_fc = 1; atomic_store(&f.hold, 1);
     CHECK(ready_for(f.live_fc, last_submitted, last_presented, any), "flip attr: flip 1 rejected at first submit");
     f.job_fc[1] = f.live_fc; last_submitted = f.live_fc;
     CHECK(rp_submit(&p, 1), "flip attr: submit 1 failed");
@@ -192,7 +195,7 @@ static int test_flip_attribution(int live_mutant)
     CHECK(ready_for(f.live_fc, last_submitted, last_presented, any),
           "flip attr: flip 2 falsely rejected while flip 1 is in flight");
 
-    f.hold = 0;
+    atomic_store(&f.hold, 0);
     FLIP_APPLY();
     CHECK(np == 1 && presented[0] == 1,
           "flip attr: job 1 marked flip %u (expected 1, live would be %u)",
@@ -202,13 +205,128 @@ static int test_flip_attribution(int live_mutant)
     CHECK(ready_for(f.live_fc, last_submitted, last_presented, any), "flip attr: flip 2 rejected after flip 1 completed");
     f.job_fc[0] = f.live_fc; last_submitted = f.live_fc;                /* seq 2 -> bank 0 */
     CHECK(rp_submit(&p, 2), "flip attr: submit 2 failed");
-    f.hold = 0;
+    atomic_store(&f.hold, 0);
     FLIP_APPLY();
     CHECK(np == 2 && presented[1] == 2, "flip attr: job 2 marked flip %u (expected 2)", np > 1 ? presented[1] : 0u);
     CHECK(np == 2, "flip attr: %d flips presented of 2 submitted (100%% required)", np);
 
     rp_shutdown(&p);
     #undef FLIP_APPLY
+    return fails - fails0;
+}
+
+
+/* ---- 2-bank GPU fence invariant (rsx_d3d12_backend.c: s_parity_fence, gpu_wait_parity) ----
+ * The CPU pipe (I1/I2) only proves the CPU has finished a bank's job. The GPU may still read
+ * that bank after its job is done on the CPU. A simulated GPU queue here executes each job's
+ * reads of its bank in order, with random lag. Like rt_run_job, the consumer publishes
+ * fence[b] (the job's GPU value) after its work and before the pipe marks the job done.
+ * Like rt_submit, the producer waits until gpu_completed >= fence[b] before rewriting bank b.
+ *
+ * Checked, per frame:
+ *   - at every bank write, the job that used the bank is complete on the CPU (done >= K-1)
+ *     and on the GPU (gpu_completed >= fence[b]);
+ *   - the GPU, when it finishes a job, still finds that job's seq in the bank it read;
+ *   - the CPU job finds its own seq in its bank; all jobs run once, in order.
+ * Negative control: skipping the GPU wait must make the GPU or the invariant see stale data. */
+typedef struct {
+    atomic_uint_least64_t bank[2];       /* seq the producer recorded into each bank */
+    uint64_t fence[2];                   /* consumer: GPU value of the last job on bank b (set before done) */
+    atomic_uint_least64_t gpu_completed; /* GPU: every item <= this value has finished */
+    atomic_uint_least64_t pushed;        /* consumer: items queued so far */
+    atomic_int quit;
+    uint64_t *q_job;                     /* queue, indexed by seq-1 (no wrap) */
+    atomic_uint_least64_t gpu_read_errors, cpu_data_errors, inv_cpu, inv_gpu, gate_waits;
+} GpuW;
+
+static void gpu_consumer(void* ctx, unsigned bank, uint64_t seq)
+{
+    GpuW* g = (GpuW*)ctx;
+    (void)bank;
+    const unsigned b = (unsigned)((seq - 1) & 1u);
+    if (atomic_load_explicit(&g->bank[b], memory_order_relaxed) != seq)
+        atomic_fetch_add(&g->cpu_data_errors, 1);
+    g->q_job[seq - 1] = seq;
+    g->fence[b] = seq;                   /* GPU value of this job: one item per job, value = seq */
+    atomic_store_explicit(&g->pushed, seq, memory_order_release);
+}
+
+static void* gpu_thread(void* arg)
+{
+    GpuW* g = (GpuW*)arg;
+    uint64_t popped = 0;
+    for (;;) {
+        const uint64_t pushed = atomic_load_explicit(&g->pushed, memory_order_acquire);
+        if (popped < pushed) {
+            const uint64_t k = g->q_job[popped];
+            /* random GPU lag, sometimes long enough to overlap the producer's next write */
+            if (rnd() % 6 == 0) spin(40000); else spin(rnd() % 400);
+            const unsigned b = (unsigned)((k - 1) & 1u);
+            if (atomic_load_explicit(&g->bank[b], memory_order_relaxed) != k)
+                atomic_fetch_add(&g->gpu_read_errors, 1);
+            popped++;
+            atomic_store_explicit(&g->gpu_completed, k, memory_order_release);
+        } else if (atomic_load(&g->quit)) {
+            break;
+        } else {
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static int test_gpu_fence(uint64_t frames, int skip_gpu_wait, int threaded)
+{
+    const int fails0 = fails;
+    GpuW g; memset(&g, 0, sizeof g);
+    g.q_job = (uint64_t*)calloc(frames + 2, sizeof(uint64_t));
+    CHECK(g.q_job != NULL, "gpu fence: alloc failed");
+    if (!g.q_job) return fails - fails0;
+    atomic_store(&g.bank[0], 1);          /* record job 1 into bank 0 before the first submit */
+    RenderPipe p; rp_init(&p, threaded, gpu_consumer, &g);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, gpu_thread, &g) == 0, "gpu fence: thread start failed");
+
+    for (uint64_t K = 1; K <= frames; K++) {
+        CHECK(rp_submit(&p, K), "gpu fence: submit %llu rejected", (unsigned long long)K);
+        if (K == frames) break;
+        /* record job K+1 into bank K&1; that bank was last used by job K-1 */
+        const unsigned nb = (unsigned)(K & 1u);
+        if (!skip_gpu_wait) {
+            const uint64_t want = g.fence[nb];
+            while (atomic_load_explicit(&g.gpu_completed, memory_order_acquire) < want) {
+                atomic_fetch_add(&g.gate_waits, 1);
+                sched_yield();
+            }
+        }
+        /* invariant at the write: job K-1 complete on CPU and on GPU */
+        rp_lock(&p);
+        const uint64_t done = p.done;
+        rp_unlock(&p);
+        if (done + 1 < K) atomic_fetch_add(&g.inv_cpu, 1);
+        if (atomic_load(&g.gpu_completed) < g.fence[nb]) atomic_fetch_add(&g.inv_gpu, 1);
+        atomic_store_explicit(&g.bank[nb], K + 1, memory_order_relaxed);
+    }
+
+    rp_drain(&p);
+    while (atomic_load(&g.gpu_completed) < frames) sched_yield();
+    atomic_store(&g.quit, 1);
+    pthread_join(th, NULL);
+    const uint64_t gre = atomic_load(&g.gpu_read_errors), cde = atomic_load(&g.cpu_data_errors);
+    const uint64_t ic = atomic_load(&g.inv_cpu), ig = atomic_load(&g.inv_gpu);
+    const uint64_t gw = atomic_load(&g.gate_waits);
+    printf("%-30s frames %llu, gate spins %llu, gpu stale reads %llu, cpu data errors %llu, "
+           "invariant CPU %llu GPU %llu\n",
+           skip_gpu_wait ? "gpu fence (mutant: skipped)" : "gpu fence (2 banks)",
+           (unsigned long long)frames, (unsigned long long)gw, (unsigned long long)gre,
+           (unsigned long long)cde, (unsigned long long)ic, (unsigned long long)ig);
+    CHECK(gre == 0, "gpu fence: %llu GPU reads found a bank already rewritten", (unsigned long long)gre);
+    CHECK(cde == 0, "gpu fence: %llu CPU jobs found a foreign seq", (unsigned long long)cde);
+    CHECK(ic == 0 && ig == 0, "gpu fence: bank written before CPU (%llu) or GPU (%llu) completion",
+          (unsigned long long)ic, (unsigned long long)ig);
+    CHECK(p.done == frames, "gpu fence: executed %llu of %llu", (unsigned long long)p.done, (unsigned long long)frames);
+    rp_shutdown(&p);
+    free(g.q_job);
     return fails - fails0;
 }
 
@@ -239,6 +357,16 @@ int main(int argc, char** argv)
     test_stats();
     test_sequencing();
     test_flip_attribution(0);
+    test_gpu_fence(12000, 0, 1);
+    test_gpu_fence(12000, 0, 0);
+    {   /* negative control: skipping the GPU wait must be caught (stale GPU reads or invariant) */
+        const int before = fails;
+        quiet = 1;
+        const int n = test_gpu_fence(12000, 1, 1);
+        quiet = 0;
+        fails = before;   /* the mutant's failures are expected; do not count them */
+        CHECK(n > 0, "gpu fence negative control: skipped GPU wait NOT detected");
+    }
     {   /* negative control: marking the live counter must be caught by the same test */
         const int before = fails;
         quiet = 1;

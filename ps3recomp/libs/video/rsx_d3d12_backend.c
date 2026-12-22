@@ -2253,6 +2253,50 @@ guest_init_unavailable:
 
 /* The sentinel must be handled before any ordering comparison. The latch
  * prevents repeated waits/logging and is reset with the rest of s_d3d on init. */
+/* One monotonic GPU fence sequence for every Signal on cmd_queue. The fence's completed
+ * value only moves forward if signals are issued in increasing order, so every signal
+ * (frame end, wait_for_gpu, per-bank job end) takes its value from this counter. */
+static volatile LONG64 s_gpu_fence_seq = 0;
+/* GPU completion value of the last job on each recording bank (bank = (job-1)&1). Written
+ * by the render thread after the job's ExecuteCommandLists and before the pipe marks the
+ * job done; read by the producer after rt_wait_slot (which takes the pipe lock). */
+static u64 s_parity_fence[2] = {0, 0};
+static HANDLE s_prod_fence_event = NULL;   /* producer-owned: never shared with fence_event */
+static volatile LONG64 s_gpu_par_wait_ns = 0, s_gpu_par_waits = 0, s_gpu_legacy_waits = 0;
+
+static u64 gpu_fence_signal(void)
+{
+    const u64 v = (u64)InterlockedIncrement64(&s_gpu_fence_seq);
+    s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, v);
+    return v;
+}
+
+/* Producer: block until the GPU has finished the last job that used bank b. Steady state
+ * returns at once (the job is 2 frames old); a stall shows up in gpu_par_wait on [RTHREAD]. */
+static void gpu_wait_parity(unsigned b, volatile LONG64* counter)
+{
+    const u64 want = s_parity_fence[b & 1u];
+    if (!want || !s_d3d.fence) return;
+    if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= want) return;
+    if (!s_prod_fence_event) s_prod_fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!s_prod_fence_event) return;
+    const uint64_t t0 = rp_now_ns();
+    for (int tries = 0; tries < 3; tries++) {
+        s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, want, s_prod_fence_event);
+        DWORD r = WaitForSingleObject(s_prod_fence_event, 2000);
+        if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= want) break;
+        if (r == WAIT_TIMEOUT) {
+            printf("[RTHREAD] gpu bank %u wait STUCK %ds: want %llu got %llu\n", b & 1u, 2 * (tries + 1),
+                   (unsigned long long)want,
+                   (unsigned long long)s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence));
+            fflush(stdout);
+        }
+    }
+    InterlockedIncrement64(&s_gpu_par_waits);
+    if (counter) InterlockedIncrement64(counter);
+    InterlockedAdd64(&s_gpu_par_wait_ns, (LONG64)(rp_now_ns() - t0));
+}
+
 static int fence_completed(u64 *completed)
 {
     if (InterlockedCompareExchange(&s_d3d.fence_device_lost, 0, 0)) return 0;
@@ -2280,8 +2324,7 @@ static void wait_for_gpu_body(void)
     u64 completed;
     u32 fi = s_d3d.frame_index;
     if (!fence_completed(&completed)) return;
-    s_d3d.fence_values[fi]++;
-    s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, s_d3d.fence_values[fi]);
+    s_d3d.fence_values[fi] = gpu_fence_signal();
     if (!fence_completed(&completed)) return;
     if (completed < s_d3d.fence_values[fi]) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
@@ -2304,23 +2347,25 @@ static void move_to_next_frame(void)
 {
     u64 completed;
     if (!fence_completed(&completed)) return;
-    u64 current_fence = s_d3d.fence_values[s_d3d.frame_index];
-    s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, current_fence);
+    /* The buffer this frame rendered to is marked with a fresh value that is signalled after
+     * all of the frame's work. Then wait for the NEW buffer's previous value (equal to the
+     * same value when the index did not change, i.e. no Present this frame). */
+    const u32 old = s_d3d.frame_index;
+    const u64 mine = gpu_fence_signal();
     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
+    const u64 want = s_d3d.fence_values[s_d3d.frame_index];
+    s_d3d.fence_values[old] = mine;
     if (!fence_completed(&completed)) return;
-    if (completed < s_d3d.fence_values[s_d3d.frame_index]) {
-        s_d3d.fence->lpVtbl->SetEventOnCompletion(
-            s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index], s_d3d.fence_event);
+    if (completed < want) {
+        s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, want, s_d3d.fence_event);
         DWORD result = WaitForSingleObject(s_d3d.fence_event, 2000);
         if (!fence_completed(&completed)) return;
         if (result == WAIT_TIMEOUT) {
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             printf("[D3D12] FENCE STUCK 2s: want %llu got %llu removed=0x%08lX\n",
-                   (unsigned long long)s_d3d.fence_values[s_d3d.frame_index],
-                   (unsigned long long)completed, (unsigned long)rr);
+                   (unsigned long long)want, (unsigned long long)completed, (unsigned long)rr);
         }
     }
-    s_d3d.fence_values[s_d3d.frame_index] = current_fence + 1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -8396,8 +8441,12 @@ prep_reuse_done:
                     1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
             { uint64_t rt_sw = 0, rt_busy = 0, rt_jobs = 0;
               rp_take_stats(&s_rp, &rt_sw, &rt_busy, &rt_jobs);
-              fprintf(stderr, "[RTHREAD] on=%d submit_wait=%.2f/frame ren_busy=%.2f/frame%c",
-                      s_rp.threaded, (double)rt_sw / 1e6 / nfr, (double)rt_busy / 1e6 / nfr, 10); }
+              const u64 gpw_ns = (u64)InterlockedExchange64(&s_gpu_par_wait_ns, 0);
+              const u64 gpw_n  = (u64)InterlockedExchange64(&s_gpu_par_waits, 0);
+              const u64 leg_n  = (u64)InterlockedExchange64(&s_gpu_legacy_waits, 0);
+              fprintf(stderr, "[RTHREAD] on=%d submit_wait=%.2f/frame ren_busy=%.2f/frame gpu_par_wait=%.2f/frame (%llu blocked, legacy_vb %llu)%c",
+                      s_rp.threaded, (double)rt_sw / 1e6 / nfr, (double)rt_busy / 1e6 / nfr,
+                      (double)gpw_ns / 1e6 / nfr, (unsigned long long)gpw_n, (unsigned long long)leg_n, 10); }
             /* [FIFO-SPLIT] ms per frame. fifo_walk is the whole rsx-fifo-work
              * (it contains vp_cb); execute is render_frame minus the prepass,
              * so it includes flip/present work too. */
@@ -8936,6 +8985,10 @@ static void rt_run_job(void* ctx, unsigned bank, uint64_t seq)
     s_cons_active = 1;
     j->device_lost = 0; j->presented = 0;
     const int ok = render_frame_body();
+    /* Per-bank GPU fence: this job's ExecuteCommandLists are all queued before this signal, so
+     * the value completes when the GPU has finished reading bank b. Stored before the pipe marks
+     * the job done, so the producer sees it after rt_wait_slot. */
+    s_parity_fence[b] = gpu_fence_signal();
     j->device_lost = !ok;
     j->presented   = ok && j->mark_flip;
     if (ok) {
@@ -9039,6 +9092,9 @@ static void rt_submit(int present, int mark)
         vc_arena_frame_end();
     }
     rt_sync_flow();
+    /* Recording now goes to the other bank. Its previous job (seq-1) is complete on the CPU,
+     * but the GPU may still read it: wait for that job's GPU fence before any write. */
+    gpu_wait_parity(seq & 1u, NULL);
     /* Recording now goes to the other bank: reset it (its job is complete). */
     s_prod_bk = &s_banks[seq & 1u];
     FrameBank* nb = s_prod_bk;
@@ -9352,7 +9408,7 @@ static void read_rsx_vertex(const rsx_state* state, u32 vindex, BasicVertex* out
  * actually written (clamped to the remaining per-frame buffer). */
 static u32 upload_vertices_from_rsx(u32 first, u32 count)
 {
-    if (!s_rt_legacy_guard) { rp_drain(&s_rp); s_rt_legacy_guard = 1; }   /* legacy vb is not banked */
+    if (!s_rt_legacy_guard) { rp_drain(&s_rp); gpu_wait_parity((unsigned)((s_rt_seq - 1) & 1u), &s_gpu_legacy_waits); s_rt_legacy_guard = 1; }   /* legacy vb is not banked: CPU and GPU must both be done with it */
     BasicVertex* verts = (BasicVertex*)((u8*)s_d3d.vb_mapped + BK->vb_offset);
     u32 max_verts = (MAX_VERTICES * VERTEX_STRIDE - BK->vb_offset) / sizeof(BasicVertex);
     if (count > max_verts) count = max_verts;
@@ -9371,7 +9427,7 @@ static u32 upload_quads_from_rsx(u32 first, u32 count)
 {
     const rsx_state* state = CUR_RST;
     u32 quads = count / 4;
-    if (!s_rt_legacy_guard) { rp_drain(&s_rp); s_rt_legacy_guard = 1; }   /* legacy vb is not banked */
+    if (!s_rt_legacy_guard) { rp_drain(&s_rp); gpu_wait_parity((unsigned)((s_rt_seq - 1) & 1u), &s_gpu_legacy_waits); s_rt_legacy_guard = 1; }   /* legacy vb is not banked: CPU and GPU must both be done with it */
     u32 max_verts = (MAX_VERTICES * VERTEX_STRIDE - BK->vb_offset) / sizeof(BasicVertex);
     if (quads * 6 > max_verts) { s_drop_draws++; vbfull_warn(quads * 6, max_verts); quads = max_verts / 6; }
     BasicVertex* verts = (BasicVertex*)((u8*)s_d3d.vb_mapped + BK->vb_offset);
@@ -12141,6 +12197,7 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.root_signature) s_d3d.root_signature->lpVtbl->Release(s_d3d.root_signature);
     if (s_d3d.fence) s_d3d.fence->lpVtbl->Release(s_d3d.fence);
     if (s_d3d.fence_event) CloseHandle(s_d3d.fence_event);
+    if (s_prod_fence_event) { CloseHandle(s_prod_fence_event); s_prod_fence_event = NULL; }
     if (s_d3d.cmd_list) s_d3d.cmd_list->lpVtbl->Release(s_d3d.cmd_list);
     if (s_d3d.tex_ring) s_d3d.tex_ring->lpVtbl->Release(s_d3d.tex_ring);
     for (u32 i = 0; i < FRAME_COUNT; i++) {
