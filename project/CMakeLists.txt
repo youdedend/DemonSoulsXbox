@@ -366,7 +366,18 @@ elseif(PS3RECOMP_UWP)
         "${CMAKE_CURRENT_SOURCE_DIR}/../xbox/XboxShell.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../xbox/uwp_fs.c"
         "${CMAKE_CURRENT_SOURCE_DIR}/../xbox/ui/ui_d3d12.cpp"
+        # In-game mod menu (DES_MODMENU, default 0). Every entry point returns at once unless the variable is 1;
+        # the lazy overlay arbiter (ds_overlay.cpp) allocates nothing until something posts a picture.
+        ds_overlay.cpp
+        ds_modmenu.cpp          # settings, menu state machine, CPU overlay
+        ds_modmenu_ui.cpp       # UI toolkit: TrueType text (stb_truetype) + panel drawing, pure CPU
+        ds_modmenu_world.cpp    # Teleport page: guest calls, safe-to-act, queue
+        ds_modmenu_items.cpp    # Items page: give via AddInventoryItem, inventory read-back
+        ds_modmenu_spawnpage.cpp   # Spawn page: clone a placed enemy part with the game's creators
+        ds_modmenu_spawn.cpp    # spawn research spike (DES_MODMENU_TEST_SPAWN only)
     )
+    # the mod menu's text uses stb_truetype.h (public domain), which lives with the font library
+    set_source_files_properties(ds_modmenu_ui.cpp PROPERTIES INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/font")
     add_executable(${PROJECT_NAME} ${DS_SOURCES})
     set_target_properties(${PROJECT_NAME} PROPERTIES WIN32_EXECUTABLE TRUE)
     set_source_files_properties(${DS_RUNNER} PROPERTIES COMPILE_DEFINITIONS "main=ds_boot_main")

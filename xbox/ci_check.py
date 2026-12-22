@@ -261,6 +261,28 @@ else:
         except OSError:
             pass
 print()
+print("== In-game mod menu input: chord, masking, edges (DES_MODMENU, controller-only) ==")
+# ps3recomp/libs/input/modmenu_input.h is the pure SELECT+L3 chord / stale-button / edge logic that cellPad.c feeds
+# on UWP. Its upstream test drives it on any host with no game and no window.
+if _cc is None:
+    print("  skip no host C compiler; mod menu input test not run")
+else:
+    _mexe = os.path.join(ROOT, "ps3recomp", "libs", "input", "tests", ".modmenu_input_test_bin")
+    _mb = subprocess.run([_cc, "-std=c11", "-Wall", "-Wextra",
+                          "-I" + os.path.join(ROOT, "ps3recomp", "libs", "input"),
+                          os.path.join(ROOT, "ps3recomp", "libs", "input", "tests", "test_modmenu_input.c"),
+                          "-o", _mexe], capture_output=True, text=True)
+    if _mb.returncode != 0:
+        check(False, "mod menu input test did not compile: " + _mb.stderr.strip()[:400])
+    else:
+        _mr = subprocess.run([_mexe], capture_output=True, text=True)
+        check(_mr.returncode == 0 and "ok" in _mr.stdout,
+              "mod menu input: SELECT+L3 chord latches after the hold, stale buttons hidden, Circle closes")
+        try:
+            os.remove(_mexe)
+        except OSError:
+            pass
+print()
 print("== Xbox filesystem roots: custom selection and EBOOT layout ==")
 _path_test = os.path.join(XBOX, "tests", "test_xbox_paths.cpp")
 if _cc is None:

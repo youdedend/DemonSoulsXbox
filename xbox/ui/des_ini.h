@@ -72,6 +72,9 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"DES_TEXPACK_MB", "Texture Pack VRAM Cap", "1024",
             "VRAM budget for HD texture replacements. Textures past the cap use the game's own. Keep 1024 MB or lower on Series S (5 GiB limit).", true,
             {{"512", "512 MB"}, {"1024", "1024 MB (Default)"}, {"1536", "1536 MB"}, {"2048", "2048 MB"}}});
+        f.push_back({"DES_MODMENU", "In-Game Mod Menu", "0",
+            "OFF by default. ON: SELECT + L3 in-game opens the mod menu (World Tendency, Teleport, Items, Spawn, Cheats). Applies at next launch.", true,
+            {{"0", "OFF"}, {"1", "ON (SELECT + L3)"}}});
         return f;
     }();
     return fields;

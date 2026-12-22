@@ -553,16 +553,16 @@ static void TestDesIni() {
           "des.ini merge normalises CRLF to LF and keeps a last line without newline");
 
     const auto& f = DesFields();
-    CHECK(f.size() == 10 && f[5].key == "DES_GAMMA" && f[5].options.size() == 13 &&
+    CHECK(f.size() == 11 && f[5].key == "DES_GAMMA" && f[5].options.size() == 13 &&
           f[5].options.front().value == "0.80" && f[5].options.back().value == "1.40",
-          "des.ini table: 10 settings, gamma 0.80..1.40 in 0.05 steps");
+          "des.ini table: 11 settings, gamma 0.80..1.40 in 0.05 steps");
 
     UiModel m;
     m.SetDesFile(DesIniValues("TEX_DEPTH=7\nPS3_NO_SAIL=0\n"));
     for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
     CHECK(m.Apply(Action::SelectFolder) == UiModel::Effect::None && m.desPage(),
           "Y on Options opens Game settings");
-    CHECK(m.SettingsRows().size() == 10, "Game settings lists the ten des.ini settings");
+    CHECK(m.SettingsRows().size() == 11, "Game settings lists the eleven des.ini settings");
     CHECK(m.SettingsRows()[0].value == "ON (2048px PCF)",
           "an invalid value in des.ini shows the default, not the raw text");
     CHECK(m.SettingsRows()[7].value == "Enable", "PS3_NO_SAIL=0 shows Enable");
@@ -633,11 +633,11 @@ static void TestTexturePackSettings() {
     m.SetDesFile(DesIniValues("DES_TEXPACK=maybe\nDES_TEXPACK_MB=999\n"));
     for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
     m.Apply(Action::SelectFolder);
-    CHECK(m.desPage() && m.SettingsRows().size() == 10, "Game settings opens with all ten rows");
+    CHECK(m.desPage() && m.SettingsRows().size() == 11, "Game settings opens with all eleven rows");
     CHECK(m.SettingsRows()[8].value == "ON (LocalState\\textures)" && m.SettingsRows()[9].value == "1024 MB (Default)",
           "invalid texture pack values show the defaults, not the raw text");
-    for (int i = 0; i < 12; ++i) m.Apply(Action::Down);
-    CHECK(m.settingsFocus() == 9, "focus reaches the tenth row and stops there");
+    for (int i = 0; i < 9; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 9, "focus reaches DES_TEXPACK_MB (row 9)");
     CHECK(m.Apply(Action::Right) == UiModel::Effect::None && m.DesDirty().count("DES_TEXPACK_MB") == 1 &&
           m.DesDirty().at("DES_TEXPACK_MB") == "1536", "Right on the cap stages the next option (1536)");
     CHECK(m.SettingsRows()[9].value == "1536 MB", "the staged cap shows at once");
@@ -662,6 +662,57 @@ static void TestTexturePackSettings() {
     m2.Apply(Action::SelectFolder);
     CHECK(m2.SettingsRows()[9].value == "2048 MB", "a saved cap of 2048 shows as 2048 MB");
     CHECK(m2.SettingsRows()[8].value == "ON (LocalState\\textures)", "an unset switch shows its default, ON");
+}
+
+/* In-game mod menu row (DES_MODMENU, row 11): the table entry, the des.ini round trip, the invalid-value fallback on
+ * the page, and staging with Right (the switch is read at launch, so the note says so). */
+static void TestModMenuSetting() {
+    using namespace xbox::ui;
+    const auto& f = DesFields();
+    const DesField* mm = nullptr;
+    for (auto const& x : f) if (x.key == "DES_MODMENU") mm = &x;
+    CHECK(mm && f.size() == 11 && f[10].key == "DES_MODMENU", "DES_MODMENU is row 11 (index 10) of the des.ini table");
+    if (!mm) return;
+    CHECK(mm->label == "In-Game Mod Menu" && mm->defaultValue == "0" && mm->live,
+          "DES_MODMENU: label In-Game Mod Menu, default 0 (OFF), live");
+    CHECK(mm->options.size() == 2 && mm->options[0].value == "0" && mm->options[0].label == "OFF" &&
+          mm->options[1].value == "1" && mm->options[1].label == "ON (SELECT + L3)",
+          "DES_MODMENU: OFF and ON (SELECT + L3)");
+    CHECK(mm->note.find("SELECT + L3") != std::string::npos && mm->note.find("next launch") != std::string::npos,
+          "DES_MODMENU note names the chord and says it applies at next launch");
+
+    /* round trip: comments and unknown keys stay, the key parses back, and the labels resolve */
+    const std::string merged = DesIniMerge("# mine\nFOO=bar\n", {{"DES_MODMENU", "1"}});
+    CHECK(merged == "# mine\nFOO=bar\nDES_MODMENU=1\n",
+          "des.ini merge appends DES_MODMENU and keeps comments and unknown keys");
+    auto back = DesIniValues(merged);
+    CHECK(back["DES_MODMENU"] == "1" && back["FOO"] == "bar", "DES_MODMENU parses back after the merge");
+    CHECK(DesOptionIndex(*mm, "1") == 1 && DesOptionIndex(*mm, "2") < 0, "DesOptionIndex finds 1 and rejects 2");
+    CHECK(DesOptionLabel(*mm, "1") == "ON (SELECT + L3)" && DesOptionLabel(*mm, "0") == "OFF",
+          "DesOptionLabel shows the menu labels");
+
+    /* the page: absent or invalid values show OFF; Right stages ON; B saves */
+    UiModel m;
+    m.SetDesFile(DesIniValues("DES_MODMENU=maybe\n"));
+    for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
+    m.Apply(Action::SelectFolder);
+    CHECK(m.desPage() && m.SettingsRows().size() == 11, "Game settings opens with eleven rows");
+    CHECK(m.SettingsRows()[10].value == "OFF", "an invalid DES_MODMENU shows the default OFF");
+    for (int i = 0; i < 10; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 10, "focus reaches the eleventh row (DES_MODMENU) and stops there");
+    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 10, "Down on the last row stays put");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::None && m.DesDirty().count("DES_MODMENU") == 1 &&
+          m.DesDirty().at("DES_MODMENU") == "1", "Right stages ON (1)");
+    CHECK(m.SettingsRows()[10].value == "ON (SELECT + L3)", "the staged switch shows ON (SELECT + L3)");
+    CHECK(m.Apply(Action::Back) == UiModel::Effect::SaveDesIni && !m.desPage(), "B saves DES_MODMENU and leaves the page");
+    m.MarkDesSaved();
+    CHECK(m.DesDirty().empty(), "after the save the page holds the file's values");
+
+    UiModel m2;
+    m2.SetDesFile(DesIniValues(""));
+    for (int i = 0; i < 3; ++i) m2.Apply(Action::TabNext);
+    m2.Apply(Action::SelectFolder);
+    CHECK(m2.SettingsRows()[10].value == "OFF", "a des.ini without DES_MODMENU shows OFF (the default)");
 }
 
 int main() {
@@ -715,6 +766,7 @@ int main() {
     TestGuide();
     TestDesIni();
     TestTexturePackSettings();
+    TestModMenuSetting();
 
     if (failures) {
         std::printf("\nUI MODEL TEST FAILED (%d of %d)\n", failures, checks);

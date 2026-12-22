@@ -126,3 +126,17 @@ extern uint32_t  ppu_hle_inject_base;
 #ifdef __cplusplus
 }
 #endif
+
+/* The lifter's HEADER_PREAMBLE (tools/ppu_lifter.py) also bakes in PPU_THREAD_LOCAL and the 16-byte raw
+ * vector load/store used by the lifted VMX code, and project/ds_modmenu_world.cpp calls vm_raw_ld16. The stub
+ * carries the same names: the qualifier exactly, the raw helpers as a plain memcpy through vm_base (the real
+ * header uses relaxed atomic word accesses; nothing in CI runs guest code, so the copy is equivalent here). */
+#ifndef PPU_THREAD_LOCAL
+#  ifdef _MSC_VER
+#    define PPU_THREAD_LOCAL __declspec(thread)
+#  else
+#    define PPU_THREAD_LOCAL __thread
+#  endif
+#endif
+static inline void vm_raw_ld16(void* dst, uint64_t ea) { memcpy(dst, vm_base + (uint32_t)ea, 16); }
+static inline void vm_raw_st16(uint64_t ea, const void* src) { memcpy(vm_base + (uint32_t)ea, src, 16); }

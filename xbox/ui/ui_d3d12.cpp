@@ -837,11 +837,13 @@ std::string CompactPath(std::string path, size_t cap = 46) {
     return path.substr(0, cap / 2 - 2) + "..." + path.substr(path.size() - cap / 2);
 }
 
-/* Game settings holds ten rows. They all stay in the left column (rows 9 and up on Options go to
- * the right, where the focused-setting note is), so this page uses a tighter pitch. */
+/* Game settings holds eleven rows (row 11 is DES_MODMENU). They all stay in the left column (rows 9 and up on
+ * Options go to the right, where the focused-setting note is), so this page uses a tighter pitch: 57 px apart,
+ * 52 px tall. Row 10 (index 10) ends at y 908, inside the 940 px panel, and every row ends at x 924, short of the
+ * right column's note box (x 960 and up). */
 Rect DesRowRect(int index) {
-    const float top = 286.0f + (float)index * 63.0f;
-    return { 112.0f, top, 924.0f, top + 56.0f };
+    const float top = 286.0f + (float)index * 57.0f;
+    return { 112.0f, top, 924.0f, top + 52.0f };
 }
 
 /* Options > Game settings: the des.ini page. Same panels and row geometry as

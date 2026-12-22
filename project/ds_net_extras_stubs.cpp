@@ -2,7 +2,13 @@
  * They must preserve the original hook contracts when co-op/boss rush is off. */
 extern "C" {
 void br_lua_line(const char*) {}
+#ifdef PS3RECOMP_UWP
+/* UWP has no boss rush, but the per-step hook still reaches the mod menu (DES_MODMENU; zero work when off). */
+void dsmod_step_here(void);
+void br_step(void) { dsmod_step_here(); }
+#else
 void br_step(void) {}
+#endif
 int br_take_souls(void) { return 0; }
 void br_souls_done(int) {}
 void br_mark(int) {}

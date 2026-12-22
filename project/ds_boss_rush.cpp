@@ -39,7 +39,7 @@
 #endif
 extern "C" unsigned long long ps3_qpc_us(void);
 extern "C" void ps3_overlay_set(int line, const char* text);
-extern "C" void ps3_overlay_image(const void* rgba, int w, int h, float cx, float bottom, float height);
+#include "ds_overlay.h"   /* the one image slot, shared with the mod menu and trophy popup */
 
 namespace {
 struct Split { std::string name; unsigned long long total_us, seg_us; };
@@ -310,7 +310,7 @@ void show_image(const std::vector<Part>& l0, const std::vector<Part>& l1)
     const int pad = (int)(cell * 0.25f);
     const int W = (int)std::max(line_w(l0), line_w(l1)) + 2 * pad + 2;
     const int H = (int)(h0 + (h1 > 0 ? gap1 + h1 : 0)) + 2 * pad + 2;
-    if (W <= 2 * pad + 2 || W > 2048 || H > 512) { ps3_overlay_image(nullptr, 0, 0, 0, 0, 0); return; }
+    if (W <= 2 * pad + 2 || W > 2048 || H > 512) { ds_overlay_image(DS_OV_BOSSRUSH, nullptr, 0, 0, 0, 0, 0); return; }
     Canvas cv(W, H);
     const float shoff = cell * 0.05f;
     auto draw_line = [&](const std::vector<Part>& l, float y) {
@@ -336,14 +336,14 @@ void show_image(const std::vector<Part>& l0, const std::vector<Part>& l1)
         px[i * 4 + 3] = (unsigned char)std::min(255.0f, out_a * 255.0f + 0.5f);
     }
     // on screen: a cell of the font is about 37 px of a 720 px tall picture, whatever the window size
-    ps3_overlay_image(px.data(), W, H, 0.5f, 0.975f, H * (37.0f / cell) / 720.0f);
+    ds_overlay_image(DS_OV_BOSSRUSH, px.data(), W, H, 0.5f, 0.975f, H * (37.0f / cell) / 720.0f);
 }
 
 std::string g_show_last;   /* show(): the text last drawn (the image is redrawn only when it changes) */
 /* Back on the title screen or its menus: the timer goes away until the next "BRX ingame" (a game loaded). */
 void hide()
 {
-    ps3_overlay_image(nullptr, 0, 0, 0, 0, 0);
+    ds_overlay_image(DS_OV_BOSSRUSH, nullptr, 0, 0, 0, 0, 0);
     ps3_overlay_set(0, ""); ps3_overlay_set(1, ""); ps3_overlay_set(2, "");
     g_show_last.clear();
 }
@@ -454,8 +454,10 @@ extern "C" void br_lua_line(const char* line)
 }
 
 /* Every game step: refresh the clock; save the state every 5 s while running. */
+extern "C" void dsmod_step_here(void);   /* ds_modmenu.cpp (DES_MODMENU) */
 extern "C" void br_step(void)
 {
+    dsmod_step_here();   /* the mod menu's per-step part: first thing of the step, before any early return (zero work when DES_MODMENU is off) */
     if (!on()) return;
     Lock lk;
     ensure_loaded();

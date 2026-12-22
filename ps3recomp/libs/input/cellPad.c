@@ -45,6 +45,7 @@
 #include "ps3_sdl_lock.h"                  /* SDL is also pumped by the window thread */
 #include "../video/rsx_menu.h"             /* L3+R3 menu state shared with rsx_hud.c */
 #include "pad_input_map.h"                /* PS3_INPUT_MAP: keyboard/mouse/controller bindings */
+#include "modmenu_input.h"                /* Demon's Souls mod menu (DES_MODMENU): chord, stale buttons, menu edges */
 extern unsigned long long ps3_qpc_us(void);   /* cellGcmSys.c: the shared log clock (us) */
 
 /* L3+R3 in-game menu (owner request 2026-12-12): state lives here (the
@@ -2627,6 +2628,83 @@ void cellPad_poll(void)
  * were fixed.) These used to be redeclared here with a 64-bit address
  * parameter, which conflicts with the header now that it is included. */
 
+/* ---------------------------------------------------------------------------
+ * Mod menu input (Demon's Souls, project/ds_modmenu.cpp; opt-in with DES_MODMENU=1)
+ *
+ * g_ps3_modmenu_allow is set by the port when the menu is on (it stays 0 otherwise: then this is one load and a
+ * not-taken branch per poll, nothing else changes). The chord and the stale / edge logic are modmenu_input.h's.
+ * UWP is controller-only: the chord is SELECT + L3 on the packet itself, so no keyboard or desktop key-state API is
+ * read there (F10 is a desktop-only convenience; it is compiled out of PS3RECOMP_UWP builds).
+ * ------------------------------------------------------------------------- */
+volatile int      g_ps3_modmenu_allow;
+volatile int      g_ps3_modmenu_open;
+volatile int      g_ps3_modmenu_circle_back;   /* set by the menu while a sub-page is open: Circle then goes back instead of closing */
+volatile unsigned g_ps3_modmenu_ev[MM_EV_COUNT];   /* one counter per menu edge bit (MM_EV_*) */
+volatile unsigned g_ps3_modmenu_raw;     /* the last packet's buttons before the menu masked them (for tests / logs) */
+volatile unsigned g_ps3_modmenu_seen;    /* the buttons the game was handed after the menu's mask */
+static modmenu_in s_mm;
+#if defined(_WIN32)
+static volatile char s_mm_lock;
+#define MM_LOCK()   while (__atomic_test_and_set(&s_mm_lock, __ATOMIC_ACQUIRE)) { }
+#define MM_UNLOCK() __atomic_clear(&s_mm_lock, __ATOMIC_RELEASE)
+#else
+static atomic_flag s_mm_lock = ATOMIC_FLAG_INIT;
+#define MM_LOCK()   while (atomic_flag_test_and_set_explicit(&s_mm_lock, memory_order_acquire)) { }
+#define MM_UNLOCK() atomic_flag_clear_explicit(&s_mm_lock, memory_order_release)
+#endif
+/* digital bit -> pressure word, for the buttons the menu hides when PRESS_ON is set */
+static const struct { unsigned bit; u8 off; } s_mm_press[] = {
+    { 0x0020, CELL_PAD_BTN_OFFSET_PRESS_RIGHT }, { 0x0080, CELL_PAD_BTN_OFFSET_PRESS_LEFT },
+    { 0x0010, CELL_PAD_BTN_OFFSET_PRESS_UP },    { 0x0040, CELL_PAD_BTN_OFFSET_PRESS_DOWN },
+    { 0x1000, CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE }, { 0x2000, CELL_PAD_BTN_OFFSET_PRESS_CIRCLE },
+    { 0x4000, CELL_PAD_BTN_OFFSET_PRESS_CROSS }, { 0x8000, CELL_PAD_BTN_OFFSET_PRESS_SQUARE },
+    { 0x0400, CELL_PAD_BTN_OFFSET_PRESS_L1 },    { 0x0800, CELL_PAD_BTN_OFFSET_PRESS_R1 },
+    { 0x0100, CELL_PAD_BTN_OFFSET_PRESS_L2 },    { 0x0200, CELL_PAD_BTN_OFFSET_PRESS_R2 } };
+static void pad_modmenu_apply(CellPadData* data, u32 setting)
+{
+    static int log = -1;
+    if (log < 0) { const char* e = getenv("DES_MODMENU_LOG"); log = (e && *e == '1') ? 1 : 0; }
+    const unsigned raw = (unsigned)data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |
+                         ((unsigned)data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] << 8);
+#if defined(PS3RECOMP_UWP)
+    const int key = 0;   /* controller-only on Xbox: no keyboard state is read */
+#elif defined(_WIN32)
+    const int key = ((pad_key_script_active() || pad_host_window_focused()) && pad_key_down(VK_F10)) ? 1 : 0;   /* F10 */
+#else
+    const ps3_host_input* in = ps3_pad_host_input();
+    const int key = in ? (int)((atomic_load(&in->keys[3]) >> (0x6D & 31)) & 1u) : 0;   /* F10 */
+#endif
+    unsigned ev = 0, out;
+    int open, was_open;
+    MM_LOCK()
+    was_open = s_mm.open;
+    s_mm.circle_closes = !g_ps3_modmenu_circle_back;
+    out = modmenu_in_step(&s_mm, raw, key, (uint32_t)pad_now_ms(), &ev);
+    open = s_mm.open;
+    MM_UNLOCK();
+    if (ev) for (int b = 0; b < MM_EV_COUNT; b++)
+        if (ev & (1u << b)) __atomic_fetch_add(&g_ps3_modmenu_ev[b], 1u, __ATOMIC_RELAXED);
+    g_ps3_modmenu_open = open;
+    g_ps3_modmenu_raw = raw;
+    if (log && (open != was_open || ev))
+        fprintf(stderr, "[modmenu] pad: %s raw=0x%04X key=%d events=0x%X\n", open ? "OPEN" : "closed", raw, key, ev);
+    if (out != raw) {   /* the menu hides some or all of it */
+        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = (u16)(out & 0xFF);
+        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (u16)((out >> 8) & 0xFF);
+        if (setting & CELL_PAD_SETTING_PRESS_ON)
+            for (unsigned k = 0; k < sizeof s_mm_press / sizeof s_mm_press[0]; k++)
+                if ((raw & ~out) & s_mm_press[k].bit) data->button[s_mm_press[k].off] = 0;
+    }
+    if (open) {         /* the game sees a pad at rest */
+        data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = 128; data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 128;
+        data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = 128; data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = 128;
+        if (setting & CELL_PAD_SETTING_PRESS_ON)
+            for (int o = CELL_PAD_BTN_OFFSET_PRESS_RIGHT; o <= CELL_PAD_BTN_OFFSET_PRESS_R2; o++) data->button[o] = 0;
+    }
+    g_ps3_modmenu_seen = (unsigned)data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |
+                         ((unsigned)data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] << 8);
+}
+
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
     { static int _once = 0;
@@ -3015,6 +3093,8 @@ skip_inject: ;
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
         data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
     }
+    /* the mod menu (DES_MODMENU=1): chord, masking while open; one load when it is off */
+    if (port_no == 0 && __builtin_expect(g_ps3_modmenu_allow, 0)) pad_modmenu_apply(data, setting);
     }  /* end connected block */
 
 emit:
