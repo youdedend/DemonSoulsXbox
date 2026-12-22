@@ -1682,9 +1682,14 @@ static int init_d3d12(u32 width, u32 height)
          * D3D12 clips rasterization to the smallest bound attachment, and
          * this DSV is shared by every pass -- with a window-sized depth
          * buffer, draws into larger offscreen RTs (wave's 1920x1080 input
-         * image) were silently cropped to the window rect. */
-        depth_desc.Width              = 2048;
-        depth_desc.Height             = 2048;
+         * image) were silently cropped to the window rect.
+         * Floor 4096x2160: the 2048^2 shadow map still fits, and the internal
+         * resolution scale (DES_RES, up to 4K = 3.0x of 1280x720) renders
+         * offscreen targets up to 3840x2160 through this same DSV. Without the
+         * floor, a 1440p / 4K pass was clipped at 2048x2048 (the seam at 80%
+         * of the screen width at 1440p). */
+        depth_desc.Width              = width  > 4096u ? width  : 4096u;
+        depth_desc.Height             = height > 2160u ? height : 2160u;
         depth_desc.DepthOrArraySize   = 1;
         depth_desc.MipLevels          = 1;
         depth_desc.Format             = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -1715,7 +1720,8 @@ static int init_d3d12(u32 width, u32 height)
         s_d3d.device->lpVtbl->CreateDepthStencilView(
             s_d3d.device, s_d3d.depth_buffer, &dsv_desc, dsv_handle);
 
-        D3D_LOG("[D3D12] Depth buffer created (%ux%u D24S8)\n", width, height);
+        D3D_LOG("[D3D12] Depth buffer created (%ux%u D24S8)\n",
+                (unsigned)depth_desc.Width, (unsigned)depth_desc.Height);
     }
 
     /* Create command allocators and command list */

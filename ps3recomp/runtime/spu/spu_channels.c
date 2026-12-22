@@ -20,6 +20,8 @@
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/ps3_ftrace.h"
 #include "spu_overlay_residency.h"
+#include "spu_llar_backoff.h"   /* progressive backoff for an unchanged GETLLAR spin */
+#include "ps3emu/ps3_hires_pause.h"   /* PS3_HIRES_PAUSE_US, for the 1024+ unchanged-read step */
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -950,6 +952,39 @@ static SPU_NOINLINE_COLD void spu_spin_report(spu_context* ctx, uint32_t ea)
             m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
 }
 
+/* DES_SPU_SPIN_BACKOFF: the GETLLAR spin backoff (spu_llar_backoff.h). Default ON under PS3RECOMP_UWP, where a
+ * polling SPU must not hold a Zen 2 core; DES_SPU_SPIN_BACKOFF=0 turns it off there. Default OFF elsewhere, and
+ * =1 turns it on. Read once and cached; the disabled path is this one load and a branch. */
+static inline int spu_spin_backoff_on(void)
+{
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("DES_SPU_SPIN_BACKOFF");
+#if defined(PS3RECOMP_UWP)
+        v = !(e && *e == '0');
+#else
+        v = (e && *e == '1');
+#endif
+        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* The per-thread (last_ea, unchanged) state for the GETLLAR backoff. */
+static SPU_THREAD_LOCAL spu_llar_bo_state t_llar_bo = SPU_LLAR_BO_STATE_INIT;
+
+/* The backoff action, out of line. Called only after the line lock is released (see the GETLLAR case). */
+static __attribute__((noinline)) void spu_llar_bo_wait(int act)
+{
+    if (act == SPU_LLAR_BO_PAUSE) { PS3_HIRES_PAUSE_US(200); return; }
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
 /* fix 114: spu_mfc_atomic after its classification, shared by spu_mfc_atomic and the lifted-code entries
  * spu_wrch_mfc_getllar / spu_wrch_mfc_putllc / spu_wrch_light. One function, so its function-local
  * statics (the PS3_LOG_FIRST caps, the [spu-spin] counter) stay one object whichever entry inlines it.
@@ -1065,11 +1100,22 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
         /* fix 120: line -> local store AND the snapshot, from the same registers. Two memcpys let clang
          * rewrite the snapshot copy as a second read of `mem` (forwarding through the first copy), which is
          * exactly the two-read window described below; volatile 16-byte loads make the one read explicit. */
+        /* line_changed: any byte of this read differs from the previous snapshot (the backoff's "same line" test).
+         * It is taken from the same register copy that fills ls and resv_line, before the snapshot is overwritten. */
+        int line_changed = 0;
         {   typedef uint8_t spu_llar16 __attribute__((vector_size(16), aligned(1), may_alias));
             const volatile spu_llar16* const src = (const volatile spu_llar16*)mem;
             spu_llar16* const dl = (spu_llar16*)ls;
             spu_llar16* const ds = (spu_llar16*)ctx->resv_line;
-            for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) { const spu_llar16 v = src[i]; dl[i] = v; ds[i] = v; }
+            for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) {
+                const spu_llar16 v = src[i];
+                uint64_t old[2], nw[2];
+                memcpy(old, &ds[i], 16);
+                memcpy(nw, &v, 16);
+                line_changed |= (old[0] != nw[0]) | (old[1] != nw[1]);
+                dl[i] = v;
+                ds[i] = v;
+            }
         }
         /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
          * single atomic 128-byte read, so the reserved data and the reservation
@@ -1097,6 +1143,10 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
           if (ea != t_spin.ea) { t_spin.ea = ea; t_spin.n = 0; }
           else if (++t_spin.n == 4000000) spu_spin_report(ctx, ea); }
         if (!llar_fast) spu_lockline_unlock();
+        /* Progressive backoff for a spin on an unchanged line (spu_llar_backoff.h). It runs only here, after the
+         * unlock, so the thread never yields or pauses while it holds spu_lockline_lock(). */
+        { const int act = spu_llar_backoff_step(&t_llar_bo, ea, line_changed, spu_spin_backoff_on());
+          if (__builtin_expect(act != SPU_LLAR_BO_NONE, 0)) spu_llar_bo_wait(act); }
         /* SPU_LLARWATCH (fix 77: out of line). */
         if (spu_wrch_diag_on()) spu_atomic_diag_llarwatch(ctx, ea, lsa, ls, mem);
         return 1;

@@ -1,0 +1,54 @@
+/* Progressive backoff for an unchanged GETLLAR spin (spu_channels.c, spu_mfc_atomic_line).
+ *
+ * A guest SPU polling one 128-byte line with GETLLAR, over and over, with the line unchanged, is a spin-wait
+ * nobody is releasing. Without a backoff it burns a whole host core. This header is the pure state machine: it
+ * holds no host calls, so it is unit-tested on Linux (ps3recomp/runtime/spu/tests/test_llar_backoff.c).
+ *
+ * Per SPU thread it tracks (last_ea, unchanged). For each GETLLAR:
+ *   - a different ea, or any changed byte of the line, resets unchanged to 0 and returns NONE;
+ *   - the same ea with an unchanged line counts one more unchanged read:
+ *       fewer than 256   -> NONE   (zero overhead for real lock contention and short polls)
+ *       256 .. 1023      -> YIELD  (SwitchToThread on Windows, sched_yield elsewhere)
+ *       1024 and above   -> PAUSE  (PS3_HIRES_PAUSE_US(200): the core is released, and the wake-up is ~0.2 ms
+ *                                   after the line is written)
+ * The caller runs the action only after the line lock is released, so a thread never yields or pauses while it
+ * holds spu_lockline_lock(). When the feature is disabled the step returns NONE and does not touch the state. */
+#ifndef PS3RECOMP_SPU_LLAR_BACKOFF_H
+#define PS3RECOMP_SPU_LLAR_BACKOFF_H
+
+#include <stdint.h>
+
+#define SPU_LLAR_BO_NO_EA       0xFFFFFFFFu   /* never a 128-byte aligned guest EA: the "no previous read" state */
+#define SPU_LLAR_BO_YIELD_AT    256u
+#define SPU_LLAR_BO_PAUSE_AT    1024u
+
+enum {
+    SPU_LLAR_BO_NONE  = 0,
+    SPU_LLAR_BO_YIELD = 1,
+    SPU_LLAR_BO_PAUSE = 2
+};
+
+typedef struct spu_llar_bo_state {
+    uint32_t last_ea;     /* ea of the previous GETLLAR on this thread */
+    uint32_t unchanged;   /* consecutive GETLLARs on last_ea that found the line unchanged */
+} spu_llar_bo_state;
+
+#define SPU_LLAR_BO_STATE_INIT { SPU_LLAR_BO_NO_EA, 0u }
+
+/* One GETLLAR. line_changed is nonzero when any of the 128 bytes differs from the previous snapshot of this
+ * thread's reservation. Returns the action the caller must take after releasing the lock. */
+static inline int spu_llar_backoff_step(spu_llar_bo_state* s, uint32_t ea, int line_changed, int enabled)
+{
+    if (!enabled) return SPU_LLAR_BO_NONE;
+    if (ea != s->last_ea || line_changed) {
+        s->last_ea = ea;
+        s->unchanged = 0;
+        return SPU_LLAR_BO_NONE;
+    }
+    if (s->unchanged < UINT32_MAX) s->unchanged++;
+    if (s->unchanged >= SPU_LLAR_BO_PAUSE_AT) return SPU_LLAR_BO_PAUSE;
+    if (s->unchanged >= SPU_LLAR_BO_YIELD_AT) return SPU_LLAR_BO_YIELD;
+    return SPU_LLAR_BO_NONE;
+}
+
+#endif /* PS3RECOMP_SPU_LLAR_BACKOFF_H */
