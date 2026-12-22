@@ -260,5 +260,9 @@ u32 rsx_fp_program_layout(const u8* ucode, u32 max_bytes, u8* const_mask, u32 ma
 
 /* Kept from this tree (see the .c) -- used by rsx_d3d12_backend.c. */
 int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_out);
+/* Task 1: constant-block layout of the same walk, and a re-read of it. */
+#define RSX_FP_CONST_SKIP 0xFFFFFFFFu
+int rsx_fp_const_layout(const u8* ucode, u32 max_bytes, u32* offs, int max_out);
+void rsx_fp_read_consts_at(const u8* ucode, const u32* offs, int n, float* out);
 u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes);
 #endif /* PS3RECOMP_RSX_FP_DECOMPILER_H */

@@ -21,6 +21,7 @@
 #include <stdarg.h>
 #include "ps3emu/log_first.h"
 #include "rsx_d3d12_backend.h"
+#include "rsx_prep_reuse.h"
 #include "rsx_present_policy.h"
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
@@ -926,6 +927,8 @@ static double s_gpx_l_lsleep = 0.0, s_gpx_l_lpump = 0.0;
 static int s_gp_in_rf = 0;
 static u32 g_gp_frames = 0;
 static double s_perf_gpu = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_pso = 0.0;
+/* [FIFO-SPLIT] window: ms accumulated in vp_record_cb (all of it, and its FP-constant part). */
+static double s_fs_vpcb = 0.0, s_fs_fpcb = 0.0;
 static int s_perf_pso_calls = 0, s_perf_pso_miss = 0, s_perf_pso_hashbytes = 0;
 static u64    s_perf_nverts = 0;
 static u64    s_perf_texbytes = 0;
@@ -4530,7 +4533,47 @@ static void vti_ensure(void)
     s_vti_dirty = 0;
 }
 
+static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips);
+/* Task 2b: 1-entry last-lookup memo for vp_upload_tex_slot. Records the last
+ * slot returned from an already-bound-this-frame hit. A repeat call with the
+ * same (off, w, h, fmt, cube, mips) is answered from the slot only after the
+ * slot is re-checked: still used this frame, still holding that key/size/format/
+ * cube, and the frame sequence and the slot's own fields unchanged. A stale
+ * memo (different frame, or the slot was re-keyed or evicted) falls through
+ * to the full lookup, which is the reference path. */
+static struct { int valid; u32 off, w, h, fmt, mips; int cube; int slot; u64 frame; } s_tex_memo;
+static u32 s_tex_memo_hits = 0;   /* [FIFO-SPLIT] window */
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
+{
+    /* The debug remaps (TEX_OFF_BIAS, TEX_REMAP, TEX_NOCACHE, TEX_BUDGET) change what the
+     * full lookup answers, so the memo is off whenever one of them is set. */
+    static int memo_ok = -1;
+    if (memo_ok < 0) {
+        memo_ok = !(getenv("TEX_OFF_BIAS") || getenv("TEX_REMAP") || getenv("TEX_NOCACHE") || getenv("TEX_BUDGET"));
+    }
+    if (!memo_ok) return vp_upload_tex_slot_body(off, w, h, fmt, cube, mips);
+    if (s_tex_memo.valid && s_tex_memo.off == off && s_tex_memo.w == w && s_tex_memo.h == h
+        && s_tex_memo.fmt == fmt && s_tex_memo.cube == cube && s_tex_memo.mips == mips
+        && s_tex_memo.frame == (u64)s_d3d.frame_count) {
+        const int i = s_tex_memo.slot;
+        const VPTexSlot* c = &s_d3d.vp_tex[i];
+        if (c->res && c->used && c->key == off && c->w == w && c->h == h && c->fmt == fmt && c->cube == cube) {
+            s_tex_memo_hits++;
+            return i;   /* same answer the full lookup gives for a bound-this-frame slot */
+        }
+    }
+    s_tex_memo.valid = 0;
+    const int r = vp_upload_tex_slot_body(off, w, h, fmt, cube, mips);
+    if (r >= 0 && s_d3d.vp_tex[r].used) {
+        s_tex_memo.valid = 1; s_tex_memo.off = off; s_tex_memo.w = w; s_tex_memo.h = h;
+        s_tex_memo.fmt = fmt; s_tex_memo.cube = cube; s_tex_memo.mips = mips;
+        s_tex_memo.slot = r; s_tex_memo.frame = (u64)s_d3d.frame_count;
+    }
+    return r;
+}
+
+static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
      * tried against the TDR and does not help, because PERF shows the upload
@@ -5202,6 +5245,33 @@ typedef struct {
 } VPGenMemo;
 static VPGenMemo s_vpg;
 static u32 s_vp_frame_seq = 0;
+
+/* Task 1: FP inline-constant layout cache. rsx_fp_const_layout walks a program's
+ * ucode once per frame and keeps where each constant block sits; later draws of
+ * the same program in that frame re-read only those blocks (live values, so an
+ * in-place patch still reaches the shader). The layout is keyed by the program's
+ * guest offset and by s_vp_frame_seq. That is the one approximation: the
+ * instruction words are re-validated once per program per frame, not on every
+ * draw. Ucode rewritten in place within a single frame at the same offset would
+ * be seen next frame, not on the draw that follows the write. */
+#define FPK_LAYOUT_N 256u
+typedef struct { u32 foff, seq, n; int valid; u32 offs[D3D12_FP_MAX_CONSTS]; } FpkLayout;
+static FpkLayout s_fpk_layout[FPK_LAYOUT_N];
+static u32 s_fpk_walks = 0, s_fpk_hits = 0;   /* [FIFO-SPLIT] window */
+static int fpk_extract(const u8* ucode, u32 foff, float* ts, u32 seq)
+{
+    FpkLayout* L = &s_fpk_layout[(foff >> 4) & (FPK_LAYOUT_N - 1u)];
+    if (!L->valid || L->foff != foff || L->seq != seq) {
+        L->n = (u32)rsx_fp_const_layout(ucode, D3D12_FP_MAX_BYTES, L->offs, (int)D3D12_FP_MAX_CONSTS);
+        L->foff = foff; L->seq = seq; L->valid = 1;
+        s_fpk_walks++;
+    } else {
+        s_fpk_hits++;
+    }
+    rsx_fp_read_consts_at(ucode, L->offs, (int)L->n, ts);
+    return (int)L->n;
+}
+
 static void cbd_frame_begin(void)
 {
     s_cbd_vp_slot = s_cbd_fp_slot = 0xFFFFFFFFu;
@@ -5230,7 +5300,14 @@ static int vp_cb_gen_on(void)
     return on;
 }
 
+static void vp_record_cb_body(u32 slot, int vs_idx, D3D12DrawRecord* dr);
 static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+{
+    const double t0 = perf_on() ? perf_now() : 0.0;
+    vp_record_cb_body(slot, vs_idx, dr);
+    if (perf_on()) s_fs_vpcb += perf_now() - t0;
+}
+static void vp_record_cb_body(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
@@ -5275,7 +5352,9 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             /* D3D12_FP_MAX_CONSTS = walk maximum (16384/32 = 512), matching
              * the declared fp_constants[] length so fp_alpha lands at 4*N. */
             if (vm_base && foff != 0xFFFFFFFFu)
-                fp_n = (u32)rsx_fp_extract_consts(vm_base + foff, D3D12_FP_MAX_BYTES, ts, D3D12_FP_MAX_CONSTS);
+                { const double tf0 = perf_on() ? perf_now() : 0.0;
+                  fp_n = (u32)fpk_extract(vm_base + foff, foff, ts, s_vp_frame_seq);
+                  if (perf_on()) s_fs_fpcb += perf_now() - tf0; }
             /* FPK_DBG=1: the fragment constants as the shader will see them.
              * A program whose only output is fp_k[0].xxxx renders black if
              * those constants never arrive, which looks identical from the
@@ -5923,6 +6002,9 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
 typedef struct { ID3D12Resource* res; DXGI_FORMAT fmt; UINT mapping; int cube; int valid; } SrvCacheEnt;
 static SrvCacheEnt s_srv_cache[SRV_HEAP_SIZE];
 static u32 s_srv_writes = 0, s_srv_skips = 0;   /* [GUEST-PROF] window */
+/* Task 2a: the previous VP draw of this prepass (see rsx_prep_reuse.h). */
+static int s_pp_prev_ok = 0; static u32 s_pp_prev_d = 0; static PrepKey s_pp_prev_key;
+static u32 s_srv_reuse = 0;                       /* [FIFO-SPLIT] window */
 /* SRV dedup, per prepass (s_srv_pend_gen). s_srv_win_of[d] is the window draw d
  * binds in the execute pass: its own (_d) or an earlier identical draw's. */
 static u32 s_srv_win_of[MAX_DRAWS];
@@ -7127,12 +7209,14 @@ static void render_frame(void)
     double _pre0 = perf_on() ? perf_now() : 0.0;
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     s_srv_pend_gen++;                 /* new dedup generation: no sharing across prepasses */
+    s_pp_prev_ok = 0;                 /* Task 2a: no consecutive-draw reuse across prepasses */
     s_srv_spare_next = 0;
     s_srv_bound_win = ~0u;
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
         s_srv_win_of[_d] = _d;        /* default: this draw's own window */
-        s_srv_blank_bits[_d] = 0;     /* Task 2.3: before the early continue, so a skipped draw never keeps last frame's bits */
+        if (!dr->is_vp || dr->is_clear) s_pp_prev_ok = 0;   /* a non-VP draw breaks the run */
+        s_srv_blank_bits[_d] = 0;     /* (unit masks: see below) */     /* Task 2.3: before the early continue, so a skipped draw never keeps last frame's bits */
         if (!dr->is_vp || dr->is_clear) continue;
         /* Debug: RTT_VIEWRT=<hex raw offset> makes display draws sample that
          * offscreen RT at t0 (the composite blit then shows it fullscreen). */
@@ -7225,6 +7309,31 @@ static void render_frame(void)
             s_srv_pend[_k].res = NULL; s_srv_pend[_k].fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             s_srv_pend[_k].mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             s_srv_pend[_k].cube = 0; s_srv_pend[_k].valid = 1;
+        }
+        /* Task 2a: same inputs as the previous VP draw -> copy its outputs. */
+        {   PrepKey pk;
+            memset(&pk, 0, sizeof pk);
+            pk.fp_addr = dr->fp_addr; pk.zeta_off = dr->zeta_off;
+            pk.samp_mask = samp_mask; pk.is_vp = dr->is_vp ? 1u : 0u;
+            for (int _u = 0; _u < 16; _u++) {
+                pk.t[_u].raw = dr->tex[_u].raw; pk.t[_u].off = dr->tex[_u].off; pk.t[_u].w = dr->tex[_u].w; pk.t[_u].h = dr->tex[_u].h;
+                pk.t[_u].fmt = dr->tex[_u].fmt; pk.t[_u].dim = dr->tex[_u].dim; pk.t[_u].ctrl1 = dr->tex[_u].ctrl1;
+                pk.t[_u].cube = dr->tex[_u].cube; pk.t[_u].mips = dr->tex[_u].mips; pk.t[_u].addr = dr->tex[_u].addr;
+                pk.t[_u].filter = dr->tex[_u].filter; pk.t[_u].ctrl0 = dr->tex[_u].ctrl0; pk.t[_u].border = dr->tex[_u].border;
+                pk.t[_u].set = dr->tex[_u].set;
+            }
+            if (s_pp_prev_ok && prep_key_equal(&pk, &s_pp_prev_key)) {
+                const D3D12DrawRecord* pv = &s_d3d.draws[s_pp_prev_d];
+                s_srv_win_of[_d] = s_srv_win_of[s_pp_prev_d];
+                s_srv_blank_bits[_d] = s_srv_blank_bits[s_pp_prev_d];
+                memcpy(dr->tex_rt, pv->tex_rt, sizeof dr->tex_rt);
+                memcpy(dr->tex_ds, pv->tex_ds, sizeof dr->tex_ds);
+                dr->tex_set_mask = pv->tex_set_mask; dr->tex_ds_mask = pv->tex_ds_mask;
+                dr->tex_depth_mask = pv->tex_depth_mask; dr->tex_rt_mask = pv->tex_rt_mask;
+                s_srv_reuse++;
+                goto prep_reuse_done;
+            }
+            s_pp_prev_key = pk;
         }
         s_srv_pend_base = DRAW_SRV_BASE + _d * 16u;
         s_srv_pend_on = 1;
@@ -7421,6 +7530,8 @@ static void render_frame(void)
             }
         }
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
+prep_reuse_done:
+        s_pp_prev_ok = 1; s_pp_prev_d = _d;
         /* [TEX11] ON by default: the first 5 draws of the two Tutorial scene
          * programs (fp_01569101 / fp_01579B01), units 11 (world irradiance)
          * plus 6 and 7. One glance answers whether the sampler was enabled,
@@ -8219,6 +8330,17 @@ static void render_frame(void)
                     1000.0 * rest / nfr, 100.0 * rest / win, 10);
             fprintf(stderr, "[GUEST-PROF] split per frame: rsx-fifo-work %.2f ms | vblank/flip-wait %.2f ms | gpu-fence-wait %.2f ms | ppu/spu %.2f ms%c",
                     1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
+            /* [FIFO-SPLIT] ms per frame. fifo_walk is the whole rsx-fifo-work
+             * (it contains vp_cb); execute is render_frame minus the prepass,
+             * so it includes flip/present work too. */
+            fprintf(stderr, "[FIFO-SPLIT] per frame: fifo_walk %.2f | vp_cb %.2f (fp_cb %.2f, fp walks %.0f hits %.0f) | "
+                            "render_frame %.2f = prepass %.2f (srv %.2f, pso %.2f; consecutive-draw reuse %.0f/frame) + execute %.2f%c",
+                    1000.0 * fifo_w / nfr, 1000.0 * s_fs_vpcb / nfr, 1000.0 * s_fs_fpcb / nfr,
+                    (double)s_fpk_walks / nfr, (double)s_fpk_hits / nfr,
+                    1000.0 * s_perf_rf / nfr, 1000.0 * s_perf_pre / nfr,
+                    1000.0 * s_perf_srv / nfr, 1000.0 * s_perf_pso / nfr,
+                    (double)s_srv_reuse / nfr,
+                    1000.0 * (s_perf_rf - s_perf_pre) / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] loop split per frame: main-loop-sleep %.2f ms | window-pump %.2f ms%c",
                     1000.0 * lsleep_w / nfr, 1000.0 * lpump_w / nfr, 10);
             fprintf(stderr, "[VTXDEC] vertex fills %.0f/frame, attribute fetches %.0f/frame | cache lookups %.0f/frame hits %.0f (%.1f%%) | avg_active %.2f%c",
@@ -8300,6 +8422,7 @@ static void render_frame(void)
             g_rsx_hud.fp_n = s_d3d.vp_fp_n;
             s_perf_frame = 0.0; s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
             s_perf_gpu = 0.0; s_perf_pre = 0.0; s_perf_srv = 0.0; s_perf_pso = 0.0;
+            s_fs_vpcb = 0.0; s_fs_fpcb = 0.0; s_fpk_walks = 0; s_fpk_hits = 0; s_srv_reuse = 0;
             s_perf_pso_calls = 0; s_perf_pso_miss = 0; s_perf_pso_hashbytes = 0;
             s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0;
         }
@@ -9935,7 +10058,10 @@ static u64 vc_raw_strip_key(const u32* seq, u32 n, int rst, u32 restart_index,
     h = vc_mix(h, run->last1);
     h = vc_mix(h, run->apex);
     h = vc_mix(h, n);
-    for (u32 k = 0; k < n; k++) h = vc_mix(h, seq[k]);
+    /* Task 3: the index words go through the 8-byte FNV loop used for vertex
+     * spans (vc_hash_bytes), not one vc_mix per index. Same fields in, same key
+     * out for a given input; the key is still a 64-bit hash of the same bytes. */
+    h = vc_hash_bytes((const u8*)seq, (u64)n * sizeof(u32), h);
     return h;
 }
 

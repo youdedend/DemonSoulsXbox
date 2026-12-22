@@ -1750,6 +1750,58 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
     return n;
 }
 
+/* Task 1: the walk of rsx_fp_extract_consts, split in two. The walk's stride
+ * depends only on instruction words (a constant block is skipped with
+ * off += 16 and its value never decides the next stride), so the offsets of
+ * the constant blocks can be recorded once and the values re-read later.
+ * rsx_fp_const_layout runs the same loop and returns the same n; it records
+ * where constant i sits instead of copying it. A constant the walk counted but
+ * could not read (its block runs past max_bytes) gets RSX_FP_CONST_SKIP, which
+ * rsx_fp_read_consts_at leaves untouched, as rsx_fp_extract_consts does. */
+int rsx_fp_const_layout(const u8* ucode, u32 max_bytes, u32* offs, int max_out)
+{
+    if (!ucode || !offs) return 0;
+    u32 off = 0; int n = 0;
+    while (off + 16 <= max_bytes) {
+        u32 w0 = rsx_fp_read_word(ucode + off + 0);
+        u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        off += 16;
+        int is_branch = (w2 & FP_BRANCH) != 0;
+        int has_k = !is_branch &&
+            ((((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+             (((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+             (((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST));
+        if (has_k) {
+            if (off + 16 <= max_bytes) {
+                if (n < max_out) offs[n] = off;
+                off += 16;
+            } else if (n < max_out) {
+                offs[n] = RSX_FP_CONST_SKIP;
+            }
+            if (n < max_out) n++;
+        }
+        if (w0 & FP_END) break;
+    }
+    return n;
+}
+
+/* Re-read the n constants of a recorded layout from the live ucode. Same
+ * sanitize and byte order as rsx_fp_extract_consts. */
+void rsx_fp_read_consts_at(const u8* ucode, const u32* offs, int n, float* out)
+{
+    if (!ucode || !offs || !out) return;
+    for (int i = 0; i < n; i++) {
+        if (offs[i] == RSX_FP_CONST_SKIP) continue;
+        for (int c = 0; c < 4; c++) {
+            u32 cw = rsx_fp_sanitize_constant_word(
+                rsx_fp_read_word(ucode + offs[i] + (u32)c * 4u));
+            memcpy(&out[i * 4 + c], &cw, 4);
+        }
+    }
+}
+
 /* FNV-1a over a program's INSTRUCTION words only, skipping the inline constant
  * slots. With constants hoisted into fp_k[] the compiled shader does not depend
  * on their values, so including them in the pipeline key made it change every

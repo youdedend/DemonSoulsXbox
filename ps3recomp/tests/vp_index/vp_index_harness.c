@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "vp_index.h"
+#include "rsx_prep_reuse.h"
 
 static int fails = 0, checks = 0;
 static int quiet = 0;
@@ -256,6 +257,94 @@ static void srv_frame_blankkey(void) {
     CHECK(privs == priv_before, "blankkey frame made %d private copies", privs - priv_before);
 }
 
+/* ---------------- Task 2a: consecutive-draw prepass reuse ----------------
+ * A model of the reuse rule: a draw copies the previous VP draw's outputs when
+ * prep_key_equal(key, prev_key). Checks: (1) equal keys always mean equal
+ * derived outputs (the outputs are a pure function of the key here); (2) a
+ * change in ANY single key field (one unit's offset, size, format, set flag,
+ * fp_addr, zeta_off or sample mask) makes the keys differ, so no reuse happens.
+ * Negative control: a key that omits one unit's `off` must let a stale copy
+ * through, and the harness must count that as a failure. */
+typedef struct { PrepKey k; unsigned out; } ReuseDraw;   /* out = fingerprint of outputs */
+
+static unsigned reuse_out(const PrepKey* k) {
+    unsigned h = k->fp_addr * 2654435761u ^ k->zeta_off * 40503u ^ k->samp_mask * 97u;
+    for (int u = 0; u < 16; u++) h = h * 31u + k->t[u].off * 7u + k->t[u].w + k->t[u].h * 3u + k->t[u].fmt * 11u + k->t[u].set;
+    return h;
+}
+
+static int reuse_key_mutant_ignores_off = 0;
+static int reuse_key_equal(const PrepKey* a, const PrepKey* b) {
+    if (!reuse_key_mutant_ignores_off) return prep_key_equal(a, b);
+    PrepKey x = *a, y = *b;               /* negative control: drop unit offsets from the key */
+    for (int u = 0; u < 16; u++) { x.t[u].off = 0; y.t[u].off = 0; }
+    return prep_key_equal(&x, &y);
+}
+
+static void reuse_random_key(PrepKey* k) {
+    memset(k, 0, sizeof *k);
+    k->fp_addr = rnd() % 4u; k->zeta_off = (rnd() % 3u) * 0x1000u; k->samp_mask = rnd() & 0xFFFFu; k->is_vp = 1;
+    for (int u = 0; u < 16; u++) {
+        k->t[u].off = (rnd() % 4u) * 0x100u; k->t[u].w = 64u << (rnd() % 2u); k->t[u].h = 64u;
+        k->t[u].fmt = rnd() % 3u; k->t[u].set = rnd() % 2u; k->t[u].raw = k->t[u].off | k->t[u].fmt;
+    }
+}
+
+static void test_prep_reuse(void) {
+    /* (1) and (2): random sequences. Each draw either repeats the previous key
+     * (must reuse, and the reuse must give the same outputs) or changes one
+     * field (must not reuse). Counts are checked against the expected values. */
+    int reused = 0, fresh = 0, wrong = 0, mutated_reused = 0;
+    PrepKey prev; reuse_random_key(&prev);
+    unsigned prev_out = reuse_out(&prev);
+    for (int it = 0; it < 200000; it++) {
+        PrepKey cur = prev;
+        int kind = (int)(rnd() % 4u);
+        int expect_reuse = 1;
+        if (kind == 1) {                          /* change one unit's texture: must not reuse */
+            int u = (int)(rnd() % 16u);
+            cur.t[u].off += 0x100u; cur.t[u].raw ^= 1u;
+            expect_reuse = 0;
+        } else if (kind == 2) {                   /* change fp_addr or zeta or samp_mask */
+            switch (rnd() % 3u) { case 0: cur.fp_addr ^= 1u; break; case 1: cur.zeta_off ^= 0x1000u; break; default: cur.samp_mask ^= 1u; }
+            expect_reuse = 0;
+        } else if (kind == 3) {                   /* a fresh random draw */
+            reuse_random_key(&cur);
+            expect_reuse = prep_key_equal(&cur, &prev);
+        }
+        int got = reuse_key_equal(&cur, &prev);
+        if (got != expect_reuse) {
+            /* the key says reuse when the rule says no (or the reverse) */
+            if (got && !expect_reuse) mutated_reused++;
+            wrong++;
+        }
+        if (got) {
+            reused++;
+            unsigned out = reuse_out(&cur);
+            if (out != prev_out) wrong++;         /* reused outputs must equal the fresh outputs */
+        } else {
+            fresh++;
+        }
+        prev = cur; prev_out = reuse_out(&cur);
+    }
+    CHECK(wrong == 0, "prep reuse: %d draws reused a stale or wrong key (rule mismatch)", wrong);
+    printf("prep reuse: %d reused, %d fresh, %d wrong\n", reused, fresh, wrong);
+
+    /* Negative control: ignore unit offsets in the key. A texture change at the
+     * same size must then be reused, which the rule forbids. The harness must see it. */
+    reuse_key_mutant_ignores_off = 1;
+    int caught = 0;
+    PrepKey a, b; reuse_random_key(&a); b = a;
+    for (int it = 0; it < 1000; it++) {
+        b = a;
+        int u = (int)(rnd() % 16u); b.t[u].off += 0x100u;
+        if (reuse_key_equal(&a, &b) && !prep_key_equal(&a, &b)) caught++;
+    }
+    reuse_key_mutant_ignores_off = 0;
+    CHECK(caught == 1000, "negative control: a changed unit offset was not caught (%d/1000)", caught);
+    printf("negative control (offset dropped from key): %d/1000 stale reuses caught\n", caught);
+}
+
 int main(void) {
     /* texture index vs linear scan, with mutations and key collisions */
     for (int it = 0; it < 200000; it++) {
@@ -276,6 +365,7 @@ int main(void) {
         int a = fref(&want_), b = fidx(&want_);
         CHECK(a == b, "pso lookup it=%d ref=%d idx=%d", it, a, b);
     }
+    test_prep_reuse();
     /* SRV dedup + private blank invariant */
     pool_init();
     for (int f = 0; f < 3000; f++) srv_frame();

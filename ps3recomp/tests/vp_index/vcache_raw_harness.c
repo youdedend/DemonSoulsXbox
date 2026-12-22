@@ -40,6 +40,18 @@ static u32 rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; retu
 /* Same mixing as vc_mix in rsx_d3d12_backend.c (FNV-1a over 64-bit words). */
 static u64 vc_mix(u64 h, u64 v) { h ^= v; h *= 1099511628211ull; return h; }
 
+/* Mirror of vc_hash_bytes in rsx_d3d12_backend.c: 8 bytes per step. */
+typedef unsigned char u8;
+static u64 vc_hash_bytes(const u8* p, u64 n, u64 h) {
+    while (n >= 8) {
+        u64 w; memcpy(&w, p, 8);
+        h ^= w; h *= 1099511628211ull; h ^= h >> 29;
+        p += 8; n -= 8;
+    }
+    while (n--) { h ^= *p++; h *= 1099511628211ull; }
+    return h;
+}
+
 /* The key has NO output cap: vp_vb's remaining space changes every draw. */
 static u64 raw_key(const u32* seq, u32 n, int rst, u32 rv, int fan,
                    const rsx_strip_run* run) {
@@ -53,7 +65,7 @@ static u64 raw_key(const u32* seq, u32 n, int rst, u32 rv, int fan,
     h = vc_mix(h, run->last1);
     h = vc_mix(h, run->apex);
     h = vc_mix(h, n);
-    for (u32 k = 0; k < n; k++) h = vc_mix(h, seq[k]);
+    h = vc_hash_bytes((const u8*)seq, (u64)n * sizeof(u32), h);   /* mirror of the backend (Task 3) */
     return h;
 }
 
@@ -403,6 +415,39 @@ static void test_stagger(void) {
     CHECK(any_opt, "policy: DES_VCACHE_STAGGER=1 did not enable the stagger for indexed draws");
 }
 
+/* ---------------- Task 3: raw key over the 8-byte index hash ----------------
+ * Positive: identical inputs give identical keys; any one index word, the
+ * length, a carry-in field or the restart flag changes the key. Negative
+ * control: a key that drops the last index word must NOT agree with the full
+ * key (so a test that ignores the tail would be caught). */
+static void test_raw_key_bytes(void) {
+    enum { NS = 4096 };
+    static u32 seq[NS];
+    rsx_strip_run run = {0};
+    run.open = 1; run.seg_len = 3; run.last0 = 7; run.last1 = 9; run.apex = 11;
+    u32 seed = 12345u;
+    for (u32 i = 0; i < NS; i++) { seed = seed * 1664525u + 1013904223u; seq[i] = seed & 0xFFFFu; }
+    u64 base = raw_key(seq, NS, 1, 0xFFFFu, 0, &run);
+    CHECK(base == raw_key(seq, NS, 1, 0xFFFFu, 0, &run), "raw key: not deterministic");
+    int bad = 0;
+    for (u32 i = 0; i < NS; i += 97) {          /* every position class: head, body, tail */
+        u32 keep = seq[i]; seq[i] ^= 0x10000u;  /* high bit beyond 16: must change the key */
+        if (raw_key(seq, NS, 1, 0xFFFFu, 0, &run) == base) bad++;
+        seq[i] = keep;
+    }
+    CHECK(bad == 0, "raw key: %d single-word changes left the key unchanged", bad);
+    /* a non-multiple-of-8 length (the tail path) */
+    u64 k7 = raw_key(seq, 7, 1, 0xFFFFu, 0, &run), k6 = raw_key(seq, 6, 1, 0xFFFFu, 0, &run);
+    CHECK(k7 != k6, "raw key: length 7 and 6 agree");
+    run.apex = 12;
+    CHECK(raw_key(seq, NS, 1, 0xFFFFu, 0, &run) != base, "raw key: carry-in apex change ignored");
+    run.apex = 11;
+    CHECK(raw_key(seq, NS, 0, 0xFFFFu, 0, &run) != base, "raw key: restart flag ignored");
+    /* negative control: a key over NS-1 words must differ from the NS-word key */
+    CHECK(raw_key(seq, NS - 1, 1, 0xFFFFu, 0, &run) != base, "negative control: dropping the last word was not caught");
+    printf("raw key (8-byte hash): deterministic, word/tail/carry-in sensitive\n");
+}
+
 int main(void) {
     test_key_sensitivity();
     test_replay();
@@ -410,6 +455,7 @@ int main(void) {
     test_map_gen(0);
     test_map_gen(1);
     test_stagger();
+    test_raw_key_bytes();
     printf("vcache_raw_harness: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }
