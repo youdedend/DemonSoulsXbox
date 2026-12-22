@@ -20,7 +20,3 @@ const func_entry function_table[] = {
     { 0, NULL, NULL }   /* this is C: nullptr is spelled NULL */
 };
 const uint64_t function_table_count = 0;
-
-/* The mod menu's damage hook writes the lifted block's easy-mode share (100 = off). The real lift defines it;
- * the empty CI stub has no lifted code, so it carries the global here. Nothing runs it in CI. */
-int g_des_easy_pct = 100;

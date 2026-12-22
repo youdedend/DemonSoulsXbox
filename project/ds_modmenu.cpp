@@ -76,7 +76,9 @@ unsigned ps3_savedata_seq(void);    /* cellSaveData.c: saves started so far */
 extern volatile int g_ps3_modmenu_open;
 extern volatile int g_ps3_modmenu_circle_back;
 extern volatile unsigned g_ps3_modmenu_ev[11];   /* one counter per MM_EV_* bit */
-extern int g_des_easy_pct;                       /* the lifted code's: share of a hit's HP damage the player takes */
+/* Share of a hit's HP damage the player takes (100 = Easy off). Defined here, not in the stub: the US lift does not
+ * define it, and the lifted hit hook (when present) reads it. volatile: written by the menu, read by the hook. */
+volatile int g_des_easy_pct = 100;   /* C linkage: inside the extern "C" block above */
 extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 unsigned long long ps3_qpc_us(void);
@@ -85,7 +87,12 @@ int coop_mode(void);
 uint32_t des_easy_damage(uint32_t chr, uint32_t damage);   /* the lifted hit hook's scaler: 100 -> the percent once g_des_player_chr is set */
 /* Fallback for a lift without the Easy-mode hit scaler (the lifted-code patch defines the real one, which wins at link
  * time): no change, i.e. Easy mode off. */
+#if defined(PS3RECOMP_UWP)
+/* COFF has no weak symbols: this is the one definition. The US lift does not define des_easy_damage. */
+extern "C" uint32_t des_easy_damage(uint32_t chr, uint32_t damage) { (void)chr; return damage; }
+#else
 extern "C" __attribute__((weak)) uint32_t des_easy_damage(uint32_t chr, uint32_t damage) { (void)chr; return damage; }
+#endif
 }
 
 /* The player lookup and the map lookup are lifted functions whose names differ per region (US func_004142A8 /
