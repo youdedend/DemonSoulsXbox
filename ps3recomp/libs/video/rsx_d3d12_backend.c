@@ -24,6 +24,8 @@
 #include "rsx_prep_reuse.h"
 #include "rsx_render_pipe.h"
 #include "rsx_res_scale.h"
+#include "rsx_dds.h"
+#include "rsx_texpack.h"
 #include "rsx_present_policy.h"
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
@@ -364,6 +366,15 @@ typedef struct {
     int used;           /* referenced this frame */
     u32 last_frame;     /* frame_count when last referenced: the slot least
                          * recently used is the one given to a new texture */
+    /* HD texture pack (DES_TEXPACK). rw/rh/rfmt: the RESOURCE's size and format, which
+     * differ from w/h/fmt (the guest key) when a replacement is resident. tpfmt/tpmap: the SRV
+     * format and mapping a replacement needs (tpfmt 0 = guest texture, use the guest path).
+     * tpbytes: VRAM charged to the pack budget for this slot. */
+    u32 rw, rh;
+    DXGI_FORMAT rfmt;
+    DXGI_FORMAT tpfmt;
+    int tpmap;
+    u64 tpbytes;
 } VPTexSlot;
 /* Distinct textures uploadable per frame. Four was enough for a UI/atlas-style
  * frame but not for a scene: this title binds ~20 distinct textures per frame,
@@ -4664,6 +4675,186 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
 static struct { int valid; u32 off, w, h, fmt, mips; int cube; int slot; u64 frame; } s_tex_memo;
 static u32 s_tex_memo_hits = 0;   /* [FIFO-SPLIT] window */
 
+/* ---------------------------------------------------------------------------
+ * HD texture packs (DES_TEXPACK). A pack is DES_TEXPACK_DIR holding <hash16>.dds files, where
+ * hash16 = rsx_texpack_hash() of a guest texture's level-0 bytes (its key in the bind path).
+ * Zero overhead when empty: texpack_init() indexes the folder once, and with no files and no
+ * DES_TEXDUMP the bind path takes one branch on s_texpack_count and does no hashing or I/O.
+ * A replacement uses its own resource (the DDS format and size), uploaded from the DDS level 0
+ * (mips are not uploaded: guest textures are single-level here too). When it does not fit the
+ * budget (DES_TEXPACK_MB, default 1024), or the file fails validation, the guest texture is used.
+ * sRGB is ignored (BC7_UNORM_SRGB loads as BC7_UNORM) so brightness matches the guest. */
+static rsx_texpack_index s_texpack_ix;
+static u32 s_texpack_count;          /* indexed pack files; 0 = no replacements */
+static int s_texdump_on;             /* DES_TEXDUMP=1: write <hash16>.dds for guest textures */
+static char s_texpack_dir[MAX_PATH];
+static u64 s_texpack_cap, s_texpack_bytes;
+static u32 s_texpack_hits, s_texpack_loaded;
+static u8* s_texpack_buf;            /* scratch: one DDS file at a time, grown on demand */
+static size_t s_texpack_buf_cap;
+#define TEXPACK_MAX_FILE (128u * 1024u * 1024u)
+
+static void texpack_init(void)
+{
+    const char* on = getenv("DES_TEXPACK");
+    const char* d  = getenv("DES_TEXPACK_DIR");
+    const char* td = getenv("DES_TEXDUMP");
+    s_texpack_cap = rsx_texpack_cap_bytes(getenv("DES_TEXPACK_MB"));
+    s_texpack_count = 0; s_texdump_on = 0; s_texpack_dir[0] = 0;
+    if (on && on[0] == '0') { printf("[TEXPACK] off (DES_TEXPACK=0)\n"); return; }
+    if (d && *d) snprintf(s_texpack_dir, sizeof s_texpack_dir, "%s", d);
+    s_texdump_on = (td && td[0] == '1');
+    if (s_texpack_dir[0]) {
+        char pat[MAX_PATH + 8];
+        WIN32_FIND_DATAA fd;
+        snprintf(pat, sizeof pat, "%s\\*.dds", s_texpack_dir);
+        HANDLE hf = FindFirstFileA(pat, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                uint64_t hv;
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                    rsx_texpack_name_hash(fd.cFileName, &hv))
+                    rsx_texpack_index_add(&s_texpack_ix, hv);
+            } while (FindNextFileA(hf, &fd));
+            FindClose(hf);
+        }
+        rsx_texpack_index_sort(&s_texpack_ix);
+        s_texpack_count = s_texpack_ix.n;
+    }
+    printf("[TEXPACK] indexed=%u dir=%s cap=%.0f MB dump=%d\n", s_texpack_count,
+           s_texpack_dir[0] ? s_texpack_dir : "(none)",
+           (double)s_texpack_cap / 1048576.0, s_texdump_on);
+}
+
+/* Read one whole file into the scratch buffer. Returns 1 and sets out and outlen, or 0. */
+static int texpack_read(const char* path, u8** out, size_t* outlen)
+{
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (LONGLONG)TEXPACK_MAX_FILE) {
+        CloseHandle(f); return 0;
+    }
+    size_t n = (size_t)sz.QuadPart;
+    if (n > s_texpack_buf_cap) {
+        u8* nb = (u8*)realloc(s_texpack_buf, n);
+        if (!nb) { CloseHandle(f); return 0; }   /* old buffer still valid */
+        s_texpack_buf = nb; s_texpack_buf_cap = n;
+    }
+    DWORD got = 0;
+    BOOL ok = ReadFile(f, s_texpack_buf, (DWORD)n, &got, NULL);
+    CloseHandle(f);
+    if (!ok || got != (DWORD)n) return 0;
+    *out = s_texpack_buf; *outlen = n;
+    return 1;
+}
+
+static void put32le_tp(uint8_t* p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static DXGI_FORMAT texpack_dxgi(rsx_dds_format f)
+{
+    switch (f) {
+    case RSX_DDS_FMT_BC1:   return DXGI_FORMAT_BC1_UNORM;
+    case RSX_DDS_FMT_BC2:   return DXGI_FORMAT_BC2_UNORM;
+    case RSX_DDS_FMT_BC3:   return DXGI_FORMAT_BC3_UNORM;
+    case RSX_DDS_FMT_BC7:   return DXGI_FORMAT_BC7_UNORM;
+    case RSX_DDS_FMT_RGBA8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case RSX_DDS_FMT_BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    default:                return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+/* Write a DDS (legacy header) for a guest texture: kind 1..3 = BC1..BC3 blocks copied as they are,
+ * 4 = RGBA8 rows. rowbytes/nrows describe the tight source rows. */
+static int texpack_write_dds(const char* path, u32 w, u32 h, int kind, const u8* rows,
+                             u32 rowbytes, u32 nrows)
+{
+    uint8_t hd[128];
+    memset(hd, 0, sizeof hd);
+    memcpy(hd, "DDS ", 4);
+    put32le_tp(hd + 4, 124);
+    put32le_tp(hd + 8, kind == 4 ? 0x100Fu : 0x81007u);   /* caps|h|w|pixfmt (+linear size for BC) */
+    put32le_tp(hd + 12, h); put32le_tp(hd + 16, w);
+    put32le_tp(hd + 20, kind == 4 ? w * 4u : rowbytes * nrows);
+    put32le_tp(hd + 28, 1);
+    put32le_tp(hd + 76, 32);
+    if (kind == 4) {
+        put32le_tp(hd + 80, 0x41); put32le_tp(hd + 88, 32);
+        put32le_tp(hd + 92, 0xFFu); put32le_tp(hd + 96, 0xFF00u);
+        put32le_tp(hd + 100, 0xFF0000u); put32le_tp(hd + 104, 0xFF000000u);
+    } else {
+        static const u32 cc[4] = {0, 0x31545844u, 0x33545844u, 0x35545844u};   /* DXT1/3/5 */
+        put32le_tp(hd + 80, 4); put32le_tp(hd + 84, cc[kind]);
+    }
+    put32le_tp(hd + 108, 0x1000);
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(hd, 1, sizeof hd, f) == sizeof hd;
+    for (u32 y = 0; ok && y < nrows; y++)
+        ok = fwrite(rows + (size_t)y * rowbytes, 1, rowbytes, f) == rowbytes;
+    fclose(f);
+    return ok;
+}
+
+/* Bind-path helper: pick a replacement for this guest texture. Returns 1 when t uses a pack
+ * resource (tpi holds its validated DDS info; the file bytes stay in s_texpack_buf until the
+ * caller has copied them), 0 for the guest path. Uncharges the slot's previous budget first. */
+static int texpack_resolve(VPTexSlot* t, u32 off, u32 w, u32 h, u32 fmt, int cube,
+                           const rsx_tex_layout* tl, u32 nb, rsx_dds_info* tpi)
+{
+    extern uint8_t* vm_base;
+    if (t->tpbytes) { s_texpack_bytes -= t->tpbytes; t->tpbytes = 0; }
+    if (cube || !s_d3d.device) return 0;
+    const u8* src = vm_base + off;
+    const uint64_t hv = rsx_texpack_hash(src, nb, w, h, fmt);
+    char path[MAX_PATH + 32];
+    snprintf(path, sizeof path, "%s\\%016llx.dds", s_texpack_dir, (unsigned long long)hv);
+    if (s_texdump_on && s_texpack_dir[0] && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        int ok = 0;
+        if (tl->compressed && (tl->fmt == RSX_TEXFMT_BC1 || tl->fmt == RSX_TEXFMT_BC2 || tl->fmt == RSX_TEXFMT_BC3)) {
+            int kind = tl->fmt == RSX_TEXFMT_BC1 ? 1 : tl->fmt == RSX_TEXFMT_BC2 ? 2 : 3;
+            ok = texpack_write_dds(path, w, h, kind, src, tl->row_bytes, tl->rows);
+        } else if (!tl->compressed && tl->fmt == RSX_TEXFMT_R8G8B8A8) {
+            u8* tmp = (u8*)malloc((size_t)w * h * 4u);
+            if (tmp) {
+                rsx_texture_decode(tmp, w * 4u, src, w, h, tl, rsx_texture_argb_is_rgba());
+                ok = texpack_write_dds(path, w, h, 4, tmp, w * 4u, h);
+                free(tmp);
+            }
+        }
+        printf("[TEXDUMP] %016llx %ux%u fmt=0x%02X %s\n", (unsigned long long)hv, w, h, fmt,
+               ok ? "written" : "not written (format not dumpable)");
+    }
+    if (!s_texpack_count || !rsx_texpack_index_find(&s_texpack_ix, hv)) return 0;
+    u8* buf = NULL; size_t n = 0;
+    if (!texpack_read(path, &buf, &n)) return 0;
+    s_texpack_loaded++;
+    if (rsx_dds_parse(buf, n, tpi) != RSX_DDS_OK) {
+        printf("[TEXPACK] rejected %016llx.dds (invalid DDS)\n", (unsigned long long)hv);
+        return 0;
+    }
+    const uint64_t need = (uint64_t)tpi->row_pitch0 * tpi->rows0;
+    if (!rsx_texpack_budget_fits(s_texpack_bytes, need, s_texpack_cap)) {   /* over budget: guest */
+        static int _nb = 0;
+        if (PS3_LOG_FIRST(_nb, 4))
+            printf("[TEXPACK] budget full (%.1f of %.1f MB): %016llx stays on the guest texture\n",
+                   (double)s_texpack_bytes / 1048576.0, (double)s_texpack_cap / 1048576.0,
+                   (unsigned long long)hv);
+        return 0;
+    }
+    s_texpack_bytes += need;
+    t->tpbytes = need;
+    s_texpack_hits++;
+    if (s_texpack_loaded < 32u || (s_texpack_hits % 256u) == 0u)
+        printf("[TEXPACK] loaded=%u hits=%u mb=%.1f\n", s_texpack_loaded, s_texpack_hits,
+               (double)s_texpack_bytes / 1048576.0);
+    return 1;
+}
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
     /* The debug remaps (TEX_OFF_BIAS, TEX_REMAP, TEX_NOCACHE, TEX_BUDGET) change what the
@@ -4885,17 +5076,30 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     s_vti_dirty = 1;   /* res/key may change below: rebuild before the next lookup */
     t->last_frame = s_d3d.frame_count;
+    /* HD texture pack: ONE branch. With no pack indexed and no DES_TEXDUMP, nothing below
+     * hashes, reads a file, or changes the guest path. */
+    rsx_dds_info tpi = {0};
+    int tp = 0;
+    if (s_texpack_count | (u32)s_texdump_on)
+        tp = texpack_resolve(t, off, w, h, fmt, cube, &tl, dxt ? (blkrow * blkrows) : (w * h * bpp), &tpi);
+    /* Resource size and format: the replacement's when tp, else the guest's (unchanged). */
+    const u32 rw = tp ? tpi.width : w;
+    const u32 rh = tp ? tpi.height : h;
+    if (tp) dxfmt = texpack_dxgi(tpi.format);
+    t->tpfmt = tp ? dxfmt : (DXGI_FORMAT)0;
+    t->tpmap = tp;
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
-    u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
+    u32 pitch = tp ? ((tpi.row_pitch0 + 255u) & ~255u) : ((tl.dst_row_bytes + 255) & ~255u);
     int fresh = 0;
 
     /* Also recreate when the CUBE-ness changes: a slot holding a 2D texture of
      * the same dimensions would otherwise be reused with 1 array slice while the
      * cube path copies 6 subresources and writes a 6x upload buffer -- which
      * crashes. */
-    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube)) {
+    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube
+                   || t->rw != rw || t->rh != rh || t->rfmt != dxfmt)) {
         t->res->lpVtbl->Release(t->res); t->res = NULL;
         if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
     }
@@ -4903,7 +5107,7 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC td = {0};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        td.Width = w; td.Height = h;
+        td.Width = rw; td.Height = rh;
         td.DepthOrArraySize = cube ? 6 : 1;   /* cube = 6 array slices */
         td.MipLevels = 1;
         td.Format = dxfmt; td.SampleDesc.Count = 1;
@@ -4913,11 +5117,13 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                 D3D12_RESOURCE_STATE_COPY_DEST, NULL,
                 &IID_ID3D12Resource, (void**)&t->res)))
             return -1;
+        t->rw = rw; t->rh = rh; t->rfmt = dxfmt;
         fresh = 1;
     }
     /* Stage the decoded image in the ring, or in the slot's own upload
      * buffer when the ring is full or could not be made. */
-    const u64 up_bytes = (u64)pitch * (dxt ? blkrows : h) * (cube ? 6 : 1);
+    const u32 up_rows = tp ? tpi.rows0 : (dxt ? blkrows : h);
+    const u64 up_bytes = (u64)pitch * up_rows * (cube ? 6 : 1);
     const u32 fi = s_d3d.frame_index;
     if (!s_d3d.tex_ring) {
         D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -4964,6 +5170,11 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     void* mapped = NULL; D3D12_RANGE nr = {0,0};
     if (up_res == s_d3d.tex_ring) mapped = s_d3d.tex_ring_ptr + up_base;
     else if (FAILED(t->up->lpVtbl->Map(t->up, 0, &nr, &mapped)) || !mapped) return -1;
+    if (tp) {   /* replacement: DDS level 0, row by row, into the pitch-aligned upload rows */
+        for (u32 y = 0; y < up_rows; y++)
+            memcpy((u8*)mapped + (size_t)y * pitch,
+                   s_texpack_buf + tpi.data_offset + (size_t)y * tpi.row_pitch0, tpi.row_pitch0);
+    }
     { static int _tp=0; if (env_str("RTT_DUMP", &s_env_rtt_dump) && PS3_LOG_FIRST(_tp, 6)) {
         const u8* sp = vm_base + off;
         fprintf(stderr, "[TEXUP] off=0x%X fmt=0x%X row0:", off, fmt);
@@ -5004,8 +5215,9 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         _face_bytes = (total + 127u) & ~127u;
     }
     const u32 _nfaces     = cube ? 6u : 1u;
+    const u32 _ndec       = tp ? 0u : _nfaces;   /* a replacement is already decoded above */
     const u32 _off0 = off; u8* const _map0 = (u8*)mapped;
-    for (u32 _f = 0; _f < _nfaces; _f++) {
+    for (u32 _f = 0; _f < _ndec; _f++) {
     off    = _off0 + _f * _face_bytes;
     if (cube && getenv("CUBEDBG")) { u32 _s=0; const u8* _p = vm_base + off;
         for (u32 _i = 0; _i < _face_bytes; _i += 97) _s = _s*131 + _p[_i];
@@ -5293,8 +5505,8 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     dst.pResource = t->res; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.pResource = up_res; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint.Footprint.Format   = dxfmt;
-    src.PlacedFootprint.Footprint.Width    = w;
-    src.PlacedFootprint.Footprint.Height   = h;
+    src.PlacedFootprint.Footprint.Width    = rw;
+    src.PlacedFootprint.Footprint.Height   = rh;
     src.PlacedFootprint.Footprint.Depth    = 1;
     src.PlacedFootprint.Footprint.RowPitch = pitch;
     for (u32 _f = 0; _f < _nfaces; _f++) {
@@ -6471,6 +6683,17 @@ static void ds_convert(int i, int rt)
     if (rt < 0 || !dsconv_init()) return;
     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
     OffRT* r = &s_d3d.off_rt[rt];
+    /* The convert draw covers the whole colour target and samples the DS, so the two must share
+     * one HOST size. A pair that differs (a float colour RT stays at guest size while its DS is
+     * scaled) is skipped and logged once. Unscaled pairs are untouched. */
+    if ((r->scaled || s_d3d.off_ds[i].scaled) && (r->w != s_d3d.off_ds[i].w || r->h != s_d3d.off_ds[i].h)) {
+        static int _nsk = 0;
+        if (PS3_LOG_FIRST(_nsk, 4))
+            fprintf(stderr, "[DSCONV] skip: colour RT %ux%u (scaled=%d) != DS %ux%u (scaled=%d)%c",
+                    r->w, r->h, r->scaled, s_d3d.off_ds[i].w, s_d3d.off_ds[i].h,
+                    s_d3d.off_ds[i].scaled, 10);
+        return;
+    }
     off_ds_transition(i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     off_rt_transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rh = off_rt_rtv(rt);
@@ -7615,9 +7838,11 @@ static int render_frame_body(void)
                             (_bf == 0x9C) ? DXGI_FORMAT_R32_FLOAT :
                             (_bf == 0x9B) ? DXGI_FORMAT_R32G32B32A32_FLOAT :
                                             DXGI_FORMAT_R8_UNORM;
+                        if (s_d3d.vp_tex[ts].tpfmt) sf = s_d3d.vp_tex[ts].tpfmt;   /* HD texture pack */
                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
-                                  (_bf == 0x81) ? 0x1000
-                                                : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
+                                  s_d3d.vp_tex[ts].tpmap ? D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+                                  : (_bf == 0x81) ? 0x1000
+                                                  : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
                                   _cube);
                         continue;
                     }
@@ -9214,6 +9439,7 @@ static int d3d12_init(void* ud, u32 width, u32 height)
 {
     (void)ud;
     printf("[D3D12] Backend init(%ux%u)\n", width, height);
+    texpack_init();   /* HD texture packs: index DES_TEXPACK_DIR once (no-op when empty) */
     return 0;
 }
 

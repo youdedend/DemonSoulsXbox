@@ -2008,6 +2008,13 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
         CreateDirectoryW(s2w(scDir).c_str(), NULL);
         def("DES_SHADER_CACHE_DIR", scDir.c_str());
     }
+    /* HD texture packs (rsx_d3d12_backend.c texpack_init): <LocalState>\textures/<hash16>.dds.
+     * Empty folder = no replacements, zero overhead. */
+    if (!m_localRoot.empty()) {
+        const std::string tpDir = m_localRoot + "\\textures";
+        CreateDirectoryW(s2w(tpDir).c_str(), NULL);
+        def("DES_TEXPACK_DIR", tpDir.c_str());
+    }
     def("DES_SKIP_INTRO", "1");
     def("DES_STEP_STATS", "1");
     def("EVT_BACKLOG", "1");

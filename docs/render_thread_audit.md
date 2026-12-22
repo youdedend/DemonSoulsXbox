@@ -212,3 +212,20 @@ Windows cross-compile with a fresh cache (touched files at `a358d5a` warning cou
 - `DES_RES` (Resolution row) is now read by the backend (`d3d12_res_scale`). Named 720p/1080p/1440p/4k map to 1.0/1.5/2.0/3.0. Auto or unset keeps 1.0x. Safe mode forces `auto`. `XboxShell::apply_quality_settings` no longer derives the scale from the quality preset, which would have set Series X Balanced to 1.5x by default.
 - Scaled targets: RT and DS are host-sized with guest-keyed lookup, and the per-draw viewport and scissor are scaled and clamped. `res_scale_harness` covers the rect maths at 1.0/1.5/2.0/3.0 (262 checks).
 - Still open for scaled targets (scale > 1.0 only, default unaffected): `fp_alpha.y` (WPOS window height) stays 0 and needs the host height; the copy and capture sites `ds_convert`, `RTT_SAVERT`, `guest_fb_present`, `subvp_capture`, and `screen_copy_capture` are not yet audited for guest-box versus host-resource mismatch. Treat `DES_RES` above 720p as experimental until these are checked on hardware.
+
+## Round 10: copy-site audit at scale > 1.0 and DES_GAMMA status
+
+Copy and capture sites that were open after round 9:
+
+| Site | Source / destination | Result |
+| --- | --- | --- |
+| `ds_convert` | colour RT (`dr->tex_rt`) and DS (`off_ds[i]`) | **Fixed.** The convert draw covers the whole colour RT and samples the DS, so both need one host size. A pair that differs (a float colour RT stays at guest size while its DS is scaled) is skipped, logged once as `[DSCONV] skip`. Unscaled pairs are unchanged. |
+| `RTT_SAVERT` | offscreen RT to readback | Safe. Uses host `r->w/h` for footprint, pitch and the saved BMP. Only the debug image is larger. |
+| `subvp_capture` | backbuffer to subvp target | Safe. Source is the backbuffer (host size, never scaled). |
+| `screen_copy_capture` | backbuffer to screen copy | Safe. Both sides are backbuffer size. |
+| `guest_fb_present` | guest memory to backbuffer | Safe. Writes the backbuffer; its guest-side box is guest memory, not a scaled host resource. |
+| `fp_alpha.y` (WPOS height) | per-draw constant | Still open for scaled targets. Stays 0 (host position). It needs the target's host height, which must be known at record time. |
+
+DES_GAMMA: deferred. The only gamma pass is the picture-options present in `rsx_live_draw.c` (`ld_post_gamma`, `PS3_DISPLAY_GAMMA`). Under `PS3RECOMP_UWP` that file takes the no-op stub branch (`xbox/ci_check.py` checks this), so the Xbox present never runs it. The D3D12 present is a box or copy with no shader pass to hook. Adding one is a new root signature, PSO and swapchain pass. That is not low-risk, and it cannot be tested without hardware, so `DES_GAMMA` stays `live = false`.
+
+HD texture packs (DES_TEXPACK): see `docs/texture_packs.md`. The bind path's texpack step is one branch on the indexed count, with no hashing or I/O when no packs are present.
