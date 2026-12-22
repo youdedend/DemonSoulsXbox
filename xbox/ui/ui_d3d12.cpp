@@ -837,12 +837,19 @@ std::string CompactPath(std::string path, size_t cap = 46) {
     return path.substr(0, cap / 2 - 2) + "..." + path.substr(path.size() - cap / 2);
 }
 
+/* Game settings holds ten rows. They all stay in the left column (rows 9 and up on Options go to
+ * the right, where the focused-setting note is), so this page uses a tighter pitch. */
+Rect DesRowRect(int index) {
+    const float top = 286.0f + (float)index * 63.0f;
+    return { 112.0f, top, 924.0f, top + 56.0f };
+}
+
 /* Options > Game settings: the des.ini page. Same panels and row geometry as
  * Options; the right panel explains the focused setting. */
 void DrawGameSettingsPage(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
     Text(I, "GAME SETTINGS  /  des.ini", 124.0f, 236.0f, 760.0f, 34.0f, 28.0f,
          DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    Text(I, "Saved when you press B. Shadows and Cutscenes apply at the next launch.", 124.0f, 264.0f, 800.0f, 22.0f, 17.0f,
+    Text(I, "Saved when you press B. Shadows, Cutscenes and HD Texture Packs apply at the next launch.", 124.0f, 264.0f, 800.0f, 22.0f, 17.0f,
          DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     Text(I, "FOCUSED SETTING", 988.0f, 236.0f, 780.0f, 34.0f, 28.0f,
          DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
@@ -856,7 +863,7 @@ void DrawGameSettingsPage(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens c
     }
     const auto rows = m.SettingsRows();
     for (int i = 0; i < (int)rows.size(); ++i) {
-        const Rect rc = SettingRect(i);
+        const Rect rc = DesRowRect(i);
         if (i == m.settingsFocus()) {
             FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
             Outline(I, rc, 7.0f, th.focusRing, 2.0f);

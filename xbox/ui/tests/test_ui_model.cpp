@@ -553,16 +553,16 @@ static void TestDesIni() {
           "des.ini merge normalises CRLF to LF and keeps a last line without newline");
 
     const auto& f = DesFields();
-    CHECK(f.size() == 8 && f[5].key == "DES_GAMMA" && f[5].options.size() == 13 &&
+    CHECK(f.size() == 10 && f[5].key == "DES_GAMMA" && f[5].options.size() == 13 &&
           f[5].options.front().value == "0.80" && f[5].options.back().value == "1.40",
-          "des.ini table: 8 settings, gamma 0.80..1.40 in 0.05 steps");
+          "des.ini table: 10 settings, gamma 0.80..1.40 in 0.05 steps");
 
     UiModel m;
     m.SetDesFile(DesIniValues("TEX_DEPTH=7\nPS3_NO_SAIL=0\n"));
     for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
     CHECK(m.Apply(Action::SelectFolder) == UiModel::Effect::None && m.desPage(),
           "Y on Options opens Game settings");
-    CHECK(m.SettingsRows().size() == 8, "Game settings lists the eight des.ini settings");
+    CHECK(m.SettingsRows().size() == 10, "Game settings lists the ten des.ini settings");
     CHECK(m.SettingsRows()[0].value == "ON (2048px PCF)",
           "an invalid value in des.ini shows the default, not the raw text");
     CHECK(m.SettingsRows()[7].value == "Enable", "PS3_NO_SAIL=0 shows Enable");
@@ -589,6 +589,80 @@ static void TestDesIni() {
           "RB from the page with a staged change saves it on the way out");
 }
 
+
+/* HD texture pack rows (DES_TEXPACK, DES_TEXPACK_MB): the table entries, the des.ini round trip,
+ * invalid-value fallback on the page, staging with Left/Right (clamped), and the save on B. */
+static void TestTexturePackSettings() {
+    using namespace xbox::ui;
+    const auto& f = DesFields();
+    const DesField* tp = nullptr; const DesField* mb = nullptr;
+    for (auto const& x : f) { if (x.key == "DES_TEXPACK") tp = &x; if (x.key == "DES_TEXPACK_MB") mb = &x; }
+    CHECK(tp && mb, "the texture pack rows are in the des.ini table");
+    if (!tp || !mb) return;
+    CHECK(tp->label == "HD Texture Packs" && tp->defaultValue == "1" && tp->live, "DES_TEXPACK: label, default ON, live");
+    CHECK(tp->options.size() == 2 && tp->options[0].value == "1" && tp->options[1].value == "0" &&
+          tp->options[0].label == "ON (LocalState\\textures)" && tp->options[1].label == "OFF",
+          "DES_TEXPACK: ON (LocalState\\textures) and OFF");
+    CHECK(tp->note.find("<hash16>.dds") != std::string::npos && tp->note.find("empty folder") != std::string::npos,
+          "DES_TEXPACK note names the file format and the zero-cost empty folder");
+    CHECK(mb->label == "Texture Pack VRAM Cap" && mb->defaultValue == "1024" && mb->live, "DES_TEXPACK_MB: label, default 1024, live");
+    CHECK(mb->options.size() == 4 && mb->options[0].value == "512" && mb->options[1].value == "1024" &&
+          mb->options[2].value == "1536" && mb->options[3].value == "2048" &&
+          mb->options[1].label == "1024 MB (Default)" && mb->options[3].label == "2048 MB",
+          "DES_TEXPACK_MB: 512 / 1024 (default) / 1536 / 2048");
+    CHECK(mb->note.find("Series S") != std::string::npos, "DES_TEXPACK_MB note warns about Series S");
+
+    /* merge round trip: comments and unknown keys stay, both keys written, and parse back */
+    const std::string merged = DesIniMerge("# mine\nFOO=bar\n",
+                                           {{"DES_TEXPACK", "0"}, {"DES_TEXPACK_MB", "1536"}});
+    CHECK(merged == "# mine\nFOO=bar\nDES_TEXPACK=0\nDES_TEXPACK_MB=1536\n",
+          "des.ini merge appends both texture pack keys and keeps comments and unknown keys");
+    auto back = DesIniValues(merged);
+    CHECK(back["DES_TEXPACK"] == "0" && back["DES_TEXPACK_MB"] == "1536" && back["FOO"] == "bar",
+          "des.ini texture pack values parse back after the merge");
+    const std::string again = DesIniMerge(merged, {{"DES_TEXPACK_MB", "2048"}});
+    CHECK(again == "# mine\nFOO=bar\nDES_TEXPACK=0\nDES_TEXPACK_MB=2048\n",
+          "a second merge replaces the cap in place and leaves the switch alone");
+    CHECK(DesOptionIndex(*mb, "1536") == 2 && DesOptionIndex(*mb, "999") < 0,
+          "DesOptionIndex finds a listed cap and rejects an unlisted one");
+    CHECK(DesOptionLabel(*tp, "0") == "OFF" && DesOptionLabel(*mb, "2048") == "2048 MB",
+          "DesOptionLabel shows the option labels");
+
+    /* the page: rows 8 and 9, invalid values fall back to the defaults shown */
+    UiModel m;
+    m.SetDesFile(DesIniValues("DES_TEXPACK=maybe\nDES_TEXPACK_MB=999\n"));
+    for (int i = 0; i < 3; ++i) m.Apply(Action::TabNext);
+    m.Apply(Action::SelectFolder);
+    CHECK(m.desPage() && m.SettingsRows().size() == 10, "Game settings opens with all ten rows");
+    CHECK(m.SettingsRows()[8].value == "ON (LocalState\\textures)" && m.SettingsRows()[9].value == "1024 MB (Default)",
+          "invalid texture pack values show the defaults, not the raw text");
+    for (int i = 0; i < 12; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 9, "focus reaches the tenth row and stops there");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::None && m.DesDirty().count("DES_TEXPACK_MB") == 1 &&
+          m.DesDirty().at("DES_TEXPACK_MB") == "1536", "Right on the cap stages the next option (1536)");
+    CHECK(m.SettingsRows()[9].value == "1536 MB", "the staged cap shows at once");
+    m.Apply(Action::Right); m.Apply(Action::Right); m.Apply(Action::Right);
+    CHECK(m.DesDirty().at("DES_TEXPACK_MB") == "2048", "the cap clamps at 2048");
+    m.Apply(Action::Left); m.Apply(Action::Left); m.Apply(Action::Left); m.Apply(Action::Left);
+    CHECK(m.DesDirty().at("DES_TEXPACK_MB") == "512", "the cap clamps at 512");
+    m.Apply(Action::Up);
+    CHECK(m.settingsFocus() == 8, "Up moves to DES_TEXPACK");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::None && m.DesDirty().at("DES_TEXPACK") == "0",
+          "Right on DES_TEXPACK stages OFF");
+    CHECK(m.SettingsRows()[8].value == "OFF", "the staged switch shows OFF");
+    CHECK(m.Apply(Action::Back) == UiModel::Effect::SaveDesIni && !m.desPage(),
+          "B saves the texture pack settings and leaves the page");
+    m.MarkDesSaved();
+    CHECK(m.DesDirty().empty(), "after the save the page holds the file's values");
+
+    /* a file that already has a cap is shown as it is */
+    UiModel m2;
+    m2.SetDesFile(DesIniValues("DES_TEXPACK_MB=2048\n"));
+    for (int i = 0; i < 3; ++i) m2.Apply(Action::TabNext);
+    m2.Apply(Action::SelectFolder);
+    CHECK(m2.SettingsRows()[9].value == "2048 MB", "a saved cap of 2048 shows as 2048 MB");
+    CHECK(m2.SettingsRows()[8].value == "ON (LocalState\\textures)", "an unset switch shows its default, ON");
+}
 
 int main() {
     TestTabs();
@@ -640,6 +714,7 @@ int main() {
     TestGate2DebugControls();
     TestGuide();
     TestDesIni();
+    TestTexturePackSettings();
 
     if (failures) {
         std::printf("\nUI MODEL TEST FAILED (%d of %d)\n", failures, checks);

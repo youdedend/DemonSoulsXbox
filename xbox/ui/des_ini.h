@@ -66,6 +66,12 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"PS3_NO_SAIL", "Cutscenes", "1",
             "Skip plays the game without its movies. Enable plays them.", true,
             {{"1", "Skip (Default)"}, {"0", "Enable"}}});
+        f.push_back({"DES_TEXPACK", "HD Texture Packs", "1",
+            "Loads custom <hash16>.dds replacements (BC1, BC2, BC3, BC7, RGBA8) from LocalState\\textures\\. An empty folder costs nothing.", true,
+            {{"1", "ON (LocalState\\textures)"}, {"0", "OFF"}}});
+        f.push_back({"DES_TEXPACK_MB", "Texture Pack VRAM Cap", "1024",
+            "VRAM budget for HD texture replacements. Textures past the cap use the game's own. Keep 1024 MB or lower on Series S (5 GiB limit).", true,
+            {{"512", "512 MB"}, {"1024", "1024 MB (Default)"}, {"1536", "1536 MB"}, {"2048", "2048 MB"}}});
         return f;
     }();
     return fields;
