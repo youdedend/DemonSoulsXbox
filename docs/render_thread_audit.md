@@ -1,0 +1,78 @@
+# Render thread: shared-state audit (Round 5 groundwork)
+
+Status: **audit and protocol only. The backend is NOT wired to the render thread yet.**
+`DES_RENDER_THREAD` does not exist in the code, and default behaviour is unchanged.
+
+Scope: `ps3recomp/libs/video/rsx_d3d12_backend.c` at `1526870`. `render_frame()` is at
+lines 6808–8883. All counts are from `grep` over that file, not from a run.
+
+## 1. What runs where today
+
+Everything runs on the thread that calls the flip or clear handler. `render_frame()` is
+called synchronously from three places: `d3d12_present` (clear boundary), `rsx_d3d12_backend_present`
+(flip), and the batch path near line 12146. There is no render thread.
+
+`render_frame()` also performs the per-frame reset at its tail (lines 8450–8457): it zeroes
+`vb_offset`, `vp_vb_offset`, `vp_ib_offset`, clears `draws[].indexed` and `draw_count`, calls
+`cbd_frame_begin()`, and flips `vp_parity`. Recording depends on all of these, so they have to move
+with the bank when the work is split.
+
+## 2. Shared state, classified
+
+### 2a. Written by recording, read by render (must be banked or snapshotted)
+
+| State | Recording writers | render_frame readers | Plan |
+|---|---|---|---|
+| `s_d3d.draws[MAX_DRAWS]`, `draw_count` | `d3d12_draw_arrays` (23 refs), `d3d12_draw_indexed` (4), `d3d12_clear` (3) | 36 + 43 refs | Two banks indexed by parity. |
+| `s_d3d.vb_offset`, `vp_vb_offset`, `vp_ib_offset` | lines 9204, 9227, 9828, 10300, 10331 | 2 + 1 + 1 | Per-bank. Also reset by `rsx_d3d12_backend_present` (line 9098), a second reset site. |
+| `s_d3d.vp_parity` | recording reads (lines 5333–5691, 10555, 10909) | render reads (7793, 7978, 8157–8208) | Flipped only by the producer. The render side gets the bank's parity as a parameter. Today the flip sits in `render_frame`'s tail (8457). |
+| `s_d3d.current_rsx_state` (`const rsx_state*`) | 109 refs, includes `vp_get_vs` (11181, 11326, 11525) and `compile_vp` (2799) | 4 refs | **Pointer into live guest state.** The render side must read a snapshot, not this pointer. |
+| `s_d3d.clear_color`, `s_last_clear_*`, `s_present_this_frame` | clear and flip handlers | `render_frame` | Snapshot into the job. |
+| `vc_vb_used` / `vc_ib_used` (VCACHE arenas) | `vc_arena_frame_end` is called only from `render_frame` (8630) | render | The arena wrap is the drain point. |
+| `s_vpg` (VP bank memo), `s_fpk_layout` (FP layout cache) | recording | none found | Recording-only. They stay on the producer thread. |
+| `s_d3d.vp_vs[]` | `vp_get_vs` (2993, 3079–3083) | none found in `render_frame` | Recording-only. Eviction is safe as long as render never reads it. Confirm `vp_get_fp_pso` (render-only) does not read it. |
+
+### 2b. Owned by render only (move with the consumer, no locking needed)
+
+`off_rt_get`, `off_ds_get`, `off_rt_find`, `off_ds_find`, `off_rt_transition`, `off_ds_transition`,
+`ds_convert`, `vp_get_fp_pso`, `vp_upload_tex_slot`, `srv_write`, `srv_pend_flush`, `srv_pend_hash`,
+`srv_private_win`, `vc_arena_frame_end`, `cbd_frame_begin`, `rsx_capture_frame`.
+
+Verified: the callers of each are inside `render_frame()` or its helpers. The exceptions I checked:
+`off_rt_find` at 2723–2724 is inside `rsx_capture_frame`, which `render_frame` calls. `off_rt_find`
+at 5810–5834 is inside `off_rt_get`. Recording does not reach the registry. Each claim should be
+re-checked when the split is made, because helper call graphs are easy to get wrong.
+
+### 2c. Diagnostic counters
+
+`s_hud_*`, `s_perf_*`, `s_fs_*`, `s_srv_*`, `s_vim_*`, `s_vpg_*`, `s_fpk_*`, `s_vc_*`, `s_vdup_*`,
+`s_gpx_*`, `s_flip1_n`, `s_draw_peak_win`. Written by both sides and read by the `[*]` print blocks.
+Plan: each window's producer counters are snapshotted into the job, and only the consumer prints
+them. Or they become per-thread accumulators that the producer sums at the window print. Either
+way, no torn lines. This is not implemented.
+
+### 2d. GPU lifetime
+
+`wait_for_gpu()` and `move_to_next_frame()` use `s_d3d.frame_index`, `fence_values[]`, and
+`fence_event`. These are shared today and must be owned by the consumer. The producer may only
+write a bank after the consumer has finished the job that last used it (invariant I2 in
+`rsx_render_pipe.h`). Whether the GPU has finished that job's uploads is a separate question
+that `wait_for_gpu` answers. The protocol alone does not guarantee it.
+
+## 3. Open items (not done)
+
+1. **Result flow-back.** `render_frame` can return early on device loss, leaving `draw_count` set.
+   `mark_flip_presented()` then depends on that. Under async execution the producer cannot see
+   the result without a drain. Needs a per-job result field.
+2. **`flip_batch_ready()` reads `draw_count`** on the producer. It must be evaluated against the
+   bank being recorded, not the bank being executed.
+3. **`current_rsx_state` snapshot.** The render side needs the fields it reads (VP constants,
+   viewport, blend, etc.) copied per job. `render_frame` reads 4 direct references and calls
+   helpers that read more. Not enumerated.
+4. **Device verification.** Nothing here has run on Xbox. The harness covers the protocol only.
+
+## 4. Protocol verification
+
+`ps3recomp/tests/vp_index/render_thread_harness.c` (TSan clean, ASan/UBSan clean, mutant detected):
+12,000 frames per configuration, random producer and consumer jitter, flip-holds, drains, 60
+restart cycles, synchronous mode, and a negative control with the I1 wait disabled.
