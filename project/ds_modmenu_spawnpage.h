@@ -354,13 +354,13 @@ inline void build_rows(std::vector<modui::Row>* rows, std::vector<int>* ids, con
     const std::vector<Group>& g = st.groups ? *st.groups : none;
     const bool have = st.scanned && area_has_enemies(g);
     const Group* cur = (have && st.sel.model >= 0 && st.sel.model < (int)g.size()) ? &g[(size_t)st.sel.model] : nullptr;
-    const bool near = cur && (st.avail.size() <= (size_t)st.sel.model || st.avail[(size_t)st.sel.model]);
+    const bool is_near = cur && (st.avail.size() <= (size_t)st.sel.model || st.avail[(size_t)st.sel.model]);
     const char* why = !st.player ? "Needs a player in the world." : !st.scanned ? "Reading this area's characters..." : "Nothing to clone here. Works in stages with enemies (1-1 ...).";
     if (cur) {
         char h[160];
         if (cur->human) snprintf(h, sizeof h, "Humanoid (c0000), %d placed here. Left / Right picks.", cur->count);
         else snprintf(h, sizeof h, "c%d, %d placed here (%d variant%s). Left / Right picks.", cur->model, cur->count, (int)cur->variants.size(), cur->variants.size() == 1 ? "" : "s");
-        add(SP_MODEL, modui::Row::STEPPER, "Character", near ? cur->name : cur->name + " (far)", near ? h : "All of them are far away: walk closer, they stream in.");
+        add(SP_MODEL, modui::Row::STEPPER, "Character", is_near ? cur->name : cur->name + " (far)", is_near ? h : "All of them are far away: walk closer, they stream in.");
         const int vi = wrap(st.sel.variant, (int)cur->variants.size());
         const Variant& v = cur->variants[(size_t)vi];
         if (cur->human) add(SP_VARIANT, modui::Row::STEPPER, "Variant", "-", "Humans are picked with Human type.", false);
@@ -377,7 +377,7 @@ inline void build_rows(std::vector<modui::Row>* rows, std::vector<int>* ids, con
         const int r = st.hrows[(size_t)wrap(st.sel.row, (int)st.hrows.size())];
         add(SP_ROW, modui::Row::STEPPER, "Human type", "Row " + std::to_string(r), "Which human (an NpcParam row the game itself uses). Left / Right.");
     } else add(SP_ROW, modui::Row::STEPPER, "Human type", "-", "Only for the Human character.", false);
-    add(SP_GO, modui::Row::ACTION, "Spawn", "", cur ? (near ? "About 3 m ahead: the way you last walked." : "None of them is near enough yet. Walk closer.") : why, cur != nullptr && st.player && near);
+    add(SP_GO, modui::Row::ACTION, "Spawn", "", cur ? (is_near ? "About 3 m ahead: the way you last walked." : "None of them is near enough yet. Walk closer.") : why, cur != nullptr && st.player && is_near);
     add(SP_DESPAWN, modui::Row::ACTION, "Despawn all spawned", st.alive > 0 ? "(" + std::to_string(st.alive) + ")" : "",
         "Hides every spawned character (they are gone when you leave the area).", st.alive > 0);
     add(SP_SLOTS, modui::Row::READOUT, "Free slots", st.scanned ? std::to_string(st.free_slots) : "-", "Spare slots in this area's character list. Hidden ones keep theirs.");

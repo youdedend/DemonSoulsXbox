@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -1909,6 +1910,36 @@ void XboxShell::Uninitialize() {
 
 /* ------------------------------------------------------ filesystem + env */
 
+/* USB side folders for mods and HD texture packs. These are read-only inputs: the game files stay untouched.
+ * The game root is checked first. A root that is PS3_GAME\ or USRDIR\ also checks the folder beside PS3_GAME. */
+static std::string side_last_component_lower(std::string const& p) {
+    size_t const k = p.find_last_of("\\/");
+    std::string s = (k == std::string::npos) ? p : p.substr(k + 1);
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+static std::string side_parent(std::string const& p) {
+    size_t const k = p.find_last_of("\\/");
+    return (k == std::string::npos) ? std::string() : p.substr(0, k);
+}
+static bool side_is_dir(std::string const& p) {
+    bool isDir = false;
+    return !p.empty() && app_path_info(s2w(p), isDir) && isDir;
+}
+static std::string find_side_folder(std::string const& gameRoot, char const* sub) {
+    if (gameRoot.empty()) return {};
+    std::string const first = gameRoot + "\\" + sub;
+    if (side_is_dir(first)) return first;
+    std::string r = gameRoot;
+    while (!r.empty() && (r.back() == '\\' || r.back() == '/')) r.pop_back();
+    if (side_last_component_lower(r) == "usrdir") r = side_parent(r);       /* -> PS3_GAME */
+    if (side_last_component_lower(r) == "ps3_game") {
+        std::string const beside = side_parent(r) + "\\" + sub;             /* folder beside PS3_GAME */
+        if (side_parent(r).size() && side_is_dir(beside)) return beside;
+    }
+    return {};
+}
+
 int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     persist_preferences();
     /* LocalState is always available and is the final storage fallback. The
@@ -2008,12 +2039,37 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
         CreateDirectoryW(s2w(scDir).c_str(), NULL);
         def("DES_SHADER_CACHE_DIR", scDir.c_str());
     }
+    /* USB side folders, used only when des.ini did not set them: <game>\textures for HD texture packs and
+     * <game>\mods for file overrides (ppu_fs.cpp). Otherwise LocalState\textures and LocalState\mods. */
+    {
+        std::string const gameRoot = !m_customGameFolder.empty() ? m_customGameFolder : std::string(usb_root);
+        char const* tp = getenv("DES_TEXPACK_DIR");
+        if (!tp || !*tp) {
+            std::string const d = find_side_folder(gameRoot, "textures");
+            if (!d.empty()) _putenv_s("DES_TEXPACK_DIR", d.c_str());
+        }
+        char const* mo = getenv("DES_MODS_DIR");
+        if (!mo || !*mo) {
+            std::string d = find_side_folder(gameRoot, "mods");
+            if (d.empty() && !m_localRoot.empty()) {
+                std::string const local = m_localRoot + "\\mods";
+                if (side_is_dir(local)) d = local;
+            }
+            if (!d.empty()) _putenv_s("DES_MODS_DIR", d.c_str());
+        }
+    }
     /* HD texture packs (rsx_d3d12_backend.c texpack_init): <LocalState>\textures/<hash16>.dds.
-     * Empty folder = no replacements, zero overhead. */
+     * Empty folder = no replacements, zero overhead. Fallback only: a USB folder set above wins. */
     if (!m_localRoot.empty()) {
         const std::string tpDir = m_localRoot + "\\textures";
         CreateDirectoryW(s2w(tpDir).c_str(), NULL);
         def("DES_TEXPACK_DIR", tpDir.c_str());
+    }
+    {
+        char const* tp = getenv("DES_TEXPACK_DIR");
+        char const* mo = getenv("DES_MODS_DIR");
+        bootlog("[boot] DES_TEXPACK_DIR=%s", (tp && *tp) ? tp : "(unset)");
+        bootlog("[boot] DES_MODS_DIR=%s", (mo && *mo) ? mo : "(unset)");
     }
     def("DES_SKIP_INTRO", "1");
     def("DES_STEP_STATS", "1");

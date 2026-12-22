@@ -283,6 +283,27 @@ else:
         except OSError:
             pass
 print()
+print("== USB mods override: DES_MODS_DIR resolution (existing wins, fallback, traversal, unset) ==")
+# ppu_mods_path.h is the pure USRDIR -> <DES_MODS_DIR>/<rel> rule that ppu_fs.cpp applies to read-only opens and stats.
+if _cc is None:
+    print("  skip no host C compiler; mods path test not run")
+else:
+    _mpexe = os.path.join(ROOT, "ps3recomp", "runtime", "ppu", "tests", ".mods_path_test_bin")
+    _mpb = subprocess.run([_cc, "-std=c11", "-Wall", "-Wextra", "-pedantic",
+                           "-I" + os.path.join(ROOT, "ps3recomp", "runtime", "ppu"),
+                           os.path.join(ROOT, "ps3recomp", "runtime", "ppu", "tests", "test_mods_path.c"),
+                           "-o", _mpexe], capture_output=True, text=True)
+    if _mpb.returncode != 0:
+        check(False, "mods path test did not compile: " + _mpb.stderr.strip()[:400])
+    else:
+        _mpr = subprocess.run([_mpexe], capture_output=True, text=True)
+        check(_mpr.returncode == 0 and "ok all mods path checks" in _mpr.stdout,
+              "mods override: existing wins, missing falls back, '..' rejected, unset is a no-op")
+        try:
+            os.remove(_mpexe)
+        except OSError:
+            pass
+print()
 print("== Xbox filesystem roots: custom selection and EBOOT layout ==")
 _path_test = os.path.join(XBOX, "tests", "test_xbox_paths.cpp")
 if _cc is None:

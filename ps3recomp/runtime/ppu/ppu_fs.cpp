@@ -285,6 +285,54 @@ static void bgm_note(const char* what, int fd, const char* path)
     fprintf(stderr, "[BGM] %s fd=%d t=%.1f ms %s\n", what, fd,
             (double)ps3_qpc_us() / 1000.0, path ? path : "?");
 }
+/* ---- USB mods override (DES_MODS_DIR) ----
+ * A read-only open or stat of <...>/USRDIR/<rel> uses <DES_MODS_DIR>/<rel> when that file exists; otherwise the
+ * original game file is used unchanged. Nothing is ever written under the mods folder or the game folder.
+ * DES_MODS_DIR is read once, on the first file access. When it is unset or empty the hot path is one branch. */
+#include "ppu_mods_path.h"
+
+static const char* s_mods_root = nullptr;
+static int         s_mods_probed = 0;
+static unsigned    s_mods_total = 0;
+
+static int mods_is_file(const char* p, void*)
+{
+#if defined(PS3RECOMP_UWP)
+    /* The AppContainer blocks CRT stat on USB paths; uwp_open (CreateFile2FromAppW) reaches them. */
+    int fd = uwp_open(p, O_RDONLY | O_BINARY, 0);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+#else
+    fs_stat64_t st;
+    return FS_STAT64(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+#endif
+}
+
+static void mods_apply_slow(char* hpath, size_t cap, const char* gpath)
+{
+    char rel[512], cand[1100];
+    if (!mods_resolve(s_mods_root, gpath, cand, sizeof cand, rel, sizeof rel, mods_is_file, nullptr)) return;
+    if (cap == 0 || strlen(cand) >= cap) return;
+    s_mods_total++;
+    if (s_mods_total <= 16)
+        fprintf(stderr, "[MODS] override: %s\n", rel);
+    else if (s_mods_total == 17)
+        fprintf(stderr, "[MODS] further overrides are served but not logged\n");
+    snprintf(hpath, cap, "%s", cand);
+}
+
+static inline void mods_apply(char* hpath, size_t cap, const char* gpath)
+{
+    if (!s_mods_probed) {
+        s_mods_probed = 1;
+        const char* e = getenv("DES_MODS_DIR");
+        if (e && *e) s_mods_root = e;
+    }
+    if (!s_mods_root) return;
+    mods_apply_slow(hpath, cap, gpath);
+}
+
 static void cellFsOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
@@ -292,6 +340,9 @@ static void cellFsOpen(ppu_context* ctx)
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
+    /* Read-only opens only: a write, create or truncate never goes to the mods folder. */
+    if ((flags & 0x3) == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC)))
+        mods_apply(hpath, sizeof hpath, gpath);
 
     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
      * file and that is opened in its place. */
@@ -757,6 +808,7 @@ static void cellFsStat(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
     host_path(hpath, sizeof hpath, gpath);
+    mods_apply(hpath, sizeof hpath, gpath);   /* stat is read-only: the mods override applies */
     fs_stat64_t st;
     if (FS_STAT64(hpath, &st) != 0) {
         if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
