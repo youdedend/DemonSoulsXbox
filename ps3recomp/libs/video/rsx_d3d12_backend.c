@@ -2261,6 +2261,11 @@ static volatile LONG64 s_gpu_fence_seq = 0;
  * by the render thread after the job's ExecuteCommandLists and before the pipe marks the
  * job done; read by the producer after rt_wait_slot (which takes the pipe lock). */
 static u64 s_parity_fence[2] = {0, 0};
+/* Bank of the job render_frame_body() is running. The parity fence is signalled right
+ * after the frame's ExecuteCommandLists (before Present), so the producer's wait on the
+ * bank ends when the GPU finishes reading it, not after the present/vblank. */
+static unsigned s_frame_bank = 0;
+static int s_parity_fence_done = 0;   /* set when render_frame_body() signalled the bank */
 static HANDLE s_prod_fence_event = NULL;   /* producer-owned: never shared with fence_event */
 static volatile LONG64 s_gpu_par_wait_ns = 0, s_gpu_par_waits = 0, s_gpu_legacy_waits = 0;
 
@@ -8690,6 +8695,12 @@ skip_dump_consider: ;
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
+    /* Per-bank GPU fence, right after this job's last ExecuteCommandLists and before
+     * Present: the value completes once the GPU has finished reading bank s_frame_bank.
+     * Nothing that reads the bank is recorded after this point (readbacks wait_for_gpu
+     * on their own). */
+    s_parity_fence[s_frame_bank & 1u] = gpu_fence_signal();
+    s_parity_fence_done = 1;
 
     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
      * frame. The legacy (is_vp=0) DrawInstanced path silently produced ZERO
@@ -8958,11 +8969,13 @@ static void rt_run_job(void* ctx, unsigned bank, uint64_t seq)
     s_cons_tex = j->tex;
     s_cons_active = 1;
     j->device_lost = 0; j->presented = 0;
+    s_frame_bank = b;
+    /* render_frame_body() signals s_parity_fence[b] right after its ExecuteCommandLists.
+     * Every job path must reach that signal: a job that returns before submitting still
+     * needs a value, so it is signalled here as well (a no-op GPU-side barrier). */
+    s_parity_fence_done = 0;
     const int ok = render_frame_body();
-    /* Per-bank GPU fence: this job's ExecuteCommandLists are all queued before this signal, so
-     * the value completes when the GPU has finished reading bank b. Stored before the pipe marks
-     * the job done, so the producer sees it after rt_wait_slot. */
-    s_parity_fence[b] = gpu_fence_signal();
+    if (!s_parity_fence_done) s_parity_fence[b] = gpu_fence_signal();
     j->device_lost = !ok;
     j->presented   = ok && j->mark_flip;
     if (ok) {
@@ -9626,27 +9639,57 @@ static inline float vf_rd_bef(const u8* p)
  * (not exact, no instructions, oversize) returns 0xFFFF: every attribute. */
 static u32 vp_input_mask(const rsx_state* st)
 {
+    /* 4-way set-associative memo of analysed vertex programs, 1024 entries. The old single
+     * entry missed whenever two programs alternated (22k-26k analyses per 5 s). Each way holds a
+     * full copy of the ucode and is compared with memcmp, so a hit is exact. LRU
+     * by a per-way stamp within the set. */
+    enum { VIM_SETS = 256, VIM_WAYS = 4, VIM_MAX = 1024 * 16 };   /* 1024 entries */
     static int on = -1;
-    static u8 cu[1024 * 16];
-    static u32 cb = 0, cmask = 0xFFFFu;
-    static int cvalid = 0;
+    /* Each way keeps a copy of up to VIM_KEEP bytes of ucode (4 MB total). Larger programs are
+     * analysed on every call, as before the memo. */
+    enum { VIM_KEEP = 1024 * 4 };
+    static struct { u32 len, mask, stamp; } way[VIM_SETS][VIM_WAYS];
+    static u8 store[VIM_SETS][VIM_WAYS][VIM_KEEP];
+    static u32 clock_tick = 0;
     if (on < 0) { const char* e = getenv("VP_INMASK"); on = !(e && e[0] == '0'); }
-    if (!on || !st || st->vp_ucode_bytes < 16 || st->vp_ucode_bytes > sizeof(cu))
+    if (!on || !st || st->vp_ucode_bytes < 16 || st->vp_ucode_bytes > VIM_MAX)
         return 0xFFFFu;
     s_vim_calls++;
-    if (cvalid && cb == st->vp_ucode_bytes && memcmp(cu, st->vp_ucode, cb) == 0) {
-        s_vim_hit++;
-        return cmask;
+    const u32 len = st->vp_ucode_bytes;
+    if (len > VIM_KEEP) {   /* too big to memoise: analyse every time, as before the memo */
+        s_vim_analyze++;
+        rsx_vp_input_analysis a = {0xFFFFu, 0};
+        const int ni = rsx_vp_analyze_inputs(st->vp_ucode, len, &a);
+        if (ni <= 0 || !a.exact) s_vim_inexact++;
+        return (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
+    }
+    /* FNV-1a over the ucode words, bit-mixed (murmur finaliser) into the set index. */
+    u64 h = 1469598103934665603ull;
+    for (u32 q = 0; q < len; q++) { h ^= st->vp_ucode[q]; h *= 1099511628211ull; }
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+    const u32 set = (u32)(h & (VIM_SETS - 1));
+    clock_tick++;
+    for (int w = 0; w < VIM_WAYS; w++) {
+        if (way[set][w].len == len && memcmp(store[set][w], st->vp_ucode, len) == 0) {
+            s_vim_hit++;
+            way[set][w].stamp = clock_tick;
+            return way[set][w].mask;
+        }
     }
     s_vim_analyze++;
     rsx_vp_input_analysis a = {0xFFFFu, 0};
-    const int ni = rsx_vp_analyze_inputs(st->vp_ucode, st->vp_ucode_bytes, &a);
+    const int ni = rsx_vp_analyze_inputs(st->vp_ucode, len, &a);
     if (ni <= 0 || !a.exact) s_vim_inexact++;
-    cmask = (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
-    memcpy(cu, st->vp_ucode, st->vp_ucode_bytes);
-    cb = st->vp_ucode_bytes;
-    cvalid = 1;
-    return cmask;
+    const u32 mask = (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
+    /* Replace the least-recently-used way of the set. */
+    int victim = 0;
+    for (int w = 1; w < VIM_WAYS; w++)
+        if (way[set][w].stamp < way[set][victim].stamp) victim = w;
+    memcpy(store[set][victim], st->vp_ucode, len);
+    way[set][victim].len = len;
+    way[set][victim].mask = mask;
+    way[set][victim].stamp = clock_tick;
+    return mask;
 }
 
 static void vf_begin_draw(const rsx_state* st)

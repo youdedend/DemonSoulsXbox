@@ -194,6 +194,15 @@ if(WIN32)
         # desktop MSVC build has no equivalent, so silence it for UWP only.
         target_compile_options(ps3recomp_runtime PRIVATE
             -Wno-unsafe-buffer-usage)
+
+        # UWP ISA baseline from the parent project (DS_UWP_ISA_FLAGS, set in
+        # project/CMakeLists.txt). Only clang-cl / MSVC spell it as /clang:-m...; the
+        # runtime is built by the same compiler as the lifted sources, so the ISA matches.
+        # No -mfma and no -ffp-contract=fast here either: Havok must stay bit-exact.
+        if(DS_UWP_ISA_FLAGS)
+            target_compile_options(ps3recomp_runtime PRIVATE ${DS_UWP_ISA_FLAGS})
+            message(STATUS "ps3recomp_runtime ISA flags applied: ${DS_UWP_ISA_FLAGS}")
+        endif()
     else()
         target_link_libraries(ps3recomp_runtime PRIVATE
             ws2_32      # Winsock for network modules

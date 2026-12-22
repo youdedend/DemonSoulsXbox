@@ -25,6 +25,7 @@
  * ceiling is 200us of interrupt latency; swap in a CV if a title ever needs
  * tighter than that.
  */
+#include "ps3emu/ps3_hires_pause.h"   /* PS3_HIRES_PAUSE_US: sub-ms poll, not Sleep(1) */
 
 #define PS3_INTR_MAX 8
 
@@ -117,11 +118,7 @@ int ps3_intr_wait(uint64_t thread)
                         b->tag, (unsigned long long)thread);
             return 1;
         }
-#ifdef _WIN32
-        Sleep(1);
-#else
-        { struct timespec ts = {0, 200 * 1000}; nanosleep(&ts, 0); }
-#endif
+        PS3_HIRES_PAUSE_US(200);
     }
 }
 

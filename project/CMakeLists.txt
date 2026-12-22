@@ -127,6 +127,19 @@ if(PS3RECOMP_UWP)
     set(PS3RECOMP_UWP_INCLUDE_DIR "${PS3RECOMP_UWP_INCLUDE_DIR}" CACHE PATH
         "Directory holding the UWP POSIX shim headers (unistd.h, dirent.h)" FORCE)
 endif()
+# UWP ISA baseline (clang-cl / MSVC): the x86-64-v3 integer and SSE4.2 set. Passed as
+# /clang:-m... because clang-cl forwards the driver flag only in that spelling. The runtime,
+# the lifted PPU units and the lifted SPU units all get it. Deliberately NOT -mfma and NOT
+# -ffp-contract=fast: Havok numerics must stay bit-exact, and FMA contraction changes
+# rounding. Non-UWP builds are unchanged. ps3recomp/CMakeLists.txt reads this variable.
+set(DS_UWP_ISA_FLAGS "")
+if(PS3RECOMP_UWP AND (MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+    set(DS_UWP_ISA_FLAGS
+        /clang:-msse4.2 /clang:-mavx /clang:-mavx2 /clang:-mbmi /clang:-mbmi2
+        /clang:-mlzcnt /clang:-mpopcnt /clang:-mmovbe /clang:-mf16c)
+    message(STATUS "PS3RECOMP_UWP ISA flags (runtime, RECOMP, SPU): ${DS_UWP_ISA_FLAGS}")
+endif()
+
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk"
                  EXCLUDE_FROM_ALL)
 
@@ -523,9 +536,14 @@ if(SPU_SOURCES)
             list(APPEND DS_SPU_OPTS "-mavx2")
         endif()
         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${DS_SPU_OPTS}")
+        if(DS_UWP_ISA_FLAGS)
+            set_source_files_properties(${SPU_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "${DS_SPU_OPTS};${DS_UWP_ISA_FLAGS}")
+            message(STATUS "SPU_SOURCES ISA flags applied: ${DS_UWP_ISA_FLAGS}")
+        endif()
     # WindowsStore only: -O3 for the SPU sources. The last -O on the line wins.
     if(CMAKE_SYSTEM_NAME STREQUAL "WindowsStore" AND SPU_SOURCES)
-        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${DS_SPU_OPTS};-O3")
+        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${DS_SPU_OPTS};${DS_UWP_ISA_FLAGS};-O3")
     endif()
     # SPU_FAST_AUDIO_FLOAT: the lifted synth2 TU only (matched by directory name,
     # as above). Kill switch: -DDS_SYNTH2_FAST_FLOAT=OFF. Havok and every other
@@ -670,6 +688,9 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     if(DS_AVX2)
         set(DS_PPU_SIMD "${DS_PPU_SIMD};-mavx2;-mfma")
     endif()
+    # UWP baseline (DS_UWP_ISA_FLAGS, above): RECOMP_SOURCES and the -O2 unit loop
+    # both read DS_PPU_SIMD, so this is the one place it reaches every lifted PPU TU.
+    set(DS_PPU_SIMD "${DS_PPU_SIMD};${DS_UWP_ISA_FLAGS}")
 endif()
 # The native Linux build on x86-64 (clang driver): the same fix 66 flags, spelt for it. Its
 # non-MSVC COMPILE_OPTIONS below already carry -ffp-contract=off, which -mfma needs.

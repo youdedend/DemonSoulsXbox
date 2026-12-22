@@ -489,6 +489,9 @@ jobs:
             Add-Content -Path $env:GITHUB_PATH -Value $bin
             $cacheDir = "$env:RUNNER_TEMP\sccache-cache"
             Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=$cacheDir"
+            # 4 GiB: the full recomp's .obj set must not be evicted mid-build (default is 10 GiB
+            # on sccache 0.21 but the cache action restores only what was saved; keep it explicit).
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_CACHE_SIZE=4G"
             Write-Host "sccache ready at $exe; SCCACHE_DIR=$cacheDir"
           } catch {
             Write-Host "::error::sccache install failed: $($_.Exception.Message)"
@@ -500,9 +503,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/sccache-cache
-          key: sccache-${{ runner.os }}-${{ github.sha }}
+          # Keyed by build kind. A stub PR run and a full push run for the same push used to
+          # share one prefix: the newer stub cache won the restore and every full run rebuilt
+          # 300+ PPU TUs from scratch. Restores only come from the same kind now.
+          key: sccache-${{ runner.os }}-${{ steps.recomp.outputs.kind }}-${{ github.sha }}
           restore-keys: |
-            sccache-${{ runner.os }}-
+            sccache-${{ runner.os }}-${{ steps.recomp.outputs.kind }}-
 
       - name: SPU bundle summary (counts only, never names or contents)
         shell: pwsh

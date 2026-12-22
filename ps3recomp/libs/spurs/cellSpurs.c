@@ -26,6 +26,8 @@ static int s_log_hot[8];   /* per-site caps (ps3_log_hot / ps3_log_capped, NOTES
 #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "ps3emu/ps3_tprof.h"    /* PS3_TPROF: in-process samples of the SPU workers */
+#include "ps3emu/ps3_hires_pause.h"  /* sub-ms job-guard poll (no 15.6 ms Sleep(1) on UWP) */
+#include "../runtime/spu/spu_thread_prof.h"   /* [SPU-PROF] */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
@@ -1794,6 +1796,7 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
 {
     struct SpursPmSlot* slot = (struct SpursPmSlot*)p;
     ps3_thread_name("spurs pm");
+    const int prof_slot = spu_prof_register("spurs-pm", -1);   /* [SPU-PROF] */
     struct SpursInst* si = slot->instance;
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
@@ -1822,6 +1825,7 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
     }
     ReleaseSRWLockExclusive(&si->lock);
     ps3_tprof_thread_exit();
+    spu_prof_unregister(prof_slot);
     return 0;
 }
 
@@ -1829,6 +1833,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 {
     struct SpursInst* si = (struct SpursInst*)p;
     ps3_thread_name("spurs kernel");
+    const int prof_slot = spu_prof_register("SpursTaskCommandDispatcher", 2);   /* [SPU-PROF] */
     int disabled = getenv("PS3_NO_SPURS_PM") != NULL;
     unsigned kick_run = 0;
     AcquireSRWLockExclusive(&si->lock);
@@ -1900,6 +1905,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         ReleaseSRWLockExclusive(&s_workload_registry_lock);
     }
     ReleaseSRWLockExclusive(&si->lock);
+    spu_prof_unregister(prof_slot);
     return 0;
 }
 
@@ -1920,6 +1926,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     }
     si->coordinator = CreateThread(NULL, 1u << 20, spurs_kernel_thread, si, 0, NULL);
     if (!si->coordinator) goto failed;
+    spu_prof_start_reporter();   /* [SPU-PROF]: one 5 s line for all SPU worker threads */
     return CELL_OK;
 failed:
     AcquireSRWLockExclusive(&si->lock);
@@ -2715,11 +2722,7 @@ static int jg_wait(u32 ea)
             vm_write32(ea, s_jobguards[i].count);
             return 1;
         }
-#ifdef _WIN32
-        Sleep(1);
-#else
-        usleep(1000);
-#endif
+        PS3_HIRES_PAUSE_US(1000);
     }
     printf("[cellSpurs] guard 0x%08X still closed after 20 s -- chain gives up\n", ea);
     return 0;

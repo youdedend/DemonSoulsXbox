@@ -16,6 +16,7 @@
 #define SPU_DMA_H
 
 #include "spu_context.h"
+#include "ps3emu/ps3_hires_pause.h"
 #include "../../include/ps3emu/log_first.h"
 #include "spu_coherency.h"
 #include "spu_coh_bitmap.h"   /* g_spu_coh_bits, SPU_COH_SHARED */
@@ -1724,7 +1725,7 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
                * SPU_DMA_REPEAT_BACKOFF_MS (default 2) of an episode, where a
                * healthy wait ends, and back off 1 ms per repeat after that. */
               else if (now - s_since < s_backoff_ms) SwitchToThread();
-              else Sleep(1);
+              else PS3_HIRES_PAUSE_US(1000);
           }
       } else {
           if (s_log && s_rep >= s_limit) spu_dma_repeat_log_end(spu, s_last_ea, s_last_lsa, s_rep, s_log);

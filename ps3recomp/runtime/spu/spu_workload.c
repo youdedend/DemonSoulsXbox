@@ -33,6 +33,7 @@ static int s_log_hot[5];   /* per-site caps (ps3_log_hot, NOTES fix 130) */
 #endif
 #include "ps3emu/thread_name.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: a busy span per async SPU task */
+#include "spu_thread_prof.h"   /* [SPU-PROF] CPU% per SPU worker thread */
 
 #ifdef PS3RECOMP_UWP
 /* Report the first actual registered dispatch, not just registration. */
@@ -1354,6 +1355,7 @@ static spu_async_job* spu_pool_park(spu_pool_worker* w)
 }
 static DWORD WINAPI spu_async_thread(LPVOID p) {
     ps3_thread_name("spu job");
+    const int prof_slot = spu_prof_register("spu-job", -1);   /* [SPU-PROF] CPU% row */
 #ifdef PS3RECOMP_UWP
     /* Keep pooled SPU workers below the UI and audio mixer. Applies to every
      * job handed to this host thread, including reused pool threads. */
@@ -1365,6 +1367,7 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
     spu_pool_worker w = { NULL, NULL, NULL };
     for (spu_async_job* j = (spu_async_job*)p; j; ) {
+        spu_prof_set_image(prof_slot, j->image_id);   /* one interlocked store per job */
         spu_async_run(j);
         /* Nothing on this stack may stay in the lock-line reserver set. */
         { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi);
@@ -1380,6 +1383,7 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
         j = spu_pool_park(&w);
     }
     if (w.ev) CloseHandle(w.ev);
+    spu_prof_unregister(prof_slot);
     return 0;
 }
 #else
