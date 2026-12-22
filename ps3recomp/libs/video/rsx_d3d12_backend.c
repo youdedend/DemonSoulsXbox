@@ -252,6 +252,7 @@ typedef struct RenderJob {
     rsx_state rst; int has_rst;     /* snapshot of current_rsx_state (full copy) */
     TexSnap   tex;                  /* texture bind snapshot                    */
     int present, mark_flip;         /* in: producer                             */
+    unsigned fc;                    /* in: guest flip count at submit (not live at mark time) */
     int presented, device_lost;     /* out: consumer, read by producer after done */
 } RenderJob;
 static RenderJob   s_jobs[2];
@@ -260,6 +261,7 @@ static uint64_t    s_rt_seq = 0;      /* last submitted job                     
 static uint64_t    s_rt_applied = 0;  /* last job whose flow-back was applied   */
 static u32         s_rt_dropped = 0;  /* jobs that lost the device (frame dropped) */
 static int         s_rt_legacy_guard = 0; /* legacy vb drained this frame      */
+static unsigned    s_last_submitted_flip = 0; /* producer: flip of the last mark!=0 submit (in flight or done) */
 static _Thread_local TexSnap s_cons_tex;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
@@ -592,10 +594,10 @@ static u32 s_frame_draws_max = 0;     /* running max batch size (typical frame) 
 static u32 s_any_presents = 0;        /* lifetime presents from every path */
 static int s_seen_content = 0;        /* a batch with records has rendered */
 
-static void mark_flip_presented(void)
+/* fc is the guest flip the presented job was submitted for. It must NOT be read
+ * from cellGcm_flip_request_count() here: the guest may already be on flip N+1. */
+static void mark_flip_presented(unsigned fc)
 {
-    extern unsigned cellGcm_flip_request_count(void);
-    const unsigned fc = cellGcm_flip_request_count();
     s_last_clear_boundary_flip = fc;
     s_last_clear_presented_flip = fc;
     s_any_presents++;
@@ -841,6 +843,8 @@ static int flip_batch_ready(void)
         s_seen_content = 1;
     if (fc != 0 && s_any_presents && s_last_clear_presented_flip == fc)
         return 0;                       /* this flip is already on screen */
+    if (fc != 0 && s_last_submitted_flip == fc)
+        return 0;                       /* this flip is already in flight on the render thread */
     if (BK->draw_count == 0)
         return !s_seen_content;         /* boot/idle empty OK; never re-present */
     if (fc == 0)
@@ -8963,11 +8967,12 @@ static void rt_apply(uint64_t k)
 {
     const RenderJob* j = &s_jobs[(k - 1) & 1u];
     if (j->device_lost) {   /* device lost: the batch is not presented */
+        if (s_last_submitted_flip == j->fc) s_last_submitted_flip = 0;   /* allow the flip to be retried */
         s_rt_dropped++;
         { static int n = 0; if (PS3_LOG_FIRST(n, 4))
           fprintf(stderr, "[RTHREAD] render job %llu lost the device: frame dropped%c",
                   (unsigned long long)k, 10); }
-    } else if (j->presented) mark_flip_presented();
+    } else if (j->presented) mark_flip_presented(j->fc);
 }
 
 static void rt_sync_flow(void)
@@ -9003,6 +9008,7 @@ static void rt_wait_slot(uint64_t seq)
 
 /* Producer: hand the recorded frame to the render side, then reset the NEXT
  * recording bank (the other bank, already complete by rt_wait_slot). */
+extern unsigned cellGcm_flip_request_count(void);
 static void rt_submit(int present, int mark)
 {
     if (!s_rp.started) {
@@ -9021,6 +9027,8 @@ static void rt_submit(int present, int mark)
     j->tex.h          = s_d3d.tex_h;
     j->tex.gen        = s_d3d.tex_gen;
     j->present = present; j->mark_flip = mark;
+    j->fc = cellGcm_flip_request_count();   /* the flip this job presents */
+    if (mark) s_last_submitted_flip = j->fc;
     j->presented = 0; j->device_lost = 0;
     s_prod_bk->present_this_frame = present;
     s_rt_seq = seq;
@@ -12082,6 +12090,7 @@ void rsx_d3d12_backend_shutdown(void)
     /* Render thread: join it (drains the in-flight job) before the device goes. */
     rp_shutdown(&s_rp);
     s_rt_seq = 0; s_rt_applied = 0; s_prod_bk = &s_banks[0]; s_rt_legacy_guard = 0;
+    s_last_submitted_flip = 0;
     if (drain_before_release) wait_for_gpu();
 
     /* Release D3D12 resources */

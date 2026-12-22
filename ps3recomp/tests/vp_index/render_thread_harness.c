@@ -24,7 +24,8 @@
 #include "rsx_render_pipe.h"
 
 static int fails = 0, checks = 0;
-#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
+static int quiet = 0;   /* set while a negative control is expected to fail */
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (!quiet) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } } while (0)
 
 static uint32_t rng = 2654435761u;
 static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
@@ -125,6 +126,92 @@ static void test_stats(void)
     rp_shutdown(&p);
 }
 
+
+/* ---- Flip attribution (Round 6 regression) ----------------------------------
+ * The backend's flow-back must mark the flip a job was SUBMITTED for, not the live
+ * guest counter. A guest that flips while job N is in flight has live == N+1
+ * when job N completes; marking live would hide flip N+1 (one flip presented,
+ * the next held: 60 -> 30 fps). This models the backend bookkeeping on the real
+ * rsx_render_pipe.h:
+ *   - the producer snapshots the live counter into job.fc at submit;
+ *   - it refuses to submit a flip already in flight (last_submitted == fc);
+ *   - completion marks job.fc.
+ * The consumer is held open so the guest really advances while job N runs. The
+ * backend itself is Win32-only and is covered by the Windows cross-compile.
+ * live_mutant=1 marks the live counter instead (must be detected). */
+typedef struct {
+    volatile unsigned live_fc;     /* guest flip counter (producer thread advances it) */
+    volatile int      hold;        /* consumer spins while set */
+    unsigned          job_fc[2];   /* fc snapshot per bank (written before publish) */
+} FlipW;
+
+static void flip_consumer(void* ctx, unsigned bank, uint64_t seq)
+{
+    FlipW* f = (FlipW*)ctx;
+    (void)seq;
+    while (f->hold) spin(100);
+    (void)bank;
+}
+
+static int ready_for(unsigned fc, unsigned last_submitted, unsigned last_presented, int any)
+{
+    if (fc != 0 && last_submitted == fc) return 0;             /* in flight */
+    if (fc != 0 && any && last_presented == fc) return 0;      /* on screen */
+    return 1;
+}
+
+static int test_flip_attribution(int live_mutant)
+{
+    const int fails0 = fails;
+    FlipW f; memset(&f, 0, sizeof f);
+    RenderPipe p; rp_init(&p, 1, flip_consumer, &f);
+    unsigned last_submitted = 0, last_presented = 0; int any = 0;
+    unsigned presented[8]; int np = 0;
+    uint64_t applied = 0;
+
+    /* Producer-side flow-back: mark each completed job's own flip (or live, in the mutant). */
+    #define FLIP_APPLY() do {                                              \
+        rp_drain(&p);                                                      \
+        while (applied < p.done) {                                         \
+            applied++;                                                     \
+            unsigned mfc = live_mutant ? f.live_fc : f.job_fc[applied & 1u]; \
+            last_presented = mfc; any = 1;                                 \
+            if (np < 8) presented[np++] = mfc;                             \
+        }                                                                  \
+    } while (0)
+
+    /* Flip 1: submit, then the guest advances to 2 while job 1 is held in flight. */
+    f.live_fc = 1; f.hold = 1;
+    CHECK(ready_for(f.live_fc, last_submitted, last_presented, any), "flip attr: flip 1 rejected at first submit");
+    f.job_fc[1] = f.live_fc; last_submitted = f.live_fc;
+    CHECK(rp_submit(&p, 1), "flip attr: submit 1 failed");
+    f.live_fc = 2;                                                       /* guest moves on */
+
+    CHECK(!ready_for(1, last_submitted, last_presented, any),
+          "flip attr: flip 1 submitted twice while in flight");
+    CHECK(ready_for(f.live_fc, last_submitted, last_presented, any),
+          "flip attr: flip 2 falsely rejected while flip 1 is in flight");
+
+    f.hold = 0;
+    FLIP_APPLY();
+    CHECK(np == 1 && presented[0] == 1,
+          "flip attr: job 1 marked flip %u (expected 1, live would be %u)",
+          np ? presented[0] : 0u, (unsigned)f.live_fc);
+
+    /* Flip 2: must now be accepted, submitted and marked as 2. */
+    CHECK(ready_for(f.live_fc, last_submitted, last_presented, any), "flip attr: flip 2 rejected after flip 1 completed");
+    f.job_fc[0] = f.live_fc; last_submitted = f.live_fc;                /* seq 2 -> bank 0 */
+    CHECK(rp_submit(&p, 2), "flip attr: submit 2 failed");
+    f.hold = 0;
+    FLIP_APPLY();
+    CHECK(np == 2 && presented[1] == 2, "flip attr: job 2 marked flip %u (expected 2)", np > 1 ? presented[1] : 0u);
+    CHECK(np == 2, "flip attr: %d flips presented of 2 submitted (100%% required)", np);
+
+    rp_shutdown(&p);
+    #undef FLIP_APPLY
+    return fails - fails0;
+}
+
 /* Sequencing guard: out-of-order submit is rejected and does not publish. */
 static void test_sequencing(void)
 {
@@ -151,6 +238,15 @@ int main(int argc, char** argv)
     run_config("synchronous (DES=0)", 0, 12000, 0, 1);
     test_stats();
     test_sequencing();
+    test_flip_attribution(0);
+    {   /* negative control: marking the live counter must be caught by the same test */
+        const int before = fails;
+        quiet = 1;
+        const int missed = (test_flip_attribution(1) == 0);
+        quiet = 0;
+        fails = before;   /* the mutant's failures are expected; do not count them */
+        CHECK(!missed, "flip attr negative control: live-counter mutant NOT detected");
+    }
     printf("render thread harness: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

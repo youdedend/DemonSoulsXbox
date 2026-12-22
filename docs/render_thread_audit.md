@@ -115,3 +115,20 @@ Deviations from the spec and known gaps:
    run under TSan.
 4. The apso worker thread (pre-existing) is unchanged.
 5. Nothing here has run on a device. The harnesses cover the pipe protocol only.
+
+## Round 6: flip-number attribution (8c1dd01 regression)
+
+On device, `8c1dd01` halved the presented rate (60 -> 30 fps). Cause: `mark_flip_presented()`
+read the live guest flip counter at completion time. The guest had already moved to N+1
+while job N ran, so flip N+1 was marked presented and the next flip was held.
+
+Fix: `RenderJob.fc` snapshots `cellGcm_flip_request_count()` at submit. `mark_flip_presented(fc)`
+marks the job's own flip. `s_last_submitted_flip` (producer-only) refuses to submit a flip
+already in flight. A lost device clears it so the flip can be retried. In the synchronous
+path the job completes inline, so `s_last_submitted_flip` is equivalent to the existing
+`s_last_clear_presented_flip` guard and the behaviour is unchanged.
+
+Verification: `render_thread_harness` section "Flip attribution" models the bookkeeping on the
+real pipe. It checks that job N marks N, that a flip is not submitted twice in flight, and
+that N+1 is not rejected. A live-counter negative control must be detected. The backend
+itself is not run on Linux (Win32-only); it is covered by the Windows cross-compile.
