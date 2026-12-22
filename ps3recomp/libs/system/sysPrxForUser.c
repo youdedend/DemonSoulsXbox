@@ -1,4 +1,5 @@
 #include "../../include/ps3emu/boot_log.h"
+#include "ps3emu/ppu_wait_prof.h"
 /*
  * ps3recomp - sysPrxForUser HLE implementation
  *
@@ -524,7 +525,15 @@ static s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
     return rc;
 }
 
+static s32 sys_lwmutex_lock_body(sys_lwmutex_t_hle* lwmutex, u64 timeout);
 s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    s32 _r = sys_lwmutex_lock_body(lwmutex, timeout);
+    ppu_wait_end(_k, PPUW_SYNC);
+    return _r;
+}
+static s32 sys_lwmutex_lock_body(sys_lwmutex_t_hle* lwmutex, u64 timeout)
 {
     (void)timeout;
     YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);

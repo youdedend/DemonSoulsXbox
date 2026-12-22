@@ -3,6 +3,7 @@
  */
 
 #include "sys_mutex.h"
+#include "ps3emu/ppu_wait_prof.h"
 #include "../platform/darwin_compat.h"
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
 #include "../memory/vm.h"
@@ -250,7 +251,15 @@ static void mutex_watch_leave(int slot)
 }
 #endif
 
+static int64_t sys_mutex_lock_body(ppu_context* ctx);
 int64_t sys_mutex_lock(ppu_context* ctx)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    int64_t _r = sys_mutex_lock_body(ctx);
+    ppu_wait_end(_k, PPUW_SYNC);
+    return _r;
+}
+static int64_t sys_mutex_lock_body(ppu_context* ctx)
 {
     uint32_t mutex_id    = LV2_ARG_U32(ctx, 0);
     uint64_t timeout_us  = LV2_ARG_U64(ctx, 1);

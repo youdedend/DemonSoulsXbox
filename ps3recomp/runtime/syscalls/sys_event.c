@@ -3,6 +3,7 @@
  */
 
 #include "sys_event.h"
+#include "ps3emu/ppu_wait_prof.h"
 #include "sys_ppu_thread.h"         /* ppu_thread_note_block */
 #include "../ps3_log.h"
 static int s_log_hot[3];   /* per-site caps (ps3_log_hot, NOTES fix 130) */
@@ -301,7 +302,15 @@ static int s_ps3_waitbt = -1, s_ydkj_sputask = -1, s_ydkj_spurs_ready = -1, s_yd
 uint64_t g_evt_recv_n[SYS_EVENT_QUEUE_MAX];
 uint64_t g_evt_recv_to[SYS_EVENT_QUEUE_MAX];
 
+static int64_t sys_event_queue_receive_body(ppu_context* ctx);
 int64_t sys_event_queue_receive(ppu_context* ctx)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    int64_t _r = sys_event_queue_receive_body(ctx);
+    ppu_wait_end(_k, PPUW_EVQ);
+    return _r;
+}
+static int64_t sys_event_queue_receive_body(ppu_context* ctx)
 {
     uint32_t queue_id    = LV2_ARG_U32(ctx, 0);
     uint32_t event_addr  = LV2_ARG_PTR(ctx, 1);

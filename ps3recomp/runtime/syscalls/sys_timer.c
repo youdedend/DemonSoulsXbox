@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE /* tm_gmtoff on glibc */
 #endif
 #include "sys_timer.h"
+#include "ps3emu/ppu_wait_prof.h"
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include <time.h>
 #include "sys_event.h"
@@ -230,7 +231,15 @@ void sys_timer_usleep_thread_exit(void)
 }
 #endif
 
+static int64_t sys_timer_usleep_body(ppu_context* ctx);
 int64_t sys_timer_usleep(ppu_context* ctx)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    int64_t _r = sys_timer_usleep_body(ctx);
+    ppu_wait_end(_k, PPUW_USLEEP);
+    return _r;
+}
+static int64_t sys_timer_usleep_body(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
     ppu_thread_note_block(ctx->thread_id);   /* PS3_PRIO_START */

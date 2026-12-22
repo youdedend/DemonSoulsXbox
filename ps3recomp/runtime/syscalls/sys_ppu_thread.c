@@ -3,6 +3,7 @@
  */
 
 #include <setjmp.h>
+#include "ps3emu/ppu_wait_prof.h"
 
 /* sys_ppu_thread_exit never returns on hardware. Returning CELL_OK to the
  * guest lets it run on past the call: Twisted Metal has a thread that exits
@@ -523,6 +524,7 @@ uint64_t ppu_thread_register_main(void)
         ps3_ft_name(1, "main");
         ps3_tprof_thread('P', 1);
         ps3_thread_name("ppu main");      /* registered from the boot thread itself */
+        ppu_wait_prof_init_main();        /* [PPU-PROF]: boot thread, before guest threads */
 #ifdef _WIN32
         t->finish_event = CreateEventA(NULL, TRUE, FALSE, NULL);
 #else
@@ -545,6 +547,126 @@ uint64_t ppu_thread_register_main(void)
  * r8 = flags
  * r9 = thread name pointer
  * -----------------------------------------------------------------------*/
+
+/* ---- [PPU-PROF] (default on under UWP, DES_PPU_PROF=0 opts out; diagnostic) ---------------------------------------------
+ * Per-window (5 s) CPU share of the main guest thread and of any worker guest thread above 5%,
+ * and the per-frame wall time the guest spent in each wait point (ps3emu/ppu_wait_prof.h).
+ * Frames = guest flips in the window, so the per-frame numbers are per presented guest frame. */
+int ppu_wait_prof_on = 0;
+unsigned (*ppu_wait_prof_frames_fn)(void) = NULL;
+#if defined(_MSC_VER)
+#define PPUW_TLS __declspec(thread)
+#else
+#define PPUW_TLS __thread
+#endif
+static PPUW_TLS int s_ppuw_depth = 0;
+static unsigned long long s_ppuw_us[PPUW_N];
+
+void ppu_wait_begin_slow(PpuWaitTok* k)
+{
+    k->outer = (s_ppuw_depth == 0);
+    s_ppuw_depth++;
+    k->t0 = ps3_qpc_us();
+    k->on = 1;
+}
+
+void ppu_wait_end_slow(PpuWaitTok k, int kind)
+{
+    s_ppuw_depth--;
+    if (k.outer && kind >= 0 && kind < PPUW_N) {
+        const unsigned long long d = ps3_qpc_us() - k.t0;
+#ifdef _WIN32
+        InterlockedExchangeAdd64((volatile LONG64*)&s_ppuw_us[kind], (LONG64)d);
+#else
+        __atomic_fetch_add(&s_ppuw_us[kind], d, __ATOMIC_RELAXED);
+#endif
+    }
+}
+
+#ifdef _WIN32
+static HANDLE s_ppuprof_main_h;
+
+/* CPU time of a thread handle, 100 ns units (user + kernel). 0 if unavailable. */
+static unsigned long long ppuprof_cpu100(HANDLE h)
+{
+    FILETIME c, e, k, u;
+    if (!h || !GetThreadTimes(h, &c, &e, &k, &u)) return 0;
+    ULARGE_INTEGER ku, uu;
+    ku.LowPart = k.dwLowDateTime; ku.HighPart = k.dwHighDateTime;
+    uu.LowPart = u.dwLowDateTime; uu.HighPart = u.dwHighDateTime;
+    return ku.QuadPart + uu.QuadPart;
+}
+
+static DWORD WINAPI ppuprof_proc(LPVOID arg)
+{
+    (void)arg;
+    static HANDLE last_h[PPU_THREAD_MAX];
+    static unsigned long long last_cpu[PPU_THREAD_MAX];
+    unsigned long long last_wall = ps3_qpc_us();
+    unsigned last_frames = ppu_wait_prof_frames_fn ? ppu_wait_prof_frames_fn() : 0u;
+    unsigned long long last_main = ppuprof_cpu100(s_ppuprof_main_h);
+    for (;;) {
+        Sleep(5000);
+        const unsigned long long wall = ps3_qpc_us();
+        const double secs = (double)(wall - last_wall) * 1e-6;
+        if (secs <= 0.0) continue;
+        const unsigned long long mc = ppuprof_cpu100(s_ppuprof_main_h);
+        const double main_pct = (double)(mc - last_main) * 100.0 / (secs * 1e7);
+        last_main = mc;
+        char workers[256] = "";
+        size_t wl = 0;
+        for (int i = 0; i < PPU_THREAD_MAX; i++) {
+            char nm[sizeof(g_ppu_threads[0].name)] = "";
+            table_lock();
+            ppu_thread_info* t = &g_ppu_threads[i];
+            HANDLE h = (t->state != PPU_THREAD_STATE_FREE) ? t->host_thread : NULL;
+            unsigned long long c = h ? ppuprof_cpu100(h) : 0;
+            if (h) strncpy(nm, t->name, sizeof(nm) - 1);
+            table_unlock();
+            if (!h) { last_h[i] = NULL; continue; }
+            if (last_h[i] != h) { last_h[i] = h; last_cpu[i] = c; continue; }   /* new thread: rebase */
+            const double pct = (double)(c - last_cpu[i]) * 100.0 / (secs * 1e7);
+            last_cpu[i] = c;
+            if (pct > 5.0 && wl < sizeof(workers) - 48)
+                wl += (size_t)snprintf(workers + wl, sizeof(workers) - wl, " tid%d(%s)=%.1f%%", i + 1, nm, pct);
+        }
+        const unsigned frames_now = ppu_wait_prof_frames_fn ? ppu_wait_prof_frames_fn() : 0u;
+        const unsigned frames = frames_now - last_frames;
+        last_frames = frames_now;
+        double ms[PPUW_N];
+        for (int k = 0; k < PPUW_N; k++)
+            ms[k] = (double)InterlockedExchange64((volatile LONG64*)&s_ppuw_us[k], 0) / 1000.0
+                    / (double)(frames ? frames : 1u);
+        fprintf(stderr, "[PPU-PROF] t=%llu main_cpu=%.1f%% frames=%u per-frame ms: usleep %.2f | flip_wait %.2f"
+                        " | evq %.2f | sync %.2f | spurs %.2f | gcm_pump %.2f | workers:%s%c",
+                (unsigned long long)GetTickCount64(), main_pct, frames,
+                ms[PPUW_USLEEP], ms[PPUW_FLIP], ms[PPUW_EVQ], ms[PPUW_SYNC], ms[PPUW_SPURS], ms[PPUW_PUMP],
+                workers[0] ? workers : " none", 10);
+        last_wall = wall;
+    }
+    return 0;
+}
+
+void ppu_wait_prof_init_main(void)
+{
+    /* Default: on under PS3RECOMP_UWP (Xbox runs print [PPU-PROF] without a des.ini edit),
+     * off on desktop. DES_PPU_PROF=1 forces on, DES_PPU_PROF=0 opts out everywhere. */
+    const char* e = getenv("DES_PPU_PROF");
+#if defined(PS3RECOMP_UWP)
+    int on = !(e && e[0] == '0');
+#else
+    int on = (e && e[0] == '1');
+#endif
+    if (!on) return;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                         &s_ppuprof_main_h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+    ppu_wait_prof_on = 1;   /* before any guest thread exists: every thread sees the same setting */
+    HANDLE th = CreateThread(NULL, 0, ppuprof_proc, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}
+#else
+void ppu_wait_prof_init_main(void) { }   /* the profiler is Windows-only; wait accounting is no-op */
+#endif
 
 /* CPU-time accessor for the lwmutex convoy trace: user+kernel CPU consumed by
  * guest thread `tid`'s HOST thread, in microseconds. Distinguishes a lock

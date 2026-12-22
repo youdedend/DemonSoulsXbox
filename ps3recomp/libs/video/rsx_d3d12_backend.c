@@ -23,6 +23,7 @@
 #include "rsx_d3d12_backend.h"
 #include "rsx_prep_reuse.h"
 #include "rsx_render_pipe.h"
+#include "rsx_res_scale.h"
 #include "rsx_present_policy.h"
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
@@ -11988,6 +11989,27 @@ void rsx_d3d12_backend_ui_handles(void** device, void** cmd_queue, void** swap_c
 }
 #endif
 
+/* Internal resolution scale (DES_RES_SCALE, fallback LD_RES_SCALE; 1.0 = off). Read once, logged
+ * once. Only the parsing and the target rules are wired so far (rsx_res_scale.h): surfaces are
+ * still created at guest size, so the scale is reported but not yet applied to the render targets. */
+float d3d12_res_scale(void)
+{
+    static float s = 0.0f;
+    if (s == 0.0f) {
+        const char* e = getenv("DES_RES_SCALE");
+        if (!e || !*e) e = getenv("LD_RES_SCALE");
+        s = rsx_res_scale_parse(e);
+        printf("[D3D12] internal resolution scale: %.2fx\n", s);
+    }
+    return s;
+}
+
+/* Host size of a guest offscreen target at the current scale (see rsx_res_scale.h). */
+int d3d12_scale_target(u32 w, u32 h, int float_readback, u32* out_w, u32* out_h)
+{
+    return rsx_res_scale_target(w, h, float_readback, d3d12_res_scale(), out_w, out_h);
+}
+
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
 #ifdef PS3RECOMP_UWP
@@ -12008,6 +12030,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d.core_window = core_window; /* preserve the shell's owned hand-off */
 #endif
     D3D_LOG("[D3D12] rsx_d3d12_backend_init: %ux%u\n", width, height);
+    (void)d3d12_res_scale();
     s_d3d.width = width;
     s_d3d.height = height;
     s_d3d.clear_color[0] = 0.0f;

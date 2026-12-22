@@ -9,6 +9,7 @@
  */
 
 #include "rsx_live_draw.h"
+#include "ps3emu/ppu_wait_prof.h"
 #include "rsx_draw_engine.h"
 #include "cellGcmSys.h"
 #include "../../runtime/platform/win32_compat.h"
@@ -762,7 +763,17 @@ void cellGcm_gpx_loop_read(double* sleep_s, double* pump_s)
 }
 
 /* NID: 0xC44D8F34 */
+static void cellGcmSetWaitFlip_body(void);
+static unsigned cellgcm_prof_frames(void) { return cellGcm_flip_request_count(); }
 void cellGcmSetWaitFlip(void)
+{
+    ppu_wait_prof_frames_fn = cellgcm_prof_frames;   /* [PPU-PROF] frame count source */
+    PpuWaitTok _k = ppu_wait_begin();
+    cellGcmSetWaitFlip_body();
+    ppu_wait_end(_k, PPUW_FLIP);
+    
+}
+static void cellGcmSetWaitFlip_body(void)
 {
     /* Block until the pending flip completes (the present thread marks it done
      * via cellGcmTickFlip, ~once per display refresh). This throttles the title
@@ -921,7 +932,15 @@ void* ppu_gcm_wait_pump(void (**pump)(void))
 }
 #endif
 
+static void ppu_gcm_pump_body(void);
 void ppu_gcm_pump(void)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    ppu_gcm_pump_body();
+    ppu_wait_end(_k, PPUW_PUMP);
+    
+}
+static void ppu_gcm_pump_body(void)
 {
     if (!GCM_PUMP_TRY_ENTER()) return;
     long p = (long)GCM_PENDING_TAKE();

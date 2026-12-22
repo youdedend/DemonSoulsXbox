@@ -10,6 +10,7 @@
  */
 
 #include "cellSpurs.h"
+#include "ps3emu/ppu_wait_prof.h"
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ps3_log.h"
 static int s_log_hot[8];   /* per-site caps (ps3_log_hot / ps3_log_capped, NOTES fix 130) */
@@ -3323,7 +3324,15 @@ s32 cellSpursShutdownWorkload(u64 spurs_ea, u32 wid)
     return CELL_OK;
 }
 
+static s32 cellSpursWaitForWorkloadShutdown_body(u64 spurs_ea, u32 wid);
 s32 cellSpursWaitForWorkloadShutdown(u64 spurs_ea, u32 wid)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    s32 _r = cellSpursWaitForWorkloadShutdown_body(spurs_ea, wid);
+    ppu_wait_end(_k, PPUW_SPURS);
+    return _r;
+}
+static s32 cellSpursWaitForWorkloadShutdown_body(u64 spurs_ea, u32 wid)
 {
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] WaitForWorkloadShutdown(wid=%u)\n", wid);

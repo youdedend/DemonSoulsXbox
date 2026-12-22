@@ -6,6 +6,7 @@
  * guest mutex, and a later waiter cannot steal an earlier waiter's wakeup.
  */
 #include "sys_cond.h"
+#include "ps3emu/ppu_wait_prof.h"
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include "../memory/vm.h"
 #include <string.h>
@@ -119,7 +120,15 @@ int64_t sys_cond_destroy(ppu_context* ctx)
     return result;
 }
 
+static int64_t sys_cond_wait_body(ppu_context* ctx);
 int64_t sys_cond_wait(ppu_context* ctx)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    int64_t _r = sys_cond_wait_body(ctx);
+    ppu_wait_end(_k, PPUW_SYNC);
+    return _r;
+}
+static int64_t sys_cond_wait_body(ppu_context* ctx)
 {
     ppu_thread_note_block(ctx->thread_id);   /* PS3_PRIO_START */
     uint64_t timeout = LV2_ARG_U64(ctx, 1);

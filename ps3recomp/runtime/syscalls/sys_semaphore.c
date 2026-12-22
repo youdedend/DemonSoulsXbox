@@ -3,6 +3,7 @@
  */
 
 #include "sys_semaphore.h"
+#include "ps3emu/ppu_wait_prof.h"
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include "../ps3_log.h"
 static int s_log_hot[1];   /* per-site caps (ps3_log_hot, NOTES fix 130) */
@@ -374,7 +375,15 @@ static void sem_trace(ppu_context* ctx, const char* what, uint32_t id, int32_t v
             (unsigned long long)ctx->thread_id, what, id, value,
             (unsigned)ctx->lr, lr[0], lr[1], lr[2], 10);
 }
+static int64_t sys_semaphore_wait_body(ppu_context* ctx);
 int64_t sys_semaphore_wait(ppu_context* ctx)
+{
+    PpuWaitTok _k = ppu_wait_begin();
+    int64_t _r = sys_semaphore_wait_body(ctx);
+    ppu_wait_end(_k, PPUW_SYNC);
+    return _r;
+}
+static int64_t sys_semaphore_wait_body(ppu_context* ctx)
 {
     const int _tr = sem_trace_id() && (sem_trace_id() < 0 || (uint32_t)ctx->gpr[3] == (uint32_t)sem_trace_id());
     if (_tr) sem_trace(ctx, "wait", (uint32_t)ctx->gpr[3], 0);

@@ -132,3 +132,16 @@ Verification: `render_thread_harness` section "Flip attribution" models the book
 real pipe. It checks that job N marks N, that a flip is not submitted twice in flight, and
 that N+1 is not rejected. A live-counter negative control must be detected. The backend
 itself is not run on Linux (Win32-only); it is covered by the Windows cross-compile.
+
+## Round 7: [PPU-PROF] diagnostics and internal resolution scale groundwork
+
+Question: on `3494779` the user's Xbox Series S report shows `main-loop-sleep` rising from 1.31 ms to 8.7–13.1 ms, Core 1 finishing about 10 ms early, and the bottleneck moving to the Guest PPU (~28–34 ms/frame). Round 7 adds measurement to confirm or refute that. It changes no guest behaviour.
+
+**[PPU-PROF]** (`ps3emu/ppu_wait_prof.h`, `sys_ppu_thread.c`). Each guest wait point is wrapped as `ppu_wait_begin` / `ppu_wait_end(kind)`, with the original body unchanged: `sys_timer_usleep`, `sys_event_queue_receive`, `sys_mutex_lock`, `sys_cond_wait`, `sys_semaphore_wait`, `sys_lwmutex_lock`, `cellSpursWaitForWorkloadShutdown`, `cellGcmSetWaitFlip` (`flip_wait_ms`), and `ppu_gcm_pump`. Only the outermost wait on each thread is counted, so nested waits are not double-counted. A Windows-only thread prints once per 5 s window: CPU share of the main guest thread and of any worker above 5%, plus per-frame wall time in each wait kind (frames = guest flips in the window).
+- Default on under `PS3RECOMP_UWP`, off on desktop. `DES_PPU_PROF=1` forces it on, `DES_PPU_PROF=0` turns it off everywhere.
+- Open question this answers: UWP skips `timeBeginPeriod(1)` (`project/main.cpp`), so `Sleep(1)` in `cellGcmSetWaitFlip` may run at the ~15.6 ms default tick. The `flip_wait_ms` line tests that directly. Not yet verified on device.
+
+**Internal resolution scale** (`libs/video/rsx_res_scale.h`, `rsx_d3d12_backend.c`). `DES_RES_SCALE` (fallback `LD_RES_SCALE`) is parsed and clamped to [1, 3], then logged once at backend init. The target rules match `rsx_live_draw.c`: a target is scaled only when it is 128 to 1280×720 and not a float readback. Shadow maps, tiny luminance targets and oversized targets stay 1x.
+- **Not yet done:** the render-target, viewport, scissor, copy and present wiring. The backend creates all surfaces at guest size, so the scale is reported but has no visual effect. Deferred to a dedicated round, because it cannot be verified visually here.
+
+Verification: `res_scale_harness` (181 checks, ASan/UBSan); `vcache_raw_harness` (47122); `fp_layout_harness` (870); `render_thread_harness` (222, TSan); `vp_index_harness` (negative control detected); zig Windows cross-compile of the 9 touched files plus the backend (no new warnings against `HEAD`); `xbox/ci_check.py`; `xbox_preflight_audit.py`.
