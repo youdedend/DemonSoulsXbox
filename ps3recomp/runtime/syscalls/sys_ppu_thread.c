@@ -4,6 +4,7 @@
 
 #include <setjmp.h>
 #include "ps3emu/ppu_wait_prof.h"
+#include "ps3emu/ppu_sync_prof.h"   /* [PPU-SYNC]: per-window sync breakdown per role */
 
 /* sys_ppu_thread_exit never returns on hardware. Returning CELL_OK to the
  * guest lets it run on past the call: Twisted Metal has a thread that exits
@@ -581,7 +582,13 @@ void ppu_wait_begin_slow(PpuWaitTok* k)
     k->on = 1;
 }
 
-void ppu_wait_end_slow(PpuWaitTok k, int kind)
+/* [PPU-SYNC] per-window tables, one per role (index role-1). Written only by the owning thread (psp_add), read and
+ * cleared by the 5 s reporter (psp_take). See ps3emu/ppu_sync_prof.h. */
+static psp_table s_ppuw_sync[PPUW_ROLES];
+
+/* Ends the wait: the depth, and for the outermost wait the time to the totals. Returns the time added (0 when not
+ * outermost or out of range). */
+static unsigned long long ppu_wait_end_core(PpuWaitTok k, int kind)
 {
     s_ppuw_depth--;
     if (k.outer && kind >= 0 && kind < PPUW_N) {
@@ -593,7 +600,20 @@ void ppu_wait_end_slow(PpuWaitTok k, int kind)
         __atomic_fetch_add((unsigned long long*)&s_ppuw_us[kind], d, __ATOMIC_RELAXED);
         if (s_ppuw_role) __atomic_fetch_add((unsigned long long*)&s_ppuw_role_us[s_ppuw_role - 1][kind], d, __ATOMIC_RELAXED);
 #endif
+        return d;
     }
+    return 0;
+}
+
+void ppu_wait_end_slow(PpuWaitTok k, int kind)
+{
+    (void)ppu_wait_end_core(k, kind);
+}
+
+void ppu_wait_end_sync_slow(PpuWaitTok k, uint32_t sub, uint32_t obj)
+{
+    const unsigned long long d = ppu_wait_end_core(k, PPUW_SYNC);
+    if (d && s_ppuw_role) psp_add(&s_ppuw_sync[s_ppuw_role - 1], sub, obj, d);
 }
 
 #ifdef _WIN32
@@ -608,6 +628,38 @@ static unsigned long long ppuprof_cpu100(HANDLE h)
     ku.LowPart = k.dwLowDateTime; ku.HighPart = k.dwHighDateTime;
     uu.LowPart = u.dwLowDateTime; uu.HighPart = u.dwHighDateTime;
     return ku.QuadPart + uu.QuadPart;
+}
+
+static const char* psp_kind_name(uint32_t k)
+{
+    switch (k) {
+    case PSP_MTX: return "mtx";
+    case PSP_CND: return "cnd";
+    case PSP_SEM: return "sem";
+    default:      return "oth";
+    }
+}
+
+static unsigned long long psp_total(const psp_table* t)
+{
+    unsigned long long a = 0;
+    for (int k = 1; k < PSP_SUBS; k++) a += t->sub_us[k];
+    return a;
+}
+
+/* "<who> (mtx=X cnd=X sem=X) top: kind#0x<obj>=X.XXms(n) ..." for one role; ms are per frame. Returns the length. */
+static size_t ppuprof_sync_fmt(char* b, size_t cap, const char* who, const psp_table* t, double div)
+{
+    psp_entry top[PSP_TOP];
+    const int n = psp_top(t, top);
+    size_t w = (size_t)snprintf(b, cap, "%s (mtx=%.2f cnd=%.2f sem=%.2f) top:", who,
+                                (double)t->sub_us[PSP_MTX] / div, (double)t->sub_us[PSP_CND] / div,
+                                (double)t->sub_us[PSP_SEM] / div);
+    if (n == 0 && w < cap) w += (size_t)snprintf(b + w, cap - w, " -");
+    for (int i = 0; i < n && w < cap; i++)
+        w += (size_t)snprintf(b + w, cap - w, " %s#0x%X=%.2fms(%llu)", psp_kind_name(top[i].sub), top[i].obj,
+                              (double)top[i].us / div, (unsigned long long)top[i].n);
+    return w < cap ? w : cap - 1;
 }
 
 static DWORD WINAPI ppuprof_proc(LPVOID arg)
@@ -669,6 +721,18 @@ static DWORD WINAPI ppuprof_proc(LPVOID arg)
                         " evq %.2f sync %.2f spurs %.2f gcm_pump %.2f | workers:%s%c",
                 all[PPUW_USLEEP], all[PPUW_FLIP], all[PPUW_EVQ], all[PPUW_SYNC], all[PPUW_SPURS], all[PPUW_PUMP],
                 workers[0] ? workers : " none", 10);
+        {   /* [PPU-SYNC]: what main and HighGraphics waited on. The window is taken every time, so it always resets;
+             * the line is printed only when either role has sync time. */
+            psp_table tm, th;
+            psp_take(&s_ppuw_sync[0], &tm);
+            psp_take(&s_ppuw_sync[1], &th);
+            if (psp_total(&tm) || psp_total(&th)) {
+                char mb[256], hb[256];
+                ppuprof_sync_fmt(mb, sizeof mb, "main", &tm, div);
+                ppuprof_sync_fmt(hb, sizeof hb, "HG", &th, div);
+                fprintf(stderr, "[PPU-SYNC] %s | %s%c", mb, hb, 10);
+            }
+        }
         last_wall = wall;
     }
     return 0;

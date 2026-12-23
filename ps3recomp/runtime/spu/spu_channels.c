@@ -952,20 +952,17 @@ static SPU_NOINLINE_COLD void spu_spin_report(spu_context* ctx, uint32_t ea)
             m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
 }
 
-/* DES_SPU_SPIN_BACKOFF: the GETLLAR spin backoff (spu_llar_backoff.h). Default ON under PS3RECOMP_UWP, where a
- * polling SPU must not hold a Zen 2 core; DES_SPU_SPIN_BACKOFF=0 turns it off there. Default OFF elsewhere, and
- * =1 turns it on. Read once and cached; the disabled path is this one load and a branch. */
+/* DES_SPU_SPIN_BACKOFF: the GETLLAR spin backoff (spu_llar_backoff.h). Default OFF on every platform, including
+ * PS3RECOMP_UWP: a backoff pause inside GETLLAR stalls Demon's Souls' SPU barriers, which measured 0.26-0.51 FPS
+ * on Series S. DES_SPU_SPIN_BACKOFF=1 turns it on (opt-in), anything else leaves it off. Read once and cached; the
+ * disabled path is this one load and a branch. */
 static inline int spu_spin_backoff_on(void)
 {
     static int on = -1;
     int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
     if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("DES_SPU_SPIN_BACKOFF");
-#if defined(PS3RECOMP_UWP)
-        v = !(e && *e == '0');
-#else
         v = (e && *e == '1');
-#endif
         __atomic_store_n(&on, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -1102,19 +1099,25 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
          * exactly the two-read window described below; volatile 16-byte loads make the one read explicit. */
         /* line_changed: any byte of this read differs from the previous snapshot (the backoff's "same line" test).
          * It is taken from the same register copy that fills ls and resv_line, before the snapshot is overwritten. */
+        /* bo_on is read once here. Off (the default) takes the plain copy, with no compare. */
+        const int bo_on = spu_spin_backoff_on();
         int line_changed = 0;
         {   typedef uint8_t spu_llar16 __attribute__((vector_size(16), aligned(1), may_alias));
             const volatile spu_llar16* const src = (const volatile spu_llar16*)mem;
             spu_llar16* const dl = (spu_llar16*)ls;
             spu_llar16* const ds = (spu_llar16*)ctx->resv_line;
-            for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) {
-                const spu_llar16 v = src[i];
-                uint64_t old[2], nw[2];
-                memcpy(old, &ds[i], 16);
-                memcpy(nw, &v, 16);
-                line_changed |= (old[0] != nw[0]) | (old[1] != nw[1]);
-                dl[i] = v;
-                ds[i] = v;
+            if (__builtin_expect(bo_on, 0)) {
+                for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) {
+                    const spu_llar16 v = src[i];
+                    uint64_t old[2], nw[2];
+                    memcpy(old, &ds[i], 16);
+                    memcpy(nw, &v, 16);
+                    line_changed |= (old[0] != nw[0]) | (old[1] != nw[1]);
+                    dl[i] = v;
+                    ds[i] = v;
+                }
+            } else {
+                for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) { const spu_llar16 v = src[i]; dl[i] = v; ds[i] = v; }
             }
         }
         /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
@@ -1145,7 +1148,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
         if (!llar_fast) spu_lockline_unlock();
         /* Progressive backoff for a spin on an unchanged line (spu_llar_backoff.h). It runs only here, after the
          * unlock, so the thread never yields or pauses while it holds spu_lockline_lock(). */
-        { const int act = spu_llar_backoff_step(&t_llar_bo, ea, line_changed, spu_spin_backoff_on());
+        { const int act = spu_llar_backoff_step(&t_llar_bo, ea, line_changed, bo_on);
           if (__builtin_expect(act != SPU_LLAR_BO_NONE, 0)) spu_llar_bo_wait(act); }
         /* SPU_LLARWATCH (fix 77: out of line). */
         if (spu_wrch_diag_on()) spu_atomic_diag_llarwatch(ctx, ea, lsa, ls, mem);

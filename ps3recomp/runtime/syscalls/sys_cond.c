@@ -124,8 +124,9 @@ static int64_t sys_cond_wait_body(ppu_context* ctx);
 int64_t sys_cond_wait(ppu_context* ctx)
 {
     PpuWaitTok _k = ppu_wait_begin();
+    const uint32_t _o = (uint32_t)ctx->gpr[3];   /* the condvar id, before the body can overwrite r3 */
     int64_t _r = sys_cond_wait_body(ctx);
-    ppu_wait_end(_k, PPUW_SYNC);
+    ppu_wait_end_sync(_k, PSP_CND, _o);
     return _r;
 }
 static int64_t sys_cond_wait_body(ppu_context* ctx)

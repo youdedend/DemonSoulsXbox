@@ -529,8 +529,9 @@ static s32 sys_lwmutex_lock_body(sys_lwmutex_t_hle* lwmutex, u64 timeout);
 s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
 {
     PpuWaitTok _k = ppu_wait_begin();
+    const uint32_t _o = (uint32_t)(uintptr_t)lwmutex;   /* guest EA of the lwmutex: its low 32 bits name it */
     s32 _r = sys_lwmutex_lock_body(lwmutex, timeout);
-    ppu_wait_end(_k, PPUW_SYNC);
+    ppu_wait_end_sync(_k, PSP_MTX, _o);
     return _r;
 }
 static s32 sys_lwmutex_lock_body(sys_lwmutex_t_hle* lwmutex, u64 timeout)

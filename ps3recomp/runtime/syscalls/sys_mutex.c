@@ -255,8 +255,9 @@ static int64_t sys_mutex_lock_body(ppu_context* ctx);
 int64_t sys_mutex_lock(ppu_context* ctx)
 {
     PpuWaitTok _k = ppu_wait_begin();
+    const uint32_t _o = LV2_ARG_U32(ctx, 0);   /* the mutex id, before the body can overwrite r3 */
     int64_t _r = sys_mutex_lock_body(ctx);
-    ppu_wait_end(_k, PPUW_SYNC);
+    ppu_wait_end_sync(_k, PSP_MTX, _o);
     return _r;
 }
 static int64_t sys_mutex_lock_body(ppu_context* ctx)
