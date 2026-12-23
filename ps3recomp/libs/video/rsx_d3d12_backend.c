@@ -1386,15 +1386,24 @@ void rsx_d3d12_backend_trim(void)
  * D3D12 initialization
  * -----------------------------------------------------------------------*/
 
-/* D3D12_VSYNC=0: present without waiting for the vblank, for measuring a title
- * past the display's rate. Read once. */
+/* D3D12_VSYNC=0 / DES_VSYNC=0: present without waiting for the vblank, for
+ * measuring a title past the display's rate. The flag is re-evaluated by
+ * d3d12_vsync_refresh(), called from rsx_d3d12_on_game_launch() after des.ini
+ * has been applied. Before that, an early read of the environment (before
+ * des.ini loads) must not latch a stale value, so no once-only cache here. */
+static int s_vsync_off = 0;
+static int s_vsync_seeded = 0;   /* first use seeds from the env; launch refreshes it */
+static void d3d12_vsync_refresh(void)
+{
+    const char* e = getenv("D3D12_VSYNC");
+    if (!e || !*e) e = getenv("DES_VSYNC");   /* des.ini; D3D12_VSYNC wins */
+    s_vsync_off = e && *e == '0';
+    s_vsync_seeded = 1;
+}
 static int d3d12_vsync_off(void)
 {
-    static int off = -1;
-    if (off < 0) { const char* e = getenv("D3D12_VSYNC");
-                   if (!e || !*e) e = getenv("DES_VSYNC");   /* des.ini; D3D12_VSYNC wins */
-                   off = e && *e == '0'; }
-    return off;
+    if (!s_vsync_seeded) d3d12_vsync_refresh();
+    return s_vsync_off;
 }
 
 /* Registered before init by the shell; kept outside s_d3d so resetting
@@ -12439,6 +12448,9 @@ float d3d12_res_scale(void)
  * DES_TEXPACK* knobs from the now-final environment. Safe to call before the backend exists. */
 void rsx_d3d12_on_game_launch(void)
 {
+    /* DES_VSYNC / D3D12_VSYNC from the post-des.ini environment (see d3d12_vsync_off). */
+    d3d12_vsync_refresh();
+    printf("[D3D12] vsync: %s\n", s_vsync_off ? "off" : "on");
     s_res_scale_latched = 0;
     (void)d3d12_res_scale();
     s_texpack_ready = 0;
