@@ -694,6 +694,14 @@ jobs:
           # repo keeps it under the MSBuild name Package.appxmanifest)
           Copy-Item -LiteralPath (Join-Path $root 'xbox\Assets') -Destination $stage -Recurse
 
+          # Mod-menu font: fonts\modmenu\Oswald-Variable.ttf at the package root. XboxShell
+          # exports DES_MODMENU_FONT from the exe's folder (export_install_font_path).
+          $fontSrc = Join-Path $root 'fonts\modmenu\Oswald-Variable.ttf'
+          if (-not (Test-Path -LiteralPath $fontSrc)) { throw \"mod-menu font missing: $fontSrc\" }
+          $fontDst = Join-Path $stage 'fonts\modmenu'
+          New-Item -ItemType Directory -Path $fontDst -Force | Out-Null
+          Copy-Item -LiteralPath $fontSrc -Destination $fontDst
+
           Write-Host "--- staged package contents ---"
           Get-ChildItem $stage -Recurse | ForEach-Object {
             Write-Host ("  {0}  {1}" -f $_.FullName.Substring($stage.Length + 1), $_.Length)

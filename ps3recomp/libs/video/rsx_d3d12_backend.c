@@ -24,6 +24,7 @@
 #include "rsx_prep_reuse.h"
 #include "rsx_render_pipe.h"
 #include "rsx_res_scale.h"
+#include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
 #include "rsx_texpack.h"
 #include "rsx_present_policy.h"
@@ -3331,29 +3332,33 @@ static D3D12_TEXTURE_ADDRESS_MODE rsx_wrap(u32 w)
  * TEXTURE_FILTER (LOD bias [12:0] signed x/256, min [18:16], mag [26:24]) and
  * TEXTURE_CONTROL0 (max anisotropy [6:4]) and BORDER_COLOR (ARGB). */
 /* des.ini DES_ANISO: 1, 4, 8 or 16 overrides the guest's TEXTURE_CONTROL0
- * anisotropy on every linear-filtered sampler; auto (absent) keeps it. */
+ * anisotropy on MIPMAPPED samplers only (rsx_sampler_policy.h). Single-level 2D
+ * samplers keep the guest's request: aniso there draws 1-px seams at quad borders.
+ * Refreshed by rsx_d3d12_on_game_launch() after des.ini; seeded from the env on first use. */
+static int s_des_aniso = 0;
+static int s_des_aniso_seeded = 0;
+static void des_aniso_refresh(void)
+{
+    const char* e = getenv("DES_ANISO");
+    const int n = e ? atoi(e) : 0;
+    s_des_aniso = (n == 1 || n == 4 || n == 8 || n == 16) ? n : 0;
+    s_des_aniso_seeded = 1;
+}
 static int des_aniso_override(void)
 {
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("DES_ANISO"); const int n = e ? atoi(e) : 0;
-                 v = (n == 1 || n == 4 || n == 8 || n == 16) ? n : 0; }
-    return v;
+    if (!s_des_aniso_seeded) des_aniso_refresh();
+    return s_des_aniso;
 }
 static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
 {
     const u32 addr = k[0], filter = k[1], ctrl0 = k[2], border = k[3];
-    const u32 minf = (filter >> 16) & 7u, magf = (filter >> 24) & 7u;
-    const int min_lin = minf == 2 || minf == 4 || minf == 6 || minf == 7;
-    const int mip_lin = minf == 5 || minf == 6 || minf == 7;
-    const int mag_lin = magf == 2 || magf == 4;
-    static const u8 aniso[8] = { 1, 2, 4, 6, 8, 10, 12, 16 };
+    const RsxSamplerPlan pl = rsx_sampler_plan(filter, ctrl0, (unsigned)des_aniso_override());
     memset(s, 0, sizeof *s);
-    const u32 want = des_aniso_override() ? (u32)des_aniso_override() : aniso[(ctrl0 >> 4) & 7u];
-    if (want > 1 && min_lin && mag_lin) {
+    if (pl.use_aniso) {
         s->Filter = D3D12_FILTER_ANISOTROPIC;
-        s->MaxAnisotropy = want;
+        s->MaxAnisotropy = pl.max_aniso;
     } else {
-        s->Filter = (D3D12_FILTER)((min_lin << 4) | (mag_lin << 2) | mip_lin);
+        s->Filter = (D3D12_FILTER)((pl.min_lin << 4) | (pl.mag_lin << 2) | pl.mip_lin);
         s->MaxAnisotropy = 1;
     }
     s->AddressU = rsx_wrap(addr);
@@ -12472,6 +12477,7 @@ void rsx_d3d12_on_game_launch(void)
     /* DES_VSYNC / D3D12_VSYNC from the post-des.ini environment (see d3d12_vsync_off). */
     d3d12_vsync_refresh();
     printf("[D3D12] vsync: %s\n", s_vsync_off ? "off" : "on");
+    des_aniso_refresh();   /* DES_ANISO: mipmapped samplers only (see rsx_sampler_desc) */
     s_res_scale_latched = 0;
     (void)d3d12_res_scale();
     s_texpack_ready = 0;

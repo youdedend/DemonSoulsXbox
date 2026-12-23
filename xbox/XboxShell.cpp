@@ -535,6 +535,23 @@ void apply_ini(std::string const& path) {
     fclose(f);
 }
 
+/* Exports DES_MODMENU_FONT = <package root>\fonts\modmenu\Oswald-Variable.ttf.
+ * The package root is the folder of the exe (InstalledLocation): the working
+ * directory is the game folder, so the relative lookup in ds_modmenu.cpp misses.
+ * Win32 only (GetModuleFileNameW), so no WinRT. Applied before des.ini, so a
+ * des.ini DES_MODMENU_FONT still wins. */
+void export_install_font_path() {
+    wchar_t exe[MAX_PATH * 4] = {0};
+    const DWORD cap = (DWORD)(sizeof exe / sizeof exe[0]);
+    const DWORD n = GetModuleFileNameW(nullptr, exe, cap);
+    if (n == 0 || n >= cap) { bootlog("ds_boot: modmenu font: exe path unavailable"); return; }
+    const std::wstring dir(exe, n);
+    const size_t cut = dir.find_last_of(L"\\/");
+    if (cut == std::wstring::npos) return;
+    const std::string font = narrow(dir.substr(0, cut) + L"\\fonts\\modmenu\\Oswald-Variable.ttf");
+    if (!font.empty()) _putenv_s("DES_MODMENU_FONT", font.c_str());
+}
+
 /* Query the real output resolution via HdmiDisplayInformation. CoreWindow
  * reports 1080p even on a 4K HDMI output. Wrapped because the WinRT call can
  * throw (no display bound yet, or the API absent on the SKU). */
@@ -1972,6 +1989,7 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     }
 
     g_runtimeLogReady.store(true);
+    export_install_font_path();   /* DES_MODMENU_FONT from the package root; des.ini below may override */
     apply_ini(F + "\\des.ini");
     rsx_d3d12_on_game_launch();   /* DES_RES / DES_TEXPACK* now see the des.ini values */
     /* The runtime's default 64-KiB stdio buffers would hide the latest guest

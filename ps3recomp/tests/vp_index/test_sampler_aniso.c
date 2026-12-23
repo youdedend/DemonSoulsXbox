@@ -1,0 +1,84 @@
+/* Host ASan/UBSan check for the sampler filter plan (rsx_sampler_policy.h).
+ * Build & run (not part of CMake):
+ *   gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+ *       -Ips3recomp/libs/video -o test_sampler_aniso ps3recomp/tests/vp_index/test_sampler_aniso.c && ./test_sampler_aniso
+ * Checks:
+ *   - DES_ANISO=16 upgrades a mipmapped LINEAR_LINEAR sampler (minf 6) to anisotropic 16x;
+ *   - a single-level LINEAR sampler (minf 2, 2D UI / logos) stays plain bilinear, MaxAnisotropy 1;
+ *   - the guest's own TEXTURE_CONTROL0 request is kept on single-level samplers;
+ *   - DES_ANISO off with no guest request is bit-identical to the pre-change encoding for every
+ *     min/mag filter combination. */
+#include <stdio.h>
+#include "rsx_sampler_policy.h"
+
+static int checks = 0, fails = 0;
+#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+/* TEXTURE_FILTER word: min in [18:16], mag in [26:24]. */
+static unsigned filt(unsigned minf, unsigned magf) { return (minf << 16) | (magf << 24); }
+/* TEXTURE_CONTROL0 aniso field [6:4]. */
+static unsigned ctl(unsigned idx) { return idx << 4; }
+
+/* Pre-change encoding (e0522ac rsx_sampler_desc), for the bit-identity sweep. */
+static unsigned old_filter_bits(unsigned minf, unsigned magf)
+{
+    const int min_lin = minf == 2 || minf == 4 || minf == 6 || minf == 7;
+    const int mip_lin = minf == 5 || minf == 6 || minf == 7;
+    const int mag_lin = magf == 2 || magf == 4;
+    return (unsigned)((min_lin << 4) | (mag_lin << 2) | mip_lin);
+}
+
+int main(void)
+{
+    /* Mipmapped sampler: override applies. */
+    RsxSamplerPlan p = rsx_sampler_plan(filt(6, 2), ctl(0), 16);
+    CHECK(p.use_aniso == 1);
+    CHECK(p.max_aniso == 16);
+
+    /* Mipmapped LINEAR_NEAREST (minf 4) also upgraded. */
+    p = rsx_sampler_plan(filt(4, 2), ctl(0), 16);
+    CHECK(p.use_aniso == 1 && p.max_aniso == 16);
+
+    /* Single-level LINEAR (minf 2): override does NOT apply; plain bilinear. */
+    p = rsx_sampler_plan(filt(2, 2), ctl(0), 16);
+    CHECK(p.use_aniso == 0);
+    CHECK(p.max_aniso == 1);
+    CHECK(p.min_lin == 1 && p.mag_lin == 1 && p.mip_lin == 0);
+
+    /* Guest's own request is preserved on a single-level sampler (aniso idx 4 -> 8). */
+    p = rsx_sampler_plan(filt(2, 2), ctl(4), 16);
+    CHECK(p.use_aniso == 1 && p.max_aniso == 8);
+
+    /* Guest request on a mipmapped sampler is replaced by the override. */
+    p = rsx_sampler_plan(filt(6, 2), ctl(4), 16);
+    CHECK(p.use_aniso == 1 && p.max_aniso == 16);
+
+    /* Other override values apply to mipmapped samplers. */
+    p = rsx_sampler_plan(filt(6, 2), ctl(0), 4);
+    CHECK(p.use_aniso == 1 && p.max_aniso == 4);
+    p = rsx_sampler_plan(filt(6, 2), ctl(0), 8);
+    CHECK(p.use_aniso == 1 && p.max_aniso == 8);
+
+    /* NEAREST min never goes anisotropic, mipmapped or not. */
+    p = rsx_sampler_plan(filt(1, 2), ctl(0), 16);
+    CHECK(p.use_aniso == 0);
+    p = rsx_sampler_plan(filt(3, 2), ctl(0), 16);
+    CHECK(p.use_aniso == 0);
+
+    /* Auto (no override, no guest request): plain. */
+    p = rsx_sampler_plan(filt(6, 2), ctl(0), 0);
+    CHECK(p.use_aniso == 0 && p.max_aniso == 1);
+
+    /* Bit-identity sweep: every min/mag pair with no aniso anywhere gives the old encoding. */
+    int identical = 1;
+    for (unsigned minf = 0; minf < 8; minf++)
+        for (unsigned magf = 0; magf < 8; magf++) {
+            RsxSamplerPlan q = rsx_sampler_plan(filt(minf, magf), ctl(0), 0);
+            unsigned bits = (unsigned)((q.min_lin << 4) | (q.mag_lin << 2) | q.mip_lin);
+            if (q.use_aniso || q.max_aniso != 1 || bits != old_filter_bits(minf, magf)) identical = 0;
+        }
+    CHECK(identical);
+
+    printf("%s: %d checks, %d failures\n", __FILE__, checks, fails);
+    return fails != 0;
+}
