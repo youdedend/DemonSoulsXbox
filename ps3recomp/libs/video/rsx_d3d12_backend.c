@@ -871,6 +871,11 @@ static unsigned flip_small_streak_n(void)
     return (unsigned)v;
 }
 static unsigned s_flip_holds = 0;     /* [GUEST-PROF]: small-batch holds this window */
+/* [FLIP-DIAG] (diagnostic only; zero behaviour change). Reset each [GUEST-PROF]
+ * window. The rej_* counters are per flip_batch_ready() CALL, and the clear path
+ * calls it too, so they are not per guest flip. */
+static unsigned s_fd_pres_calls = 0, s_fd_pres_nodisp = 0, s_fd_submits = 0;
+static unsigned s_fd_rej_dup = 0, s_fd_rej_inflight = 0, s_fd_rej_empty = 0, s_fd_rej_tail = 0;
 /* VP_INMASK audit counters (reset per [GUEST-PROF] window): calls, memo hits,
  * analyses run (memo miss), analyses that came back inexact. */
 static u32 s_vim_calls = 0, s_vim_hit = 0, s_vim_analyze = 0, s_vim_inexact = 0;
@@ -885,12 +890,18 @@ static int flip_batch_ready(void)
         s_frame_draws_max = BK->draw_count;
     if (BK->draw_count > 0)
         s_seen_content = 1;
-    if (fc != 0 && s_any_presents && s_last_clear_presented_flip == fc)
+    if (fc != 0 && s_any_presents && s_last_clear_presented_flip == fc) {
+        s_fd_rej_dup++;
         return 0;                       /* this flip is already on screen */
-    if (fc != 0 && s_last_submitted_flip == fc)
+    }
+    if (fc != 0 && s_last_submitted_flip == fc) {
+        s_fd_rej_inflight++;
         return 0;                       /* this flip is already in flight on the render thread */
-    if (BK->draw_count == 0)
+    }
+    if (BK->draw_count == 0) {
+        if (s_seen_content) s_fd_rej_empty++;
         return !s_seen_content;         /* boot/idle empty OK; never re-present */
+    }
     if (fc == 0)
         return 1;
     if (s_frame_draws_max <= 16) return 1;   /* title never had a frame to merge into */
@@ -906,8 +917,10 @@ static int flip_batch_ready(void)
         if (s_small_streak < flip_small_streak_n())
             s_flip_holds++;             /* one hold per flip */
     }
-    if (s_small_streak < flip_small_streak_n())
+    if (s_small_streak < flip_small_streak_n()) {
+        s_fd_rej_tail++;
         return 0;                       /* keep the tail for the next flip */
+    }
     s_frame_draws_max = BK->draw_count;   /* small across N flips: frames are small */
     s_small_streak = 0;
     return 1;
@@ -8807,6 +8820,11 @@ prep_reuse_done:
                     (double)s_srv_private / nfr, (unsigned)s_srv_spare_over, 10);
             fprintf(stderr, "[GUEST-PROF] VP_INMASK calls %u hit %u analyze %u inexact %u | flip holds %u per %.1f frames%c",
                     s_vim_calls, s_vim_hit, s_vim_analyze, s_vim_inexact, s_flip_holds, nfr, 10);
+            fprintf(stderr, "[FLIP-DIAG] pres_calls %u nodisp %u submits %u | rej dup %u inflight %u empty %u tail %u (per flip_batch_ready call)%c",
+                    s_fd_pres_calls, s_fd_pres_nodisp, s_fd_submits,
+                    s_fd_rej_dup, s_fd_rej_inflight, s_fd_rej_empty, s_fd_rej_tail, 10);
+            s_fd_pres_calls = s_fd_pres_nodisp = s_fd_submits = 0;
+            s_fd_rej_dup = s_fd_rej_inflight = s_fd_rej_empty = s_fd_rej_tail = 0;
             s_vim_calls = s_vim_hit = s_vim_analyze = s_vim_inexact = 0; s_flip_holds = 0;
             s_srv_writes = s_srv_skips = 0;
             s_srv_dedup_hits = s_srv_dedup_draws = s_srv_private = 0;
@@ -9414,6 +9432,7 @@ static void rt_wait_slot(uint64_t seq)
 extern unsigned cellGcm_flip_request_count(void);
 static void rt_submit(int present, int mark)
 {
+    if (present && mark) s_fd_submits++;   /* [FLIP-DIAG] */
     if (!s_rp.started) {
         if (!rp_init(&s_rp, rt_threaded_default(), rt_run_job, NULL)) { s_rp.threaded = 0; s_rp.started = 1; }
     }
@@ -9506,6 +9525,7 @@ static void d3d12_present(void* ud, u32 buffer_id)
 {
     (void)ud;
     (void)buffer_id;
+    if (s_d3d.initialized) s_fd_pres_calls++;   /* [FLIP-DIAG] */
 
     if (blink_dbg())
         printf("[PRESENT] draws=%u clears_since_last=%u\n",
@@ -9523,6 +9543,7 @@ static void d3d12_present(void* ud, u32 buffer_id)
             flip_has_display = 1;
             break;
         }
+    if (s_d3d.initialized && !flip_has_display) s_fd_pres_nodisp++;   /* [FLIP-DIAG] */
 
     if (s_d3d.initialized && flip_has_display && flip_batch_ready()) {
         /* Render job: the flip is marked presented by rt_sync_flow() once the job completes. */

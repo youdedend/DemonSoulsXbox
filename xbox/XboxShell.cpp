@@ -1202,7 +1202,9 @@ void XboxShell::persist_preferences() {
             DeleteFileFromAppW(s2w(m_forceSafeFilePath).c_str());
         }
     }
-    _putenv_s("D3D12_VSYNC", "1"); /* UWP flip-model presentation is fixed on. */
+    /* D3D12_VSYNC is deliberately NOT set here. It takes precedence over
+     * des.ini DES_VSYNC in d3d12_vsync_off(), so forcing it to "1" silently
+     * ignored DES_VSYNC=0. Unset, DES_VSYNC (des.ini, default 1) decides. */
     _putenv_s("PS3_MUTE", s.mute ? "1" : "0");
     _putenv_s("AUDIO_MUTE", s.mute ? "1" : "0");
     _putenv_s("PS3_RUMBLE", s.rumble == 0 ? "0" : "1");
