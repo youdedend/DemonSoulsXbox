@@ -546,6 +546,10 @@ if(SPU_SOURCES)
         if(DS_AVX2 AND DS_SPU_X86)
             list(APPEND DS_SPU_OPTS "-mavx2")
         endif()
+        # Lifted SPU code too: no errno from libm calls (upstream fix 324). clang-cl only; added once.
+        if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT "/clang:-fno-math-errno" IN_LIST DS_SPU_OPTS)
+            list(APPEND DS_SPU_OPTS "/clang:-fno-math-errno")
+        endif()
         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${DS_SPU_OPTS}")
         if(DS_UWP_ISA_FLAGS)
             set_source_files_properties(${SPU_SOURCES} PROPERTIES
@@ -702,6 +706,10 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # UWP baseline (DS_UWP_ISA_FLAGS, above): RECOMP_SOURCES and the -O2 unit loop
     # both read DS_PPU_SIMD, so this is the one place it reaches every lifted PPU TU.
     set(DS_PPU_SIMD "${DS_PPU_SIMD};${DS_UWP_ISA_FLAGS}")
+    # No errno from libm calls in the lifted PPU code (upstream fix 324). Once, never duplicated.
+    if(NOT "/clang:-fno-math-errno" IN_LIST DS_PPU_SIMD)
+        set(DS_PPU_SIMD "${DS_PPU_SIMD};/clang:-fno-math-errno")
+    endif()
 endif()
 # The native Linux build on x86-64 (clang driver): the same fix 66 flags, spelt for it. Its
 # non-MSVC COMPILE_OPTIONS below already carry -ffp-contract=off, which -mfma needs.

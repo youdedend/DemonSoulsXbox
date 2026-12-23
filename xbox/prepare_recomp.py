@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 import zipfile
 
@@ -200,6 +201,33 @@ def validate_spu(root):
     return directory
 
 
+def run_lift_opt(lifted, repo, work):
+    """Run the post-lift passes (tools/lift_opt.py) on the PPU output, into a copy. DES_LIFT_OPT=0 opts out.
+
+    Only drain,cs,cr: this tree refuses the others (see REJECT_REASON in tools/lift_opt.py); noalias is never
+    enabled (hangs clang-cl boot). The copy is deterministic so sccache can reuse the .obj files.
+    Guest identifiers go to the private log only; CI prints the counts.
+    """
+    global STAGE
+    if os.environ.get('DES_LIFT_OPT', '1') == '0':
+        print('DES_LIFT_OPT=0: lifted PPU code used as generated')
+        return lifted
+    STAGE = 'lift_opt'
+    dst = work / 'ppu_opt'
+    # -j 1 on Windows: pool workers died at start-up there (lift_opt.py main(), NOTES fix 240)
+    jobs = ['-j', '1'] if os.name == 'nt' else []
+    started = time.monotonic()
+    with (work / 'lift_opt-private.log').open('wb') as log:
+        subprocess.run([sys.executable, str(repo / 'tools/lift_opt.py'), str(lifted), str(dst),
+                        '--passes', 'drain,cs,cr', *jobs],
+                       check=True, stdout=log, stderr=subprocess.STDOUT)
+    for line in (work / 'lift_opt-private.log').read_text(encoding='utf-8', errors='replace').splitlines():
+        if line.startswith('lift_opt: '):
+            print(line)
+    print('lift_opt: %.1f s' % (time.monotonic() - started))
+    return validate_sources(dst)
+
+
 def main():
     global STAGE
     repo = Path(__file__).resolve().parents[1]
@@ -287,6 +315,7 @@ def main():
                 if not inventory.get('programs'):
                     (work / 'spu/spu_workloads.c').unlink(missing_ok=True)
             spu = validate_spu(output if archive_url else work / 'spu')
+            selected = run_lift_opt(selected, repo, work)
         finally:
             payload.unlink(missing_ok=True)
     kind = ('full-static-ppu-spu' if spu else 'full-static-ppu') if private else 'hardware-dry-run'

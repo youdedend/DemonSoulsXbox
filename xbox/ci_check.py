@@ -185,6 +185,37 @@ else:
             pass
 
 print()
+print("== Post-lift passes: tools/lift_opt.py (drain,cs,cr; noalias refused) ==")
+# Upstream's unit tests for the transforms, run as-is from tools/tests (the 3 real-tree tests skip: no lifted tree here).
+# The smoke test (xbox/tests/test_lift_opt_smoke.py) runs in host-regressions' unittest discover.
+_lo = subprocess.run([sys.executable, "-m", "unittest", "test_lift_opt"],
+                     cwd=os.path.join(ROOT, "tools", "tests"), capture_output=True, text=True)
+check(_lo.returncode == 0, "lift_opt unit tests pass: " + (_lo.stderr.strip().splitlines() or [""])[-1][:200])
+
+print()
+print("== Mod menu Teleport world table: Northern Limit 1 and 2 ==")
+# Host test of project/ds_modmenu_world.h (tables, names, Teleport > Worlds rows). Skipped if no host C++ compiler.
+if _cc is None:
+    print("  skip no host C++ compiler; modmenu world test not run")
+else:
+    _mw_exe = os.path.join(ROOT, "xbox", "tests", ".modmenu_world_test_bin")
+    _mw_build = subprocess.run([_cc, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I" + ROOT,
+                                os.path.join(XBOX, "tests", "test_modmenu_world.cpp"), "-o", _mw_exe],
+                               capture_output=True, text=True)
+    if _mw_build.returncode != 0:
+        check(False, "modmenu world test did not compile: " + _mw_build.stderr.strip()[:400])
+    else:
+        _mw_run = subprocess.run([_mw_exe], capture_output=True, text=True)
+        for _ln in (_mw_run.stdout + _mw_run.stderr).splitlines():
+            if "checks" in _ln or "FAIL" in _ln:
+                print("  " + _ln.strip())
+        check(_mw_run.returncode == 0, "modmenu world table: Northern Limit 1 and 2 pass")
+        try:
+            os.remove(_mw_exe)
+        except OSError:
+            pass
+
+print()
 print("== 10-foot setup UI: bundled typography, controller prompts, previews ==")
 _assets = os.path.join(XBOX, "Assets")
 for rel in [

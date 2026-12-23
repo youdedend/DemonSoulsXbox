@@ -9,7 +9,7 @@
  *   5. The Teleport page's rows (the Row list for ds_modmenu_ui's View).
  *
  * Ids: area = the map folder number (1 Nexus, 2 Boletarian Palace, 3 Shrine of Storms, 4 Tower of Latria, 5 Valley of
- * Defilement, 6 Stonefang Tunnel; 7 end game, 8 tutorial), block = the stage inside it, point = the spawn point
+ * Defilement, 6 Stonefang Tunnel; 7 Northern Limit, 8 tutorial), block = the stage inside it, point = the spawn point
  * (999 = the first archstone, 998..995 = the later ones, -1 = the block's default spawn). docs/NOTES.md fix 253. */
 #ifndef DS_MODMENU_WORLD_H
 #define DS_MODMENU_WORLD_H
@@ -27,7 +27,8 @@ namespace modworld {
 
 /* ---- 1. tables --------------------------------------------------------------------------------------------- */
 struct WorldDef { int area, block, point; const char* name; const char* tag; };
-/* The six worlds, as the game's own hub lists them: the Nexus, then the five worlds' first archstone (point 999). */
+/* The worlds, as the game's own hub lists them: the Nexus, the five worlds' first archstone (point 999), then the two
+ * Northern Limit areas (area 7; NL1 first, so archstone_of(7) is NL1). */
 inline const WorldDef* worlds(int* n)
 {
     static const WorldDef k[] = {
@@ -37,6 +38,8 @@ inline const WorldDef* worlds(int* n)
         { 4, 0, 999, "Tower of Latria",     "3-1" },
         { 3, 1, 999, "Shrine of Storms",    "4-1" },
         { 5, 0, 999, "Valley of Defilement", "5-1" },
+        { 7, 0, 999, "Northern Limit 1",    "Unfinished" },
+        { 7, 1, 999, "Northern Limit 2",    "Unfinished" },
     };
     *n = (int)(sizeof k / sizeof k[0]);
     return k;
@@ -84,6 +87,7 @@ inline const StageDef* stages(int* n)
         { 4, 0, 999 }, { 4, 1, 997 }, { 4, 2, 996 },
         { 5, 0, 999 }, { 5, 1, 997 }, { 5, 2, 996 },
         { 6, 0, 999 }, { 6, 1, 997 }, { 6, 2, 996 },
+        { 7, 0, 999 }, { 7, 1, 999 },       /* Northern Limit 1 and 2: the unfinished areas, reached by the warp helper */
     };
     *n = (int)(sizeof k / sizeof k[0]);
     return k;
@@ -110,7 +114,7 @@ inline const char* area_name(int area)
     case 4: return "Tower of Latria";
     case 5: return "Valley of Defilement";
     case 6: return "Stonefang Tunnel";
-    case 7: return "End game (area 7)";
+    case 7: return "Northern Limit";
     case 8: return "Tutorial";
     default: return "Unknown area";
     }
@@ -118,6 +122,7 @@ inline const char* area_name(int area)
 /* The in-game stage number ("1-1" ... "5-3", "Hub" for the Nexus; "" for unknown ones). */
 inline std::string stage_tag(int area, int block)
 {
+    if (area == 7) return "NL" + std::to_string(block + 1);     /* Northern Limit 1 and 2 */
     int world = 0;
     switch (area) { case 2: world = 1; break; case 6: world = 2; break; case 4: world = 3; break; case 3: world = 4; break; case 5: world = 5; break; case 1: return "Hub"; default: return ""; }
     const int st = area == 3 ? block : block + 1;      /* the Shrine of Storms has no block 0 */
