@@ -38,4 +38,20 @@ static inline RsxSamplerPlan rsx_sampler_plan(unsigned filter, unsigned ctrl0, u
     return p;
 }
 
+/* Sampler key bit (rsx_d3d12_backend.c vp_sampler): WRAP on U and V becomes CLAMP in rsx_sampler_desc.
+ * Outside the mask of the address bits (0x000F0F0F), so it never collides with a guest address. */
+#define RSX_SAMPLER_KEY_CLAMP2D 0x80000000u
+
+/* 2D quad sampler that needs CLAMP, not WRAP: the draw is a quad (HUD / logo / UI), the texture is
+ * a single-level 2D texture (not cube), its min filter has no mip chain, and the internal resolution
+ * is above 1x. Bilinear filtering at a magnified quad's border then samples the texel on the far
+ * side of the texture when the address mode is WRAP: that is the 1-px line at the border. 3D and
+ * mipmapped samplers are never changed. At 1x nothing changes. */
+static inline int rsx_sampler_quad2d_clamp(unsigned quad2d, unsigned dim, int cube, unsigned mips,
+                                           unsigned filter, float scale)
+{
+    if (!quad2d || cube || dim != 2u || mips > 1u || !(scale > 1.0f)) return 0;
+    return !rsx_sampler_min_has_mip((filter >> 16) & 7u);
+}
+
 #endif

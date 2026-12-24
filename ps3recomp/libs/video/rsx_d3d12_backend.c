@@ -24,6 +24,7 @@
 #include "rsx_prep_reuse.h"
 #include "rsx_render_pipe.h"
 #include "rsx_res_scale.h"
+#include "rsx_zpass_ring.h"   /* ZPASS occlusion bookkeeping (DES_OCCLUSION) */
 #include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
 #include "rsx_texpack.h"
@@ -208,6 +209,10 @@ typedef struct {
     /* Source stream of this record (0/0/0 when not a strip/fan): feeds
      * strip_split_check's contiguous-strip parity-loss detection. */
     u32   src_prim, src_first, src_count;
+    /* ZPASS (DES_OCCLUSION): global draw index + 1 when this draw is counted; 0 = not counted. */
+    u32 occ_tag;
+    /* 1 when this record is a quad (HUD / UI) draw: its 2D sampler may need CLAMP (rsx_sampler_quad2d_clamp). */
+    u32 quad2d;
 } D3D12DrawRecord;
 
 /* ---------------------------------------------------------------------------
@@ -230,6 +235,9 @@ typedef struct FrameBank {
     int vp_parity;              /* == bank index */
     int present_this_frame;     /* set by the presenting path before the hand-off */
     unsigned bnd_flip, pres_flip; /* flip ids for the FLIPDBG log, set at hand-off */
+    /* ZPASS: reports recorded into this bank (producer), and its sample scale (a16 = s*s*16). */
+    u32 occ_nrep, occ_a16;
+    zp_report occ_rep[ZP_REP];
     D3D12DrawRecord draws[MAX_DRAWS];
 } FrameBank;
 static FrameBank s_banks[2];
@@ -244,6 +252,44 @@ static inline const rsx_state** rst_slot(void)
     return s_cons_active ? &s_cons_rst : &s_cur_rst_live;
 }
 #define BK        (bk_cur())
+
+/* ---- ZPASS producer side (DES_OCCLUSION, fallback LD_OCCLUSION; see rsx_zpass_ring.h) ----
+ * Runs on the thread that feeds the engine: it counts the 0x17CC/0x17C8/0x1800 methods and queues
+ * reports in the bank being recorded. It makes no D3D12 calls. zp_stamp() gives each recorded
+ * draw its global index (tag = index + 1), so the render thread can match counts to draws. */
+extern int g_gcm_zpass_by_host;
+extern void (*g_rsx_engine_method_observer)(u32 method, u32 arg);
+void gcm_report_store_value(int main_mem, u32 off, u32 value);
+static int s_zp_armed = 0;                       /* DES_OCCLUSION on for this launch */
+static struct { int enabled, main_mem; u32 next, clear; } s_zp_prod;
+static u32 s_quad2d_pending;                     /* set by a quad upload, consumed by the record it makes */
+
+static void zp_method(u32 method, u32 arg)
+{
+    const u32 m = method & 0x1FFCu;
+    if (m != 0x17CCu && m != 0x17C8u && m != 0x1800u && m != 0x01A8u) return;
+    if (m == 0x01A8u) { s_zp_prod.main_mem = arg == 0xFEED0001u || arg == 0xBAD68000u; return; }
+    if (m == 0x17CCu) { s_zp_prod.enabled = arg != 0; return; }
+    if (m == 0x17C8u) { if (arg == 1u) s_zp_prod.clear = s_zp_prod.next; return; }
+    if ((arg >> 24) == 1u) {
+        FrameBank* fb = s_prod_bk;
+        if (fb->occ_nrep >= ZP_REP) return;          /* bank full: the report is dropped */
+        zp_report* r = &fb->occ_rep[fb->occ_nrep++];
+        r->off = arg & 0xFFFFFFu;
+        r->from = s_zp_prod.clear;
+        r->to = s_zp_prod.next;
+        r->main_mem = s_zp_prod.main_mem;
+    }
+}
+
+/* Index for the draw being recorded: 0 when it is not counted (not enabled, or the ring would wrap
+ * past the oldest index a report may still need). */
+static u32 zp_stamp(void)
+{
+    if (!s_zp_armed || !s_zp_prod.enabled) return 0;
+    if (s_zp_prod.next - s_zp_prod.clear >= ZP_RING - 1u) return 0;
+    return ++s_zp_prod.next;                         /* index = old next, tag = index + 1 */
+}
 #define CUR_RST   (*rst_slot())
 
 /* ---- Render job (Round 5 render-thread split) ----------------------------
@@ -858,9 +904,18 @@ static HRESULT sc_compile(const char* src, size_t len, const char* name, const c
  *    present. Holds count one per flip, not one per call (three present paths
  *    ask). */
 #define FLIP_TAIL_MAX 2
-#define FLIP_SMALL_STREAK 2   /* device A/B 2026-12-15: 2 = dfc 1, 4 = dfc 2 (half rate) */
+/* Default streak. UWP (Xbox): 1. Device A/B on Series S, build d749d75 with
+ * FLIP_SMALL_STREAK_N=1: pres_fps rose from 75% to 100% of fc_fps (57-60 FPS in
+ * Nexus), 0 holds per 286 frames, and no white or black flashes. Desktop keeps 2
+ * (device A/B 2026-12-15: 2 = dfc 1, 4 = dfc 2, half rate). */
+#ifdef PS3RECOMP_UWP
+#define FLIP_SMALL_STREAK 1
+#else
+#define FLIP_SMALL_STREAK 2
+#endif
 /* FLIP_SMALL_STREAK_N=<n> overrides the streak for device A/B (cadence vs the
- * white-flash guard) without a rebuild. Unset or invalid keeps the default. */
+ * white-flash guard) without a rebuild. Unset or invalid keeps the default
+ * (1 on UWP, 2 elsewhere); 2 can still be tested on the device. */
 static unsigned flip_small_streak_n(void)
 {
     static int v = -1;
@@ -3364,6 +3419,10 @@ static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
     s->AddressU = rsx_wrap(addr);
     s->AddressV = rsx_wrap(addr >> 8);
     s->AddressW = rsx_wrap(addr >> 16);
+    if (k[0] & RSX_SAMPLER_KEY_CLAMP2D) {   /* 2D quad, single level, magnified: no far-edge texels */
+        if (s->AddressU == D3D12_TEXTURE_ADDRESS_MODE_WRAP) s->AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        if (s->AddressV == D3D12_TEXTURE_ADDRESS_MODE_WRAP) s->AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    }
     int bias = (int)(filter & 0x1FFFu);
     if (bias & 0x1000) bias -= 0x2000;
     s->MipLODBias = (float)bias / 256.0f;
@@ -3404,7 +3463,11 @@ static void vp_sampler_defaults(void)
 static int vp_sampler(const D3D12DrawRecord* dr, int u)
 {
     if (!dr->tex[u].set) return u == 0 ? 0 : 1;
-    const u32 k[4] = { dr->tex[u].addr & 0x000F0F0Fu, dr->tex[u].filter & 0x07071FFFu,
+    u32 k0 = dr->tex[u].addr & 0x000F0F0Fu;
+    if (rsx_sampler_quad2d_clamp(dr->quad2d, dr->tex[u].dim, dr->tex[u].cube, dr->tex[u].mips,
+                                 dr->tex[u].filter, d3d12_res_scale()))
+        k0 |= RSX_SAMPLER_KEY_CLAMP2D;
+    const u32 k[4] = { k0, dr->tex[u].filter & 0x07071FFFu,
                        dr->tex[u].ctrl0 & 0x70u, dr->tex[u].border };
     for (u32 i = 2; i < s_d3d.samp_n; i++)
         if (!memcmp(s_d3d.samp_key[i], k, sizeof k)) return (int)i;
@@ -7223,11 +7286,169 @@ static void float_rb_record_copies(void)
     }
 }
 
+/* ---- ZPASS render side (DES_OCCLUSION) ----
+ * Render thread only. Per bank b: its draws are bracketed by occlusion queries (query slot
+ * zp_query_index(b, d)), resolved into a readback buffer before Close. The bank's parity fence
+ * (s_parity_fence[b]) is the only gate: its readback is read after fence_completed() reports the
+ * fence passed. Nothing waits for the GPU here. Reports are queued in the order their banks ran.
+ *   state 0 idle, 1 recording (queries may be issued), 2 in flight (waiting for the fence). */
+static zp_ring  s_zp_ring;
+static zp_queue s_zp_q;
+static u32      s_zp_btag[2][MAX_DRAWS];       /* draw tags of the bank's last recording */
+static unsigned char s_zp_qbeg[2][MAX_DRAWS];  /* query began (nonzero) this frame */
+static u32      s_zp_bn[2], s_zp_a16[2];
+static int      s_zp_state[2];
+static u64      s_zp_fence[2];
+static ID3D12QueryHeap* s_zp_heap = NULL;
+static ID3D12Resource*  s_zp_rb = NULL;
+static int      s_zp_gpu = -1;                 /* -1 not tried, 0 unavailable, 1 ready */
+
+static void zp_store_cb(int main_mem, u32 off, u32 value, void* ctx)
+{
+    (void)ctx;
+    gcm_report_store_value(main_mem, off, value);
+}
+
+static void zp_release(void)
+{
+    if (s_zp_rb) { s_zp_rb->lpVtbl->Release(s_zp_rb); s_zp_rb = NULL; }
+    if (s_zp_heap) { s_zp_heap->lpVtbl->Release(s_zp_heap); s_zp_heap = NULL; }
+    s_zp_gpu = -1;
+    memset(s_zp_state, 0, sizeof s_zp_state);
+    memset(s_zp_bn, 0, sizeof s_zp_bn);
+    zp_queue_reset(&s_zp_q);
+    memset(&s_zp_ring, 0, sizeof s_zp_ring);
+}
+
+static int zp_gpu_ready(void)
+{
+    if (s_zp_gpu >= 0) return s_zp_gpu;
+    s_zp_gpu = 0;
+    if (!s_d3d.device) return 0;
+    D3D12_QUERY_HEAP_DESC qd = {0};
+    qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    qd.Count = 2u * ZP_QPER;
+    if (FAILED(s_d3d.device->lpVtbl->CreateQueryHeap(s_d3d.device, &qd, &IID_ID3D12QueryHeap,
+                                                     (void**)&s_zp_heap)) || !s_zp_heap) {
+        s_zp_heap = NULL;
+        fprintf(stderr, "[D3D12] ZPASS: no occlusion query heap; ZPASS reports are not stored\n");
+        return 0;
+    }
+    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd = {0};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = (u64)2u * ZP_QPER * sizeof(u64);
+    rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+            s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+            &IID_ID3D12Resource, (void**)&s_zp_rb)) || !s_zp_rb) {
+        s_zp_rb = NULL;
+        if (s_zp_heap) { s_zp_heap->lpVtbl->Release(s_zp_heap); s_zp_heap = NULL; }
+        fprintf(stderr, "[D3D12] ZPASS: no readback buffer; ZPASS reports are not stored\n");
+        return 0;
+    }
+    s_zp_gpu = 1;
+    return 1;
+}
+
+/* Every draw of bank b that was counted reads 0 (never drawn) or its query. */
+static void zp_lose_bank(u32 b)
+{
+    for (u32 d = 0; d < s_zp_bn[b]; d++)
+        if (s_zp_btag[b][d]) zp_ring_put(&s_zp_ring, s_zp_btag[b][d] - 1u, ZP_LOST);
+    s_zp_bn[b] = 0;
+    s_zp_state[b] = 0;
+}
+
+/* Readback of bank b, once its parity fence has completed (fence_completed, no wait). */
+static void zp_harvest(u32 b)
+{
+    if (s_zp_state[b] != 2) return;
+    u64 done = 0;
+    if (!fence_completed(&done) || done < s_zp_fence[b]) return;
+    const u32 n = s_zp_bn[b];
+    void* p = NULL;
+    const SIZE_T base = (SIZE_T)b * ZP_QPER * sizeof(u64);
+    D3D12_RANGE rr = { base, base + (SIZE_T)n * sizeof(u64) };
+    const int mapped = n && s_zp_rb && SUCCEEDED(s_zp_rb->lpVtbl->Map(s_zp_rb, 0, &rr, &p)) && p;
+    const u64* src = mapped ? (const u64*)p : NULL;      /* the range starts at this bank's slice */
+    for (u32 d = 0; d < n; d++) {
+        const u32 tag = s_zp_btag[b][d];
+        if (!tag) continue;
+        u64 v = 0;                                       /* never drawn: 0 */
+        if (s_zp_qbeg[b][d]) v = mapped ? zp_norm(src[d], s_zp_a16[b]) : ZP_LOST;
+        zp_ring_put(&s_zp_ring, tag - 1u, v);
+    }
+    if (mapped) { D3D12_RANGE wr = {0, 0}; s_zp_rb->lpVtbl->Unmap(s_zp_rb, 0, &wr); }
+    s_zp_bn[b] = 0;
+    s_zp_state[b] = 0;
+}
+
+/* Top of render_frame_body: harvest what the GPU has finished, queue this bank's reports, drain. */
+static void zp_frame_begin(void)
+{
+    if (!s_zp_armed) return;
+    const u32 b = s_frame_bank & 1u;
+    for (u32 k = 0; k < 2; k++) zp_harvest(k);
+    if (s_zp_state[b]) zp_lose_bank(b);           /* abandoned, or still in flight: never reuse */
+    memset(s_zp_qbeg[b], 0, sizeof s_zp_qbeg[b]);
+    FrameBank* fb = &s_banks[b];
+    if (!zp_gpu_ready()) return;                  /* reports of a bank without queries are dropped */
+    for (u32 i = 0; i < fb->occ_nrep; i++) zp_queue_push(&s_zp_q, &fb->occ_rep[i]);
+    zp_queue_drain(&s_zp_q, &s_zp_ring, zp_store_cb, NULL);
+    s_zp_state[b] = 1;
+}
+
+static inline void zp_draw_begin(u32 d, u32 tag)
+{
+    const u32 b = s_frame_bank & 1u;
+    if (!tag || s_zp_state[b] != 1 || d >= ZP_QPER) return;
+    s_d3d.cmd_list->lpVtbl->BeginQuery(s_d3d.cmd_list, s_zp_heap, D3D12_QUERY_TYPE_OCCLUSION,
+                                       zp_query_index(b, d));
+    s_zp_qbeg[b][d] = 1;
+}
+
+static inline void zp_draw_end(u32 d, u32 tag)
+{
+    const u32 b = s_frame_bank & 1u;
+    if (!tag || s_zp_state[b] != 1 || d >= ZP_QPER || !s_zp_qbeg[b][d]) return;
+    s_d3d.cmd_list->lpVtbl->EndQuery(s_d3d.cmd_list, s_zp_heap, D3D12_QUERY_TYPE_OCCLUSION,
+                                     zp_query_index(b, d));
+}
+
+/* Before Close: this bank's tags, and the resolve of its queries into the readback. */
+static void zp_frame_snapshot(void)
+{
+    if (!s_zp_armed) return;
+    const u32 b = s_frame_bank & 1u;
+    if (s_zp_state[b] != 1) return;
+    u32 n = BK->draw_count;
+    if (n > MAX_DRAWS) n = MAX_DRAWS;
+    for (u32 d = 0; d < n; d++) s_zp_btag[b][d] = BK->draws[d].occ_tag;
+    s_zp_bn[b] = n;
+    s_zp_a16[b] = BK->occ_a16;
+    if (n && s_zp_heap && s_zp_rb)
+        s_d3d.cmd_list->lpVtbl->ResolveQueryData(s_d3d.cmd_list, s_zp_heap, D3D12_QUERY_TYPE_OCCLUSION,
+                                                 b * ZP_QPER, n, s_zp_rb, (UINT64)b * ZP_QPER * sizeof(u64));
+}
+
+/* After the bank's parity fence has been signalled (its ExecuteCommandLists is done). */
+static void zp_frame_submitted(u64 fence_value)
+{
+    const u32 b = s_frame_bank & 1u;
+    if (s_zp_state[b] != 1) return;
+    if (s_zp_bn[b]) { s_zp_state[b] = 2; s_zp_fence[b] = fence_value; }
+    else s_zp_state[b] = 0;
+}
+
 static int render_frame_body(void)
 {
     /* Overlay Present may have advanced the chain an odd number of times.
      * Resync BEFORE choosing the allocator, fence or transition resource. */
     if (rsx_d3d12_resync_swapchain() != 0) return 0;   /* device lost: batch stays pending */
+    zp_frame_begin();
 
     /* [FLIP1] flash forensics (task 1): a render pass carrying at most two
      * records is the signature both dual-presenter paths leave -- the clear
@@ -8164,8 +8385,10 @@ prep_reuse_done:
                 last_topo = dr->topology;
             }
             u32 start_vert = dr->vb_byte_offset / VERTEX_STRIDE;
+            zp_draw_begin(d, dr->occ_tag);
             s_d3d.cmd_list->lpVtbl->DrawInstanced(
                 s_d3d.cmd_list, dr->vertex_count, 1, start_vert, 0);
+            zp_draw_end(d, dr->occ_tag);
         }
     }
 
@@ -8639,6 +8862,7 @@ prep_reuse_done:
                     s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1,
                         cur_vb_arena ? &vbv_arena : &vbv);
                 }
+                zp_draw_begin(d, dr->occ_tag);
                 if (dr->indexed) {
                     const int want_ib = dr->from_vc_arena ? 2 : 1;
                     if (ib_bound != want_ib) {
@@ -8657,6 +8881,7 @@ prep_reuse_done:
                 } else
                 s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
                     dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
+                zp_draw_end(d, dr->occ_tag);
                 /* VP_SUBMIT=<N>: prove the VP pass actually reaches the GPU.
                  * "records exist" and "draws were submitted" are different
                  * claims, and every blank-output investigation conflates them. */
@@ -9049,6 +9274,7 @@ skip_dump_consider: ;
     float_rb_record_copies();
 
     /* Close and execute */
+    zp_frame_snapshot();
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
@@ -9057,6 +9283,7 @@ skip_dump_consider: ;
      * Nothing that reads the bank is recorded after this point (readbacks wait_for_gpu
      * on their own). */
     s_parity_fence[s_frame_bank & 1u] = gpu_fence_signal();
+    zp_frame_submitted(s_parity_fence[s_frame_bank & 1u]);
     s_parity_fence_done = 1;
 
     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
@@ -9474,6 +9701,8 @@ static void rt_submit(int present, int mark)
     for (u32 i = 0; i < nb->draw_count && i < MAX_DRAWS; i++) nb->draws[i].indexed = 0;
     s_ix_run_valid = 0;
     nb->draw_count   = 0;
+    nb->occ_nrep     = 0;
+    nb->occ_a16      = zp_a16_from_scale(d3d12_res_scale());
     nb->vb_offset    = 0;
     nb->vp_vb_offset = 0;
     nb->vp_ib_offset = 0;
@@ -11708,6 +11937,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
 
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
+    s_quad2d_pending = 0;
     vf_begin_draw(CUR_RST);
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
@@ -11747,6 +11977,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             u32 rec = BK->vp_vb_offset;
             double _gvt = gp_now();
             u32 emitted = upload_quads_vp(CUR_RST, first, count);
+            s_quad2d_pending = emitted != 0;
             gp_vtx_add(_gvt);
             if (!emitted || BK->draw_count >= MAX_DRAWS) s_hud_quad_dropped++;
             if (emitted && BK->draw_count < MAX_DRAWS) {
@@ -11821,12 +12052,16 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
                 dr->cb_slot = BK->draw_count;
                 vp_record_cb(BK->draw_count, dr->vs_idx, dr);
+                BK->draws[BK->draw_count].occ_tag = zp_stamp();
+                BK->draws[BK->draw_count].quad2d = s_quad2d_pending;
+                s_quad2d_pending = 0;
                 BK->draw_count++;
             }
             return;
         }
         u32 record_offset = BK->vb_offset;
         u32 emitted = upload_quads_from_rsx(first, count);
+        s_quad2d_pending = emitted != 0;
         if (emitted == 0) return;
         if (BK->draw_count < MAX_DRAWS) {
             BK->draws[BK->draw_count].vb_byte_offset = record_offset;
@@ -11839,6 +12074,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             BK->draws[BK->draw_count].src_prim = 0;
             BK->draws[BK->draw_count].src_first = 0;
             BK->draws[BK->draw_count].src_count = 0;
+            BK->draws[BK->draw_count].occ_tag = zp_stamp();
+            BK->draws[BK->draw_count].quad2d = s_quad2d_pending;
+            s_quad2d_pending = 0;
             BK->draw_count++;
         }
         return;
@@ -11960,6 +12198,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
             dr->cb_slot = BK->draw_count;
                 vp_record_cb(BK->draw_count, dr->vs_idx, dr);
+            BK->draws[BK->draw_count].occ_tag = zp_stamp();
+            BK->draws[BK->draw_count].quad2d = s_quad2d_pending;
+            s_quad2d_pending = 0;
             BK->draw_count++;
             /* Anchor for merging the next DRAW_ARRAYS batch of this stream. */
             s_d3d.merge_prev_draw  = (primitive == RSX_PRIMITIVE_TRIANGLES);
@@ -11997,12 +12238,16 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         BK->draws[BK->draw_count].src_prim = 0;
         BK->draws[BK->draw_count].src_first = 0;
         BK->draws[BK->draw_count].src_count = 0;
+        BK->draws[BK->draw_count].occ_tag = zp_stamp();
+        BK->draws[BK->draw_count].quad2d = s_quad2d_pending;
+        s_quad2d_pending = 0;
         BK->draw_count++;
     }
 }
 
 static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
+    s_quad2d_pending = 0;
     vf_begin_draw(CUR_RST);
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
@@ -12159,6 +12404,9 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
         dr->cb_slot = BK->draw_count;
                 vp_record_cb(BK->draw_count, dr->vs_idx, dr);
+        BK->draws[BK->draw_count].occ_tag = zp_stamp();
+        BK->draws[BK->draw_count].quad2d = s_quad2d_pending;
+        s_quad2d_pending = 0;
         BK->draw_count++;
         /* Anchor for merging the next batch of this indexed stream. */
         s_d3d.merge_prev_draw = (primitive == RSX_PRIMITIVE_TRIANGLES);
@@ -12480,6 +12728,17 @@ void rsx_d3d12_on_game_launch(void)
     des_aniso_refresh();   /* DES_ANISO: mipmapped samplers only (see rsx_sampler_desc) */
     s_res_scale_latched = 0;
     (void)d3d12_res_scale();
+    /* DES_OCCLUSION (fallback LD_OCCLUSION), default on; =0 keeps the old 0xFFFF ZPASS report. */
+    { const char* e = getenv("DES_OCCLUSION");
+      if (!e) e = getenv("LD_OCCLUSION");
+      s_zp_armed = !(e && *e == '0');
+      g_gcm_zpass_by_host = s_zp_armed;
+      g_rsx_engine_method_observer = s_zp_armed ? zp_method : NULL;
+      static int s_zp_logged = 0;
+      if (!s_zp_logged) {
+          s_zp_logged = 1;
+          printf("[D3D12] GPU occlusion queries (ZPASS): %s\n", s_zp_armed ? "on" : "off");
+      } }
     s_texpack_ready = 0;
     texpack_init();
 }
@@ -12578,6 +12837,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
 void rsx_d3d12_backend_shutdown(void)
 {
+    zp_release();   /* ZPASS query heap + readback (render side, after the frame has drained) */
     apso_shutdown();   /* DES_ASYNC_PSO: join the PSO worker before the device goes */
     if (!s_d3d.initialized) return;
 

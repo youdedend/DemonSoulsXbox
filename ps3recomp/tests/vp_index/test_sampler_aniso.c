@@ -79,6 +79,21 @@ int main(void)
         }
     CHECK(identical);
 
+    /* 2D quad CLAMP (Task 3): only a quad, single-level 2D, non-cube, non-mip min filter, above 1x. */
+    const unsigned lin = filt(2, 2);                       /* minf LINEAR, no mip */
+    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 1.5f));
+    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 2.0f));
+    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 0, filt(1, 1), 3.0f));   /* mips 0 = single level */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 1.0f));         /* 1x: bit-identical */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 0.5f));
+    CHECK(!rsx_sampler_quad2d_clamp(0, 2, 0, 1, lin, 2.0f));         /* not a quad: 3D/tiled keep WRAP */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 3, 0, 1, lin, 2.0f));         /* 3D texture */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 1, 1, lin, 2.0f));         /* cube */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 6, lin, 2.0f));         /* mipmapped texture */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, filt(6, 2), 2.0f));  /* min filter with a mip chain */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, filt(5, 2), 2.0f));
+    CHECK((RSX_SAMPLER_KEY_CLAMP2D & 0x000F0F0Fu) == 0u);            /* key bit clear of the address bits */
+
     printf("%s: %d checks, %d failures\n", __FILE__, checks, fails);
     return fails != 0;
 }
