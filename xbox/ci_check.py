@@ -976,6 +976,33 @@ else:
     except OSError:
         pass
 
+print()
+print("== VCACHE slabs: recycle order, in-frame refusal, per-slab eviction, no oversize entry ==")
+_slab_test = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", "test_vc_slab.c")
+_slab_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _slab_cc is None:
+    print("  skip no host C compiler; VCACHE slab test not run")
+else:
+    _slab_exe = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", ".vc_slab_test_bin")
+    _slab_build = subprocess.run([
+        _slab_cc, "-std=gnu17", "-Wall", "-Wextra", "-Werror",
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        _slab_test, "-o", _slab_exe,
+    ], capture_output=True, text=True)
+    if _slab_build.returncode != 0:
+        check(False, "VCACHE slab test did not compile: " + _slab_build.stderr.strip()[:500])
+    else:
+        _slab_run = subprocess.run([_slab_exe], capture_output=True, text=True, timeout=60)
+        for _ln in _slab_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_slab_run.returncode == 0,
+              "VCACHE slabs: a slab is recycled only after its last job, never by the frame using it")
+    try:
+        os.remove(_slab_exe)
+    except OSError:
+        pass
+
 _sha = read(os.path.join(ROOT, ".xbox_playbook_sha")).strip()
 check(re.fullmatch(r"[0-9a-f]{40}", _sha) is not None,
       ".xbox_playbook_sha records the synced playbook commit")

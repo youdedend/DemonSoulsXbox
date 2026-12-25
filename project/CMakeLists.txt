@@ -573,12 +573,13 @@ if(SPU_SOURCES)
         list(LENGTH SYNTH2_SEL_TUS SYNTH2_FAST_TU)
     endif()
     message(STATUS "synth2_fast_float_tu=${SYNTH2_FAST_TU}")
-    # SYNTH2_MFMA: -mfma for the matched synth2 TUs only. Paired with -ffp-contract=off, so no
-    # multiply-add is fused and the arithmetic is unchanged (the SPU helpers pick their paths on
-    # __AVX2__ alone). Every other TU keeps its flags (Havok bit-exactness). AVX2 x86 builds only.
+    # SYNTH2_MFMA: -mfma for the matched synth2 TUs only, with -ffp-contract=on, so a*b+c in
+    # those TUs is emitted as vfmadd (checked: -mfma with -ffp-contract=off emits zero vfmadd).
+    # The synth2 TUs are audio PCM, not Havok physics, so the contraction is accepted here and
+    # only here. Every other TU keeps its flags (Havok bit-exactness). AVX2 x86 builds only.
     # Kill switch: -DDS_SYNTH2_MFMA=OFF. The COMPILE_OPTIONS below repeat the shared SPU options
     # for these TUs, then add the FMA pair.
-    option(DS_SYNTH2_MFMA "-mfma (with -ffp-contract=off) for the matched synth2 TUs only" ON)
+    option(DS_SYNTH2_MFMA "-mfma with -ffp-contract=on for the matched synth2 TUs only" ON)
     set(SYNTH2_MFMA_TU 0)
     if(DS_SYNTH2_MFMA AND DS_AVX2 AND DS_SPU_X86 AND SYNTH2_SEL_TUS)
         set(_s2_opts ${DS_SPU_OPTS} ${DS_UWP_ISA_FLAGS})
@@ -586,9 +587,9 @@ if(SPU_SOURCES)
             list(APPEND _s2_opts "-O3")
         endif()
         if(MSVC)
-            list(APPEND _s2_opts "/clang:-mfma" "/clang:-ffp-contract=off")
+            list(APPEND _s2_opts "/clang:-mfma" "/clang:-ffp-contract=on")
         else()
-            list(APPEND _s2_opts "-mfma" "-ffp-contract=off")
+            list(APPEND _s2_opts "-mfma" "-ffp-contract=on")
         endif()
         set_source_files_properties(${SYNTH2_SEL_TUS} PROPERTIES COMPILE_OPTIONS "${_s2_opts}")
         list(LENGTH SYNTH2_SEL_TUS SYNTH2_MFMA_TU)

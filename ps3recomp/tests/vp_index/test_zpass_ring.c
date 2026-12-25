@@ -35,25 +35,28 @@ static zp_queue* new_queue(void) { zp_queue* q = calloc(1, sizeof(zp_queue)); zp
 
 static void test_slot_allocation(void)
 {
-    /* Bank = seq & 1; query = bank * ZP_QPER + draw. */
+    /* Bank = seq % ZP_BANKS (three frame banks, Round 26); query = bank * ZP_QPER + draw. */
+    CHECK(ZP_BANKS == 3u);
     CHECK(zp_query_index(0, 0) == 0u);
     CHECK(zp_query_index(0, 5) == 5u);
     CHECK(zp_query_index(1, 0) == ZP_QPER);
-    CHECK(zp_query_index(1, ZP_QPER - 1u) == 2u * ZP_QPER - 1u);
-    /* Slices are disjoint: the last draw of bank 0 is below the first of bank 1. */
+    CHECK(zp_query_index(2, 0) == 2u * ZP_QPER);
+    CHECK(zp_query_index(2, ZP_QPER - 1u) == ZP_BANKS * ZP_QPER - 1u);
+    /* Slices are disjoint: each bank's last draw is below the next bank's first. */
     CHECK(zp_query_index(0, ZP_QPER - 1u) < zp_query_index(1, 0));
+    CHECK(zp_query_index(1, ZP_QPER - 1u) < zp_query_index(2, 0));
     /* Out of the slice: no slot, never a neighbour's query. */
     CHECK(zp_query_index(0, ZP_QPER) == ZP_NONE);
-    CHECK(zp_query_index(1, 0xFFFFFFFFu) == ZP_NONE);
+    CHECK(zp_query_index(2, 0xFFFFFFFFu) == ZP_NONE);
 }
 
 static void test_bank_wrap_and_reset(void)
 {
-    /* Sequence numbers wrap onto the two banks: 2 is bank 0 again, 3 bank 1. */
-    CHECK(zp_query_index(2, 7) == zp_query_index(0, 7));
-    CHECK(zp_query_index(3, 7) == zp_query_index(1, 7));
-    CHECK(zp_query_index(0xFFFFFFFEu, 1) == zp_query_index(0, 1));   /* even */
-    CHECK(zp_query_index(0xFFFFFFFFu, 1) == zp_query_index(1, 1));   /* odd */
+    /* Sequence numbers wrap onto the banks: 3 is bank 0 again, 4 bank 1. */
+    CHECK(zp_query_index(3, 7) == zp_query_index(0, 7));
+    CHECK(zp_query_index(4, 7) == zp_query_index(1, 7));
+    CHECK(zp_query_index(0xFFFFFFFEu, 1) == (0xFFFFFFFEu % ZP_BANKS) * ZP_QPER + 1u);
+    CHECK(zp_query_index(0xFFFFFFFFu, 1) == (0xFFFFFFFFu % ZP_BANKS) * ZP_QPER + 1u);
 
     /* Reset: a fresh queue holds nothing, and a drained queue accepts new reports at the head. */
     zp_queue* q = new_queue();

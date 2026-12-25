@@ -5,7 +5,7 @@
  *
  *   producer (FIFO thread)  zp_stamp() gives each recorded draw a global index (tag = index + 1).
  *                           Reports are queued in the bank that recorded them.
- *   render thread           per-bank query slices: query = (bank & 1) * ZP_QPER + draw index.
+ *   render thread           per-bank query slices: query = (bank % ZP_BANKS) * ZP_QPER + draw index.
  *                           After the bank's parity fence completes, the readback is written
  *                           into the ring by global index, and queued reports are summed.
  *
@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #define ZP_QPER   8192u            /* queries per bank: must equal the backend's MAX_DRAWS */
+#define ZP_BANKS  3u               /* frame banks (= backend FRAME_COUNT, asserted there) */
 #define ZP_NONE   0xFFFFFFFFu      /* no query slot */
 #define ZP_RING   65536u           /* per-draw counts by global index (a ring) */
 #define ZP_PEND   4096u            /* reports waiting for their counts */
@@ -47,7 +48,7 @@ typedef struct {
 static inline uint32_t zp_query_index(uint32_t seq, uint32_t d)
 {
     if (d >= ZP_QPER) return ZP_NONE;
-    return (seq & 1u) * ZP_QPER + d;
+    return (seq % ZP_BANKS) * ZP_QPER + d;
 }
 
 /* Scale factor of the bank: round(s*s*16); 16 (no change) at or below 1.0x. */
