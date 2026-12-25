@@ -136,7 +136,8 @@ set(DS_UWP_ISA_FLAGS "")
 if(PS3RECOMP_UWP AND (MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
     set(DS_UWP_ISA_FLAGS
         /clang:-msse4.2 /clang:-mavx /clang:-mavx2 /clang:-mbmi /clang:-mbmi2
-        /clang:-mlzcnt /clang:-mpopcnt /clang:-mmovbe /clang:-mf16c)
+        /clang:-mlzcnt /clang:-mpopcnt /clang:-mmovbe /clang:-mf16c
+        /clang:-mtune=znver2)
     message(STATUS "PS3RECOMP_UWP ISA flags (runtime, RECOMP, SPU): ${DS_UWP_ISA_FLAGS}")
 endif()
 

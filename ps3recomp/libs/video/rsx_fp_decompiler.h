@@ -267,4 +267,12 @@ void rsx_fp_read_consts_at(const u8* ucode, const u32* offs, int n, float* out);
 u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes);
 /* rsx_fp_code_hash and rsx_fp_program_size in one walk (see rsx_fp_decompiler.c). *out_size = the span. */
 u32 rsx_fp_code_hash_sized(const u8* ucode, u32 max_bytes, u32* out_size);
+/* Round 29B: the instruction blocks the hash reads (literal slots skipped), as a snapshot. rsx_fp_instr_copy
+ * returns the number of 16-byte blocks written to dst (cap_blocks is the capacity), or RSX_FP_INSTR_OVERFLOW.
+ * rsx_fp_instr_equal is 1 only when the same walk over ucode gives the same blocks, byte for byte. */
+#define RSX_FP_INSTR_OVERFLOW 0xFFFFFFFFu
+u32 rsx_fp_instr_copy(const u8* ucode, u32 max_bytes, u8* dst, u32 cap_blocks);
+int rsx_fp_instr_equal(const u8* ucode, u32 max_bytes, const u8* snap, u32 snap_blocks);
+/* Units whose sampling ops could take gamma (the masks not applied); see the .c for the exact identity. */
+u32 rsx_fp_texture_gamma_candidates(const u8* ucode, u32 max_bytes);
 #endif /* PS3RECOMP_RSX_FP_DECOMPILER_H */

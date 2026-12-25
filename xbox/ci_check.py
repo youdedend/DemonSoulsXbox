@@ -977,6 +977,35 @@ else:
         pass
 
 print()
+print("== Batched sampler tables: slot 0 default, LRU gated by in-flight jobs, fallback when full ==")
+_samp_test = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", "test_samp_table.c")
+_samp_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _samp_cc is None:
+    print("  skip no host C compiler; sampler table test not run")
+else:
+    _samp_exe = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests",
+                             ".samp_table_test_bin")
+    _samp_build = subprocess.run([
+        _samp_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        _samp_test, "-o", _samp_exe,
+    ], capture_output=True, text=True)
+    if _samp_build.returncode != 0:
+        check(False, "sampler table test did not compile: "
+              + _samp_build.stderr.strip()[:500])
+    else:
+        _samp_run = subprocess.run([_samp_exe], capture_output=True, text=True,
+                                   timeout=120)
+        for _ln in _samp_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_samp_run.returncode == 0,
+              "sampler tables: default slot, hit/miss, LRU gate, full-heap fallback (randomized oracle)")
+    try:
+        os.remove(_samp_exe)
+    except OSError:
+        pass
+
+print()
 print("== VCACHE slabs: recycle order, in-frame refusal, per-slab eviction, no oversize entry ==")
 _slab_test = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", "test_vc_slab.c")
 _slab_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")

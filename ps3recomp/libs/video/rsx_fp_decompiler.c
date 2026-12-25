@@ -2128,3 +2128,84 @@ int rsx_fp_decompile_buffered_color_ex(
     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, 0,
         1, NULL, gamma_masks, NULL, out, out_size, out_constant_count);
 }
+
+/* ---- Round 29B: instruction-only snapshot, and the unit masks as cached facts ----------------------------
+ *
+ * Demon's Souls rewrites a program's inline constants in place every frame. rsx_fp_code_hash_sized hashes the
+ * instruction blocks only: a block is hashed, and the literal slot after it (when the instruction reads a
+ * CONST) is skipped. So the hash, and the walk that finds the blocks, depend on the instruction words alone.
+ * The helpers below use the same walk, so the snapshot holds exactly the bytes the hash reads. A memo can then
+ * prove "same hash" by comparing those bytes, and a full memcmp over the span (which always fails when the
+ * constants change) is not needed. */
+static int fp_instr_has_literal(u32 w1, u32 w2, u32 w3, int is_branch)
+{
+    return !is_branch &&
+        ((((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+         (((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+         (((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST));
+}
+
+u32 rsx_fp_instr_copy(const u8* ucode, u32 max_bytes, u8* dst, u32 cap_blocks)
+{
+    if (!ucode || !dst) return 0;
+    u32 off = 0, nb = 0;
+    for (;;) {
+        if (off + 16 > max_bytes) break;
+        if (nb >= cap_blocks) return RSX_FP_INSTR_OVERFLOW;
+        const u32 w0 = rsx_fp_read_word(ucode + off + 0);
+        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        memcpy(dst + (size_t)nb * 16u, ucode + off, 16);
+        nb++;
+        off += 16;
+        if (fp_instr_has_literal(w1, w2, w3, (w2 & FP_BRANCH) != 0)) off += 16;
+        if (w0 & FP_END) break;
+    }
+    return nb;
+}
+
+int rsx_fp_instr_equal(const u8* ucode, u32 max_bytes, const u8* snap, u32 snap_blocks)
+{
+    if (!ucode || !snap) return 0;
+    u32 off = 0, nb = 0;
+    for (;;) {
+        if (off + 16 > max_bytes) break;
+        if (nb >= snap_blocks) return 0;                      /* the live walk is longer */
+        if (memcmp(ucode + off, snap + (size_t)nb * 16u, 16) != 0) return 0;
+        const u32 w0 = rsx_fp_read_word(ucode + off + 0);
+        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        nb++;
+        off += 16;
+        if (fp_instr_has_literal(w1, w2, w3, (w2 & FP_BRANCH) != 0)) off += 16;
+        if (w0 & FP_END) break;
+    }
+    return nb == snap_blocks;
+}
+
+/* The gamma candidates of rsx_fp_texture_gamma_units, before the masks: a unit is a candidate when a
+ * sampling op on it, without the branch / 1<<21 exclusions, is in the program. For any masks:
+ *   rsx_fp_texture_gamma_units(u, n, masks) == rsx_fp_texture_gamma_candidates(u, n) & nonzero(masks)
+ * The walk and the END rule are the same as rsx_fp_texture_gamma_units (0 when no END is reached). */
+u32 rsx_fp_texture_gamma_candidates(const u8* ucode, u32 max_bytes)
+{
+    if (!ucode) return 0;
+    u32 units = 0;
+    for (u32 off = 0; off + 16 <= max_bytes;) {
+        const u32 w0 = rsx_fp_read_word(ucode + off);
+        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        const u32 op = (w0 >> 24) & 63u, unit = (w0 >> FP_TEX_UNIT_SHIFT) & 15u;
+        if (!(w2 & FP_BRANCH) && !(w0 & (1u << 21)) &&
+            (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL ||
+             op == OP_TXD || op == OP_TEXBEM || op == OP_TXPBEM))
+            units |= 1u << unit;
+        off += 16;
+        if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
+        if (w0 & FP_END) return units;
+    }
+    return 0;
+}

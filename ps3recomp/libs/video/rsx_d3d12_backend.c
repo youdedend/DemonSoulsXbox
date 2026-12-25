@@ -27,7 +27,8 @@
 #include "rsx_res_scale.h"
 #include "rsx_zpass_ring.h"   /* ZPASS occlusion bookkeeping (DES_OCCLUSION) */
 #include "rsx_vc_slab.h"      /* VCACHE slab decisions (Round 26) */
-#include "rsx_post.h"        /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR: shaders, parsers, plan */
+#include "rsx_post.h"
+#include "rsx_samp_table.h"   /* Round 29B: batched 16-sampler tables (slot bookkeeping) */        /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR: shaders, parsers, plan */
 #include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
 #include "rsx_texpack.h"
@@ -409,6 +410,8 @@ typedef struct {
  * GPU still reads for the previous frame (the other bank). See srv_win_base(). */
 #define SRV_BANK_WINS (MAX_DRAWS + SRV_SPARE_WINS)
 #define SRV_HEAP_SIZE (DRAW_SRV_BASE + NBANK * SRV_BANK_WINS * 16)
+/* Round 29B: unique guest sampler states (the CPU descriptor array) and the sampler heap (128 x 16 entries). */
+#define RSX_SAMP_DESC_MAX 256
 /* Window currently bound in root table 1 (~0u = unknown: rebound next draw).
  * Reset wherever the heap or a root table is set outside the per-draw bind. */
 static u32 s_srv_bound_win = ~0u;
@@ -641,7 +644,8 @@ typedef struct {
      * describes descriptor i; 0 and 1 are the defaults for units with none). */
     ID3D12DescriptorHeap* samp_heap;
     u32                   samp_inc, samp_n;
-    u32                   samp_key[2048][4];
+    u32                   samp_key[RSX_SAMP_DESC_MAX][4];   /* Round 29B: 256 unique guest sampler states */
+    D3D12_SAMPLER_DESC    samp_descs[RSX_SAMP_DESC_MAX];    /* the CPU copies the table slots are written from */
 
     /* Render-to-texture: offscreen RT pool + their RTV heap. */
     OffRT                 off_rt[MAX_OFF_RTS];
@@ -2151,7 +2155,7 @@ static int init_d3d12(u32 width, u32 height)
             {
                 D3D12_DESCRIPTOR_HEAP_DESC sh = {0};
                 sh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-                sh.NumDescriptors = 2048;
+                sh.NumDescriptors = RSX_SAMP_TBL_SLOTS * RSX_SAMP_TBL_UNITS;   /* Round 29B: 128 x 16 = 2048 */
                 sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
                 hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(
                         s_d3d.device, &sh, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.samp_heap);
@@ -2252,7 +2256,10 @@ static int init_d3d12(u32 width, u32 height)
         srv_range.BaseShaderRegister = 0;
         srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER rp[19] = {0};
+        /* Round 29B: four root parameters. The 16 sampler bindings are one table (s0-s15) at root 3, written per
+         * draw from the slot table (rsx_samp_table.h). Root 2 is the FP texscale CBV on b1, the register the FP
+         * HLSL declares (rsx_fp_decompiler.c PSConstants). */
+        D3D12_ROOT_PARAMETER rp[4] = {0};
         rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b0 = vp_c bank */
         rp[0].Descriptor.ShaderRegister = 0;
         rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
@@ -2263,27 +2270,18 @@ static int init_d3d12(u32 width, u32 height)
         rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b1 = FP texscale */
         rp[2].Descriptor.ShaderRegister = 1;
         rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-        /* s0-s3: one sampler table per unit, filled per draw from the guest's
-         * TEXTURE_ADDRESS/FILTER/CONTROL0 (vp_sampler). These were four static
-         * samplers -- s0 point/clamp for the dbgfont atlas, s1-s3 linear/wrap --
-         * so every unit-0 texture was point-sampled and clamped whatever the
-         * title asked for: God of War HD's soldiers wrap their texture atlas
-         * (v up to ~2) and drew transparent-black from its clamped bottom row.
-         * Units without guest state keep those two defaults. */
-        D3D12_DESCRIPTOR_RANGE samp_range[16] = {0};
-        for (int _s = 0; _s < 16; _s++) {
-            samp_range[_s].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-            samp_range[_s].NumDescriptors = 1;
-            samp_range[_s].BaseShaderRegister = (UINT)_s;
-            rp[3 + _s].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            rp[3 + _s].DescriptorTable.NumDescriptorRanges = 1;
-            rp[3 + _s].DescriptorTable.pDescriptorRanges = &samp_range[_s];
-            rp[3 + _s].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        }
+        D3D12_DESCRIPTOR_RANGE samp_range = {0};               /* s0-s15: one 16-wide table */
+        samp_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        samp_range.NumDescriptors = RSX_SAMP_TBL_UNITS;
+        samp_range.BaseShaderRegister = 0;
+        samp_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        rp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[3].DescriptorTable.NumDescriptorRanges = 1;
+        rp[3].DescriptorTable.pDescriptorRanges = &samp_range;
+        rp[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC rd = {0};
-        rd.NumParameters = 19; rd.pParameters = rp;
+        rd.NumParameters = 4; rd.pParameters = rp;
         rd.NumStaticSamplers = 0; rd.pStaticSamplers = NULL;
         rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
@@ -2664,7 +2662,7 @@ static void cap_write_bmp(const char* path, const void* mapped, u32 w, u32 h,
  * not see. DL_STATE_DEDUP=0 disables the skips (raw calls every draw). */
 static ID3D12PipelineState* s_dl_pso;  static int s_dl_pso_ok;
 static u32 s_dl_stencil;               static int s_dl_stencil_ok;
-static D3D12_GPU_VIRTUAL_ADDRESS s_dl_cb[3]; static int s_dl_cb_ok[3];
+static D3D12_GPU_VIRTUAL_ADDRESS s_dl_cb[4]; static int s_dl_cb_ok[4];
 static int dl_dedup_on(void)
 {
     static int on = -1;
@@ -2672,11 +2670,29 @@ static int dl_dedup_on(void)
     return on;
 }
 static D3D12_VIEWPORT s_dl_vp; static D3D12_RECT s_dl_sc; static int s_dl_vp_ok;
+/* Round 29B: the sampler table slots (rsx_samp_table.h). Slot s is entries [s*16, s*16+16) of the sampler heap. */
+static rsx_samp_tbl s_samp_tbl;
+/* Round 29B: [EXEC-DEDUP] counters, printed every 5 s by dedup_stats_tick(). */
+static struct { u64 cb_sets, cb_skips, tbl_binds, tbl_skips, tbl_writes, draws; } s_dd;
+static double s_dd_t0 = 0.0;
+static void dedup_stats_tick(void)
+{
+    const double now = perf_now();
+    if (s_dd_t0 == 0.0) { s_dd_t0 = now; return; }
+    if (now - s_dd_t0 < 5.0) return;
+    fprintf(stderr, "[EXEC-DEDUP] draws=%llu cb_sets=%llu cb_skips=%llu tbl_binds=%llu tbl_skips=%llu tbl_writes=%llu full=%u\n",
+            (unsigned long long)s_dd.draws, (unsigned long long)s_dd.cb_sets, (unsigned long long)s_dd.cb_skips,
+            (unsigned long long)s_dd.tbl_binds, (unsigned long long)s_dd.tbl_skips,
+            (unsigned long long)s_dd.tbl_writes, (unsigned)s_samp_tbl.full);
+    memset(&s_dd, 0, sizeof s_dd);
+    s_dd_t0 = now;
+}
+/* Round 29B: the CBV cache covers roots 0..3 (dl_set_cb). The root-3 sampler table is tracked per execute. */
 static void dl_reset(void)
 {
     s_dl_pso = NULL; s_dl_pso_ok = 0;
     s_dl_stencil_ok = 0;
-    s_dl_cb_ok[0] = s_dl_cb_ok[1] = s_dl_cb_ok[2] = 0;
+    s_dl_cb_ok[0] = s_dl_cb_ok[1] = s_dl_cb_ok[2] = s_dl_cb_ok[3] = 0;
     s_dl_vp_ok = 0;
 }
 /* Task 2b: RSSetViewports + RSSetScissorRects, skipped when both equal the
@@ -2703,11 +2719,14 @@ static void dl_set_stencil(u32 ref)
     s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, ref);
     s_dl_stencil = ref; s_dl_stencil_ok = 1;
 }
+/* Round 29B: a root CBV bind changes no PSO, stencil or viewport state, so it no longer clears the others
+ * (the old dl_reset() here dropped the per-root cache on every call). The cache entry is skipped when the address
+ * is already bound. dl_reset() still clears it, and so does every raw root-signature or heap change. */
 static void dl_set_cb(UINT root, D3D12_GPU_VIRTUAL_ADDRESS addr)
 {
-    if (dl_dedup_on() && s_dl_cb_ok[root] && s_dl_cb[root] == addr) return;
-    dl_reset();
+    if (dl_dedup_on() && s_dl_cb_ok[root] && s_dl_cb[root] == addr) { s_dd.cb_skips++; return; }
     s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, root, addr);
+    s_dd.cb_sets++;
     s_dl_cb[root] = addr; s_dl_cb_ok[root] = 1;
 }
 
@@ -3467,27 +3486,34 @@ static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
     s->MaxLOD = D3D12_FLOAT32_MAX;
 }
 
-static void vp_sampler_write(u32 i, const D3D12_SAMPLER_DESC* s)
+/* Round 29B: write one slot (16 heap entries) from the CPU sampler array. Entry u gets samp_descs[sid[u]]. */
+static void samp_slot_write(u32 slot, const uint16_t sid[RSX_SAMP_TBL_UNITS])
 {
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     s_d3d.samp_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &h);
-    h.ptr += (SIZE_T)i * s_d3d.samp_inc;
-    s_d3d.device->lpVtbl->CreateSampler(s_d3d.device, s, h);
+    for (u32 u = 0; u < RSX_SAMP_TBL_UNITS; u++) {
+        D3D12_CPU_DESCRIPTOR_HANDLE e = h;
+        e.ptr += (SIZE_T)(slot * RSX_SAMP_TBL_UNITS + u) * s_d3d.samp_inc;
+        s_d3d.device->lpVtbl->CreateSampler(s_d3d.device, &s_d3d.samp_descs[sid[u]], e);
+    }
 }
 
-/* Descriptors 0 and 1: what the four static samplers were, for units the
- * guest gave no state (s0 point/clamp for the dbgfont atlas, else linear/wrap). */
+/* Descriptors 0 and 1 of the CPU array: what the four static samplers were, for units the
+ * guest gave no state (s0 point/clamp for the dbgfont atlas, else linear/wrap). Slot 0 of the table is
+ * the default table, so it is written here too. */
 static void vp_sampler_defaults(void)
 {
     D3D12_SAMPLER_DESC s = {0};
     s.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
     s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     s.MaxAnisotropy = 1; s.MaxLOD = D3D12_FLOAT32_MAX;
-    vp_sampler_write(0, &s);
+    s_d3d.samp_descs[0] = s;
     s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    vp_sampler_write(1, &s);
+    s_d3d.samp_descs[1] = s;
     s_d3d.samp_n = 2;
+    rsx_samp_tbl_init(&s_samp_tbl);
+    samp_slot_write(0, s_samp_tbl.slot[0].sid);
 }
 
 /* The descriptor index for a draw's unit: one per distinct guest state, made
@@ -3505,12 +3531,10 @@ static int vp_sampler(const D3D12DrawRecord* dr, int u)
                        dr->tex[u].ctrl0 & 0x70u, dr->tex[u].border };
     for (u32 i = 2; i < s_d3d.samp_n; i++)
         if (!memcmp(s_d3d.samp_key[i], k, sizeof k)) return (int)i;
-    if (s_d3d.samp_n >= 2048) { s_hud_samp_full++; return u == 0 ? 0 : 1; }
+    if (s_d3d.samp_n >= RSX_SAMP_DESC_MAX) { s_hud_samp_full++; return u == 0 ? 0 : 1; }
     const u32 i = s_d3d.samp_n++;
     memcpy(s_d3d.samp_key[i], k, sizeof k);
-    D3D12_SAMPLER_DESC s;
-    rsx_sampler_desc(k, &s);
-    vp_sampler_write(i, &s);
+    rsx_sampler_desc(k, &s_d3d.samp_descs[i]);
     return (int)i;
 }
 
@@ -3874,17 +3898,23 @@ static unsigned vpfi_bucket(u32 h)
 }
 /* Persistent FP code-hash memo entry (see vp_get_fp_pso). */
 #define FP_HM_N 1024u
-typedef struct { u32 off, size, hash; u8* code; } FpHashMemo;
-static void fp_hm_store(FpHashMemo* e, u32 off, const u8* src, u32 psz, u32 hash)
+/* Round 29B: what the slow path needs from a guest program, all derived from one walk of its code. The memo
+ * keeps the instruction blocks the hash reads (rsx_fp_instr_copy), not the whole span: inline constants change
+ * every frame and are not in the snapshot, so a memo hit survives them. */
+typedef struct { u32 hash, tex_units, gamma_cand; } FpProgAux;
+typedef struct { u32 off, nb, hash, tex_units, gamma_cand; u8* code; } FpHashMemo;   /* nb = 0: empty */
+static u8 s_fp_snap_scratch[D3D12_FP_MAX_BYTES];
+static void fp_hm_store(FpHashMemo* e, u32 off, const FpProgAux* a, u32 nb)
 {
-    if (psz == 0) { e->size = 0; return; }       /* no end word: not memoised */
-    if (e->size != psz || !e->code) {
-        u8* nc = (u8*)realloc(e->code, psz);
-        if (!nc) { e->size = 0; return; }
+    if (nb == 0 || nb == RSX_FP_INSTR_OVERFLOW) { e->nb = 0; return; }   /* not memoised */
+    if (e->nb != nb || !e->code) {
+        u8* nc = (u8*)realloc(e->code, (size_t)nb * 16u);
+        if (!nc) { e->nb = 0; return; }
         e->code = nc;
     }
-    memcpy(e->code, src, psz);
-    e->off = off; e->size = psz; e->hash = hash;
+    memcpy(e->code, s_fp_snap_scratch, (size_t)nb * 16u);
+    e->off = off; e->nb = nb; e->hash = a->hash;
+    e->tex_units = a->tex_units; e->gamma_cand = a->gamma_cand;
 }
 
 /* LRU touch from a shared-lock reader: an interlocked store, so readers may run together. */
@@ -4027,6 +4057,51 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
      * gamma matter (rsx_fp_texture_gamma_units, EXP_TEX override included).
      * All-zero => gamma_key 0 and the byte-identical legacy entry below, so
      * gamma-free programs keep their exact HLSL and cache behaviour. */
+    /* Round 29B: the program's hash, sampled-unit mask and gamma candidates, from one walk per program. A memo
+     * hit is proven by rsx_fp_instr_equal, which compares only the instruction blocks the hash reads, so the
+     * per-frame inline-constant rewrites do not defeat it. Content hash: inline constants are patched in place
+     * per frame, so identity is the BYTES that the hash reads, not the address. */
+    FpProgAux pa;
+    {
+        static int consts_inline = -1;
+        if (consts_inline < 0) { const char* e = getenv("FP_CONSTBUF");
+                                 consts_inline = (e && e[0] == '0') ? 1 : 0; }
+        /* [PERF] "KB hashed" counts bytes that actually go through a hash, not memo hits. */
+        if (consts_inline) {
+            u32 usz = rsx_fp_program_size(vm_base + off, D3D12_FP_MAX_BYTES);
+            if (usz == 0) usz = 64;
+            s_perf_pso_hashbytes += (int)usz;
+            pa.hash = 2166136261u;
+            const u8* up = vm_base + off;
+            for (u32 i = 0; i < usz; i++) { pa.hash ^= up[i]; pa.hash *= 16777619u; }
+            pa.tex_units = rsx_fp_texture_units(vm_base + off, D3D12_FP_MAX_BYTES);
+            pa.gamma_cand = rsx_fp_texture_gamma_candidates(vm_base + off, D3D12_FP_MAX_BYTES);
+        } else {
+            /* Persistent memo, direct-mapped by guest offset (FP_HM_N entries). FP_HASHMEMO=0 disables it. */
+            static FpHashMemo fhm[FP_HM_N];
+            static int hm_on = -1;
+            if (hm_on < 0) { const char* e = getenv("FP_HASHMEMO"); hm_on = (e && e[0] == '0') ? 0 : 1; }
+            const u32 hs = ((off >> 4) ^ (off >> 16)) & (FP_HM_N - 1u);
+            FpHashMemo* me = &fhm[hs];
+            if (hm_on && me->code && me->off == off && me->nb &&
+                rsx_fp_instr_equal(vm_base + off, D3D12_FP_MAX_BYTES, me->code, me->nb)) {
+                pa.hash = me->hash; pa.tex_units = me->tex_units; pa.gamma_cand = me->gamma_cand;
+            } else {
+                u32 psz = 0;
+                pa.hash = rsx_fp_code_hash_sized(vm_base + off, D3D12_FP_MAX_BYTES, &psz);
+                pa.tex_units = rsx_fp_texture_units(vm_base + off, D3D12_FP_MAX_BYTES);
+                pa.gamma_cand = rsx_fp_texture_gamma_candidates(vm_base + off, D3D12_FP_MAX_BYTES);
+                s_perf_pso_hashbytes += (int)(psz ? psz : 64u);   /* bytes actually hashed */
+                if (hm_on) {
+                    const u32 nb = rsx_fp_instr_copy(vm_base + off, D3D12_FP_MAX_BYTES,
+                                                     s_fp_snap_scratch, D3D12_FP_MAX_BYTES / 16u);
+                    fp_hm_store(me, off, &pa, nb);
+                }
+            }
+        }
+    }
+    const u32 uhash = pa.hash;
+
     u8 gamma_masks[16] = {0};
     u32 gamma_key = 0;
     if (dr) {
@@ -4034,7 +4109,11 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
             if (dr->tex[gu].set)
                 gamma_masks[gu] = rsx_texture_gamma_mask(dr->tex[gu].fmt,
                     dr->tex[gu].ctrl1, dr->tex[gu].filter, dr->tex[gu].addr);
-        const u32 fetched = rsx_fp_texture_gamma_units(vm_base + off, D3D12_FP_MAX_BYTES, gamma_masks);
+        /* Round 29B: rsx_fp_texture_gamma_units(masks) == candidates & nonzero(masks) (test_fp_hash_fold). The walk is
+         * cached with the program; a draw with no gamma mask skips it entirely. */
+        u32 nzbits = 0;
+        for (u32 gu = 0; gu < 16; gu++) if (gamma_masks[gu]) nzbits |= 1u << gu;
+        const u32 fetched = nzbits ? (pa.gamma_cand & nzbits) : 0u;
         for (u32 gu = 0; gu < 16; gu++) {
             if (!(fetched & (1u << gu))) gamma_masks[gu] = 0;
             gamma_key = gamma_key * 31u + gamma_masks[gu];
@@ -4055,7 +4134,7 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
     u32 shadow_mask = 0;
     memset(shadow, 0, sizeof(shadow));
     if (dr) {
-        const u32 sactive = rsx_fp_texture_units(vm_base + off, D3D12_FP_MAX_BYTES);
+        const u32 sactive = pa.tex_units;   /* Round 29B: cached with the program */
         for (u32 su = 0; su < 16; su++) {
             if (!(sactive & (1u << su)) || !dr->tex[su].set) continue;
             rsx_fp_shadow_desc_from_texture(&shadow[su], dr->tex[su].fmt, dr->tex[su].dim,
@@ -4078,51 +4157,6 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
      * draws that never asked for an offset. */
     const u64 po_key = (dr && (dr->po_factor | dr->po_bias))
                      ? (((u64)dr->po_factor << 32) | (u64)dr->po_bias) : 0u;
-
-    /* Content hash: inline constants are patched in place per frame (wave's
-     * stamp), so identity is the BYTES, not the address. */
-    /* Hash the CODE, not the constants: with fp_k[] hoisted into the per-draw
-     * constant buffer the compiled shader is invariant under constant changes,
-     * so hashing them made the pipeline key move every draw. */
-    u32 uhash;
-    {
-        static int consts_inline = -1;
-        if (consts_inline < 0) { const char* e = getenv("FP_CONSTBUF");
-                                 consts_inline = (e && e[0] == '0') ? 1 : 0; }
-        /* [PERF] "KB hashed" counts bytes that actually go through a hash. It
-         * used to be added before the memo check, so every memo HIT counted its
-         * full program again -- the 110 MB reading was requested bytes. */
-        if (consts_inline) {
-            u32 usz = rsx_fp_program_size(vm_base + off, D3D12_FP_MAX_BYTES);
-            if (usz == 0) usz = 64;
-            s_perf_pso_hashbytes += (int)usz;
-            uhash = 2166136261u;
-            const u8* up = vm_base + off;
-            for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
-        } else {
-            /* Persistent memo of the code hash, direct-mapped by guest offset (1024 entries,
-             * each with a private copy of the program's bytes). An entry is reused only while
-             * the guest bytes it hashed are byte-for-byte the same (memcmp against the copy), so
-             * a program rewritten in place (ring uploads) is never matched to its old hash. The
-             * span is the same one rsx_fp_program_size walks: equal bytes give an equal span.
-             * On a miss the hash and the span come from one walk (rsx_fp_code_hash_sized).
-             * FP_HASHMEMO=0 restores the per-draw hash. */
-            static FpHashMemo fhm[FP_HM_N];
-            static int hm_on = -1;
-            if (hm_on < 0) { const char* e = getenv("FP_HASHMEMO"); hm_on = (e && e[0] == '0') ? 0 : 1; }
-            const u32 hs = ((off >> 4) ^ (off >> 16)) & (FP_HM_N - 1u);
-            FpHashMemo* me = &fhm[hs];
-            if (hm_on && me->code && me->off == off && me->size &&
-                memcmp(vm_base + off, me->code, me->size) == 0) {
-                uhash = me->hash;
-            } else {
-                u32 psz = 0;
-                uhash = rsx_fp_code_hash_sized(vm_base + off, D3D12_FP_MAX_BYTES, &psz);
-                s_perf_pso_hashbytes += (int)(psz ? psz : 64u);   /* bytes actually hashed */
-                if (hm_on) fp_hm_store(me, off, vm_base + off, psz, uhash);
-            }
-        }
-    }
 
     s_perf_pso_calls++;
     /* Keyed on the code, not on where it lives. The compiled shader reads its
@@ -8897,8 +8931,7 @@ prep_reuse_done:
             s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh);
             s_srv_bound_win = ~0u;
             s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
-            int samp_bound[16] = { -1, -1, -1, -1, -1, -1, -1, -1,
-                                   -1, -1, -1, -1, -1, -1, -1, -1 };
+            int samp_tbl_bound = -1;   /* Round 29B: slot bound at root 3 (reset with every root-signature bind) */
             D3D12_VERTEX_BUFFER_VIEW vbv;
             vbv.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
                                + (u64)BK->vp_parity * VP_BANK_BYTES;
@@ -8938,9 +8971,11 @@ prep_reuse_done:
             D3D12_GPU_DESCRIPTOR_HANDLE samp_gh = {0};
             if (s_d3d.samp_heap)
                 s_d3d.samp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &samp_gh);
+            dedup_stats_tick();
             for (u32 d = 0; d < BK->draw_count && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &BK->draws[d];
                 if (!dr->is_vp) continue;
+                s_dd.draws++;
                 for (int _u = 0; dr->tex_ds_mask && _u < 16; _u++) {   /* Task 3.3: O(1) when no unit reads a DS */
                     if (!(dr->tex_ds_mask & (1u << _u))) continue;
                     const int ds = dr->tex_ds[_u];
@@ -8951,7 +8986,7 @@ prep_reuse_done:
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
                     { ID3D12DescriptorHeap* hp2[] = { s_d3d.srv_heap, s_d3d.samp_heap };
                       s_srv_bound_win = ~0u; s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
-                    for (int _s = 0; _s < 16; _s++) samp_bound[_s] = -1;
+                    samp_tbl_bound = -1;
                     force_rebind = 1;
                 }
                 /* TEX_DEPTH=1: setup bound off_ds's R24_UNORM_X8 SRV for
@@ -9277,16 +9312,27 @@ prep_reuse_done:
                     s_srv_bound_win = s_srv_win_of[d];
                 }
                 if (s_d3d.samp_heap) {
-                    for (int _u = 0; _u < 16; _u++) {
-                        /* An unset unit is vp_sampler's default (0 for unit 0,
-                         * else 1) -- the same value, without the table walk. */
-                        const int si = (dr->tex_set_mask & (1u << _u))
-                                           ? vp_sampler(dr, _u) : (_u == 0 ? 0 : 1);
-                        if (si == samp_bound[_u]) continue;
-                        samp_bound[_u] = si;
+                    /* Round 29B: the draw's 16 units are one table at root 3. Unset units take the default
+                     * sampler id (rsx_samp_default_sid), so the slot is the default table when no unit is set. */
+                    uint16_t sid_in[RSX_SAMP_TBL_UNITS];
+                    for (int _u = 0; _u < 16; _u++)
+                        sid_in[_u] = (dr->tex_set_mask & (1u << _u)) ? (uint16_t)vp_sampler(dr, _u)
+                                                                     : rsx_samp_default_sid((unsigned)_u);
+                    int need_w = 0;
+                    const unsigned st = rsx_samp_tbl_pick(&s_samp_tbl, dr->tex_set_mask, sid_in,
+                                                          (uint64_t)s_rt_seq, NBANK, &need_w);
+                    if (need_w) {
+                        samp_slot_write(st, s_samp_tbl.slot[st].sid);
+                        s_dd.tbl_writes++;
+                    }
+                    if ((int)st != samp_tbl_bound) {
                         D3D12_GPU_DESCRIPTOR_HANDLE sh = samp_gh;
-                        sh.ptr += (u64)si * s_d3d.samp_inc;
-                        s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 3 + _u, sh);
+                        sh.ptr += (u64)st * RSX_SAMP_TBL_UNITS * s_d3d.samp_inc;
+                        s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 3, sh);
+                        samp_tbl_bound = (int)st;
+                        s_dd.tbl_binds++;
+                    } else {
+                        s_dd.tbl_skips++;
                     }
                 }
                 /* Per-draw constants: this draw's vp_cb + FP texscale slots. */
