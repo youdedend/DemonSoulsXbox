@@ -116,11 +116,15 @@ static ID3D12Resource* vc_vb_arena;
 static ID3D12Resource* vc_ib_arena;
 static void* vc_vb_arena_mapped;
 static void* vc_ib_arena_mapped;
-#define VC_SLABS 16u
+#define VC_SLABS 32u   /* Round 27: 32 slabs (8 MiB VB + 512 KiB IB each at the 256 MiB default) */
 static u32 vc_vb_cap, vc_ib_cap;               /* whole arena, in VP verts and indices */
 static u32 vc_slab_vb_cap, vc_slab_ib_cap;     /* per slab: VP verts and indices */
 static u32 s_vc_wraps;                         /* slab recycles (name kept for the [VCACHE] line) */
 static volatile LONG64 s_vc_slab_waits;        /* recycles that had to wait on the GPU */
+static int vc_slab_full_pending;               /* a reserve found no slab free this frame (Round 27) */
+static u32 vc_slab_cur, vc_slab_vb_used, vc_slab_ib_used;
+static u64 vc_slab_seq[VC_SLABS];              /* job seq that last used the slab; 0 = never */
+static int vc_slab_advance(void);
 static void vc_touch_slab(u32 vb_off);       /* stamps the slab of an arena offset */
 static u32 s_arena_draw, s_arena_vb, s_arena_ib;   /* set by an upload on a hit */
 #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
@@ -9922,6 +9926,13 @@ static void rt_submit(int present, int mark)
     s_prod_bk->present_this_frame = present;
     s_rt_seq = seq;
     rp_submit(&s_rp, seq);
+    /* Round 27: frame boundary. s_rt_seq is now seq, so vc_cur_job() is the new frame, which
+     * has touched no slab. Advance here when the last frame ran out of slabs, or when the
+     * current slab is 15/16 full, so the new frame starts on the least recently used slab. */
+    if (vc_slab_full_pending || (vc_slab_vb_cap && vc_slab_vb_used > (vc_slab_vb_cap * 15u) / 16u)) {
+        vc_slab_full_pending = 0;
+        (void)vc_slab_advance();
+    }
     rt_sync_flow();
     /* Recording now goes to the other bank. Its previous job (seq-1) is complete on the CPU,
      * but the GPU may still read it: wait for that job's GPU fence before any write. */
@@ -11217,8 +11228,6 @@ static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
  * the entries inside it are evicted. Nothing else is drained or cleared. A slab that the frame
  * being recorded already uses is never recycled: the store is refused instead, so the producer
  * can never wait on itself. */
-static u32 vc_slab_cur, vc_slab_vb_used, vc_slab_ib_used;
-static u64 vc_slab_seq[VC_SLABS];              /* job seq that last used the slab; 0 = never */
 
 /* The job being recorded: the producer's next seq (rt_submit increments s_rt_seq). */
 static inline u64 vc_cur_job(void) { return s_rt_seq + 1u; }
@@ -11271,7 +11280,7 @@ static int vc_arena_reserve(u32 nv, u32 ni, u32* vb_off, u32* ib_off)
     if (!vc_vb_arena_mapped || !vc_ib_arena_mapped || !vc_slab_vb_cap) return 0;
     if (!vc_slab_fits(nv, ni, vc_slab_vb_cap, vc_slab_ib_cap, vc_slab_vb_used, vc_slab_ib_used)) {
         if (nv > vc_slab_vb_cap || ni > vc_slab_ib_cap) return 0;   /* never fits a slab */
-        if (!vc_slab_advance()) return 0;
+        if (!vc_slab_advance()) { vc_slab_full_pending = 1; return 0; }   /* every slab read this frame */
     }
     *vb_off = vc_slab_cur * vc_slab_vb_cap + vc_slab_vb_used;
     *ib_off = vc_slab_cur * vc_slab_ib_cap + vc_slab_ib_used;

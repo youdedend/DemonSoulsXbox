@@ -26,14 +26,86 @@ static void test_next_slab(void)
     /* Wraps 15 -> 0. */
     CHECK(vc_slab_next(seq, N, 15, 5, &wait) == 0);
 
-    /* Last used by an older job: the caller must wait for exactly that job. */
+    /* LRU: a never-used slab (seq 0) beats slab 1, which an older job used. No wait. */
     seq[1] = 3;
-    CHECK(vc_slab_next(seq, N, 0, 5, &wait) == 1);
-    CHECK(wait == 3);
+    CHECK(vc_slab_next(seq, N, 0, 5, &wait) == 2);
+    CHECK(wait == 0);
 
-    /* Used by the frame being recorded: refused, whatever the age of the others. */
-    seq[1] = 5;
+    /* Every other slab is stamped with the frame being recorded: refused. */
+    for (uint32_t s = 1; s < N; s++) seq[s] = 5;
     CHECK(vc_slab_next(seq, N, 0, 5, &wait) == -1);
+    /* Only one older slab left: it is taken and the caller waits for that job. */
+    seq[6] = 3;
+    CHECK(vc_slab_next(seq, N, 0, 5, &wait) == 6);
+    CHECK(wait == 3);
+}
+
+/* Round 27 regression: the device wedge (wraps=15, stored=0, rej_mem=3038). The slab after
+ * cur was stamped with the frame being recorded, and the old code returned -1 at once. Every
+ * other slab was free, so the arena must still recycle. */
+static void test_wedge_regression(void)
+{
+    uint64_t seq[N];
+    uint64_t wait = 99;
+    uint32_t s;
+    memset(seq, 0, sizeof seq);
+    seq[1] = 9;                              /* (cur+1) stamped with the current job */
+    for (s = 2; s < N; s++) seq[s] = 2 + s; /* the rest: older jobs */
+    seq[0] = 9;                              /* cur itself */
+    {
+        const int nxt = vc_slab_next(seq, N, 0, 9, &wait);
+        CHECK(nxt != -1);                    /* old code: -1 here */
+        CHECK(nxt != 0 && nxt != 1);         /* never cur, never the current-job slab */
+        CHECK(nxt == 2);                     /* smallest seq among the eligible slabs */
+        CHECK(wait == 4);
+    }
+    /* Every slab but cur is current-job: refusal is correct, the frame must wait for a
+     * frame boundary. */
+    for (s = 1; s < N; s++) seq[s] = 9;
+    CHECK(vc_slab_next(seq, N, 0, 9, &wait) == -1);
+}
+
+/* LRU, not ring order: the least recently used slab wins even when a nearer slab is newer. */
+static void test_lru_pick(void)
+{
+    uint64_t seq[N];
+    uint64_t wait = 0;
+    uint32_t s;
+    for (s = 0; s < N; s++) seq[s] = 100 + s;
+    seq[1] = 150;                            /* near but recent */
+    seq[7] = 101;                            /* far but oldest */
+    seq[12] = 103;
+    CHECK(vc_slab_next(seq, N, 0, 999, &wait) == 7);
+    CHECK(wait == 101);
+    /* Skipping current-job slabs does not hide an older eligible one. */
+    seq[7] = 999;
+    CHECK(vc_slab_next(seq, N, 0, 999, &wait) == 2);   /* oldest eligible: 100+2 = 102 */
+    CHECK(wait == 102);
+}
+
+/* 32-slab arena (Round 27 VC_SLABS): the same one-slab-per-frame steady state. */
+static void test_rotation32(void)
+{
+    enum { N32 = 32 };
+    uint64_t seq[N32];
+    uint32_t cur = 0;
+    int worst_gap = 1 << 30;
+    int nonneg = 1;
+    uint64_t job;
+    memset(seq, 0, sizeof seq);
+    for (job = 1; job <= 300; job++) {
+        uint64_t wait = 0;
+        const int nxt = vc_slab_next(seq, N32, cur, job, &wait);
+        if (nxt < 0) { nonneg = 0; break; }
+        if (wait) {
+            int gap = (int)(job - wait);
+            if (gap < worst_gap) worst_gap = gap;
+        }
+        cur = (uint32_t)nxt;
+        seq[cur] = job;
+    }
+    CHECK(nonneg);
+    CHECK(worst_gap == (int)N32);
 }
 
 static void test_fits(void)
@@ -88,6 +160,9 @@ int main(void)
     test_fits();
     test_owns();
     test_rotation();
+    test_wedge_regression();
+    test_lru_pick();
+    test_rotation32();
     if (failures) { printf("test_vc_slab: %d of %d checks FAILED\n", failures, checks); return 1; }
     printf("test_vc_slab: %d checks OK\n", checks);
     return 0;

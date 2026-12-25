@@ -226,10 +226,8 @@ elseif(PORT_ENABLE_SPU)
         #   header   -- a synth2 key within the first 64 lines of the TU or its
         #               sibling spu_recomp.h
         # Keys: image id 336828688 (0x14139910), fp 0x7185893D626B4EFE.
-        # Second synth2 image (spu-job img526173636): image id 526173636 (0x1F5CC5C4) and fp
-        # 0x1F5CD1C4. Both spellings of the id (decimal and hex) are listed, as for the first one.
-        set(SYNTH2_DIR_RE "^(0010|0011|7185893d626b4efe|7185893d|14139910|336828688|01828080|1f5cc5c4|1f5cd1c4|526173636)$")
-        set(SYNTH2_KEY_RE "(^|[^0-9a-f])(7185893d626b4efe|336828688|14139910|1f5cc5c4|1f5cd1c4|526173636)([^0-9a-f]|$)")
+        set(SYNTH2_DIR_RE "^(0010|0011|7185893d626b4efe|7185893d|14139910|336828688|01828080)$")
+        set(SYNTH2_KEY_RE "(^|[^0-9a-f])(7185893d626b4efe|336828688|14139910)([^0-9a-f]|$)")
         set(SYNTH2_SEL_TUS "")
         set(SYNTH2_MATCH_METHOD none)
         list(LENGTH SPU_LIFTED SPU_TOTAL_TUS)
@@ -573,13 +571,16 @@ if(SPU_SOURCES)
         list(LENGTH SYNTH2_SEL_TUS SYNTH2_FAST_TU)
     endif()
     message(STATUS "synth2_fast_float_tu=${SYNTH2_FAST_TU}")
-    # SYNTH2_MFMA: -mfma for the matched synth2 TUs only, with -ffp-contract=on, so a*b+c in
-    # those TUs is emitted as vfmadd (checked: -mfma with -ffp-contract=off emits zero vfmadd).
-    # The synth2 TUs are audio PCM, not Havok physics, so the contraction is accepted here and
-    # only here. Every other TU keeps its flags (Havok bit-exactness). AVX2 x86 builds only.
-    # Kill switch: -DDS_SYNTH2_MFMA=OFF. The COMPILE_OPTIONS below repeat the shared SPU options
-    # for these TUs, then add the FMA pair.
-    option(DS_SYNTH2_MFMA "-mfma with -ffp-contract=on for the matched synth2 TUs only" ON)
+    # SYNTH2_MFMA -- OFF. DO NOT ENABLE WITHOUT A DEVICE A/B.
+    # Post-mortem (Xbox Series S, build 796ae03): with image 526173636 matched and this option
+    # ON (-mfma -ffp-contract=on on the matched TUs), seven 5.0-5.7 s guest stalls hit
+    # cnd#0x29 while MOStreamingThread spun at 43-55%, and at block 26,588 (t=297 s) the synth2
+    # SPU thread halted for good (cpu=0.0%, recv frozen, push_full climbing, silent=100%).
+    # 526173636 is a persistent engine SPURS task, not synth2 audio; and contraction in the
+    # real synth2 TU (336828688) risks recursive IIR filter and reverb state divergence while
+    # saving no measurable CPU. The option stays so the kill switch and the
+    # synth2_mfma_tu=0 line exist; it is off by default and must stay off for shipping.
+    option(DS_SYNTH2_MFMA "-mfma with -ffp-contract=on for the matched synth2 TUs (OFF: see post-mortem)" OFF)
     set(SYNTH2_MFMA_TU 0)
     if(DS_SYNTH2_MFMA AND DS_AVX2 AND DS_SPU_X86 AND SYNTH2_SEL_TUS)
         set(_s2_opts ${DS_SPU_OPTS} ${DS_UWP_ISA_FLAGS})
