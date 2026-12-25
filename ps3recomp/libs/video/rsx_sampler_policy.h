@@ -54,4 +54,13 @@ static inline int rsx_sampler_quad2d_clamp(unsigned quad2d, unsigned dim, int cu
     return !rsx_sampler_min_has_mip((filter >> 16) & 7u);
 }
 
+/* 2D screen-space draw, as seen by the sampler: an explicit quad (RSX_PRIM_QUADS), or a small
+ * draw (at most 6 vertices: a 4-vertex strip quad or a 6-vertex tri pair) to the backbuffer
+ * (rt_off 0) with no depth test (zs_key bit 0 clear). Logos and title HUD come through as those
+ * shapes as well as quads. Depth-tested geometry and bigger draws never match. */
+static inline unsigned rsx_sprite2d_draw(unsigned quad2d, unsigned rt_off, unsigned vertex_count,
+                                         unsigned long long zs_key)
+{
+    return quad2d || (rt_off == 0u && vertex_count <= 6u && !(zs_key & 1ull));
+}
 #endif

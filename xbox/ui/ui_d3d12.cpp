@@ -837,13 +837,13 @@ std::string CompactPath(std::string path, size_t cap = 46) {
     return path.substr(0, cap / 2 - 2) + "..." + path.substr(path.size() - cap / 2);
 }
 
-/* Game settings holds eleven rows (row 11 is DES_MODMENU). They all stay in the left column (rows 9 and up on
- * Options go to the right, where the focused-setting note is), so this page uses a tighter pitch: 57 px apart,
- * 52 px tall. Row 10 (index 10) ends at y 908, inside the 940 px panel, and every row ends at x 924, short of the
+/* Game settings holds twelve rows (row 12 is DES_AA). They all stay in the left column (rows 9 and up on
+ * Options go to the right, where the focused-setting note is), so this page uses a tighter pitch: 54 px apart,
+ * 48 px tall. Row 11 (index 11) ends at y 928, inside the 940 px panel, and every row ends at x 924, short of the
  * right column's note box (x 960 and up). */
 Rect DesRowRect(int index) {
-    const float top = 286.0f + (float)index * 57.0f;
-    return { 112.0f, top, 924.0f, top + 52.0f };
+    const float top = 286.0f + (float)index * 54.0f;
+    return { 112.0f, top, 924.0f, top + 48.0f };
 }
 
 /* Options > Game settings: the des.ini page. Same panels and row geometry as
@@ -870,11 +870,11 @@ void DrawGameSettingsPage(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens c
             FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
             Outline(I, rc, 7.0f, th.focusRing, 2.0f);
         }
-        Text(I, rows[(size_t)i].label, rc.l + 22.0f, rc.t + 7.0f, 340.0f, 42.0f, 24.0f,
+        Text(I, rows[(size_t)i].label, rc.l + 22.0f, rc.t + 4.0f, 340.0f, 40.0f, 24.0f,
              i == m.settingsFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
              th.textPrimary);
         const std::string value = CompactPath(rows[(size_t)i].value, 52);
-        Text(I, value, rc.l + 368.0f, rc.t + 8.0f, rc.r - rc.l - 390.0f, 42.0f, 23.0f,
+        Text(I, value, rc.l + 368.0f, rc.t + 5.0f, rc.r - rc.l - 390.0f, 40.0f, 23.0f,
              DWRITE_FONT_WEIGHT_SEMI_BOLD, i == m.settingsFocus() ? th.accent : th.textPrimary, false, true);
     }
 }

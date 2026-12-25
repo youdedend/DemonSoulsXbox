@@ -75,6 +75,9 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"DES_MODMENU", "In-Game Mod Menu", "0",
             "OFF by default. ON: SELECT + L3 in-game opens the mod menu (World Tendency, Teleport, Items, Spawn, Cheats). Applies at next launch.", true,
             {{"0", "OFF"}, {"1", "ON (SELECT + L3)"}}});
+        f.push_back({"DES_AA", "Anti-Aliasing", "off",
+            "FXAA smooths edges in one post pass on the game frame, before the HUD. OFF (the default) costs nothing. Applies at next launch.", true,
+            {{"off", "Off (Default)"}, {"fxaa", "FXAA"}}});
         return f;
     }();
     return fields;

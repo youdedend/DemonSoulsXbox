@@ -25,6 +25,7 @@
 #include "rsx_render_pipe.h"
 #include "rsx_res_scale.h"
 #include "rsx_zpass_ring.h"   /* ZPASS occlusion bookkeeping (DES_OCCLUSION) */
+#include "rsx_fxaa.h"        /* DES_AA=fxaa: shader text + parser */
 #include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
 #include "rsx_texpack.h"
@@ -631,6 +632,12 @@ typedef struct {
     ID3D12DescriptorHeap* ds_heap;              /* one DSV per OffDS              */
     ID3D12RootSignature*  dsconv_rs;            /* depth -> guest colour bytes    */
     ID3D12PipelineState*  dsconv_pso;
+    /* DES_AA=fxaa (rsx_fxaa.h): created on first use, all NULL/0 when off. */
+    ID3D12RootSignature*  fxaa_rs;
+    ID3D12PipelineState*  fxaa_pso;
+    ID3D12DescriptorHeap* fxaa_srv;             /* 1 shader-visible SRV: the copy */
+    ID3D12Resource*       fxaa_src;             /* swapchain-sized copy of the frame */
+    u32                   fxaa_w, fxaa_h;
     /* DRAW_ARRAYS batch merging (see d3d12_draw_arrays): the vertex index one
      * past the last batch, and whether the current BEGIN/END may still be
      * extended. */
@@ -3464,7 +3471,9 @@ static int vp_sampler(const D3D12DrawRecord* dr, int u)
 {
     if (!dr->tex[u].set) return u == 0 ? 0 : 1;
     u32 k0 = dr->tex[u].addr & 0x000F0F0Fu;
-    if (rsx_sampler_quad2d_clamp(dr->quad2d, dr->tex[u].dim, dr->tex[u].cube, dr->tex[u].mips,
+    /* 2D screen-space draw (see rsx_sprite2d_draw): quads, plus small backbuffer draws without a depth test. */
+    const unsigned spr2d = rsx_sprite2d_draw(dr->quad2d, dr->rt_off, dr->vertex_count, dr->zs_key);
+    if (rsx_sampler_quad2d_clamp(spr2d, dr->tex[u].dim, dr->tex[u].cube, dr->tex[u].mips,
                                  dr->tex[u].filter, d3d12_res_scale()))
         k0 |= RSX_SAMPLER_KEY_CLAMP2D;
     const u32 k[4] = { k0, dr->tex[u].filter & 0x07071FFFu,
@@ -6829,6 +6838,170 @@ static void ds_convert(int i, int rt)
     s_d3d.off_ds[i].conv_gen = s_d3d.off_ds[i].gen;
 }
 
+/* ---- DES_AA=fxaa (rsx_fxaa.h). One fullscreen pass after the guest frame and before the
+ * HUD: backbuffer -> copy -> FXAA shader -> backbuffer. Nothing here runs when DES_AA is off. */
+static int s_aa_fxaa = 0;   /* DES_AA=fxaa for this launch (rsx_d3d12_on_game_launch) */
+
+static void fxaa_release(void)
+{
+    if (s_d3d.fxaa_src) s_d3d.fxaa_src->lpVtbl->Release(s_d3d.fxaa_src);
+    if (s_d3d.fxaa_srv) s_d3d.fxaa_srv->lpVtbl->Release(s_d3d.fxaa_srv);
+    if (s_d3d.fxaa_pso) s_d3d.fxaa_pso->lpVtbl->Release(s_d3d.fxaa_pso);
+    if (s_d3d.fxaa_rs)  s_d3d.fxaa_rs->lpVtbl->Release(s_d3d.fxaa_rs);
+    s_d3d.fxaa_src = NULL; s_d3d.fxaa_srv = NULL; s_d3d.fxaa_pso = NULL; s_d3d.fxaa_rs = NULL;
+    s_d3d.fxaa_w = s_d3d.fxaa_h = 0;
+}
+
+/* Shader, root signature (one SRV table + static linear clamp sampler, no sampler heap) and
+ * PSO. Built once; a compile failure is logged and FXAA stays off for this process. */
+static int fxaa_init(void)
+{
+    if (s_d3d.fxaa_pso) return 1;
+    static int failed = 0;
+    if (failed) return 0;
+    failed = 1;
+    ID3DBlob *vb = NULL, *pb = NULL, *err = NULL, *sig = NULL;
+    if (FAILED(D3DCompile(RSX_FXAA_VS, sizeof RSX_FXAA_VS - 1, "fxaa_vs", NULL, NULL, "main", "vs_5_0", 0, 0, &vb, &err)) ||
+        FAILED(D3DCompile(RSX_FXAA_PS, sizeof RSX_FXAA_PS - 1, "fxaa_ps", NULL, NULL, "main", "ps_5_0", 0, 0, &pb, &err))) {
+        printf("[D3D12] FXAA shader: %s%c", err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?", 10);
+        goto out;
+    }
+    D3D12_DESCRIPTOR_RANGE rg = {0};
+    rg.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    rg.NumDescriptors = 1;
+    D3D12_ROOT_PARAMETER rp = {0};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp.DescriptorTable.NumDescriptorRanges = 1;
+    rp.DescriptorTable.pDescriptorRanges = &rg;
+    rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC ss = {0};
+    ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    ss.MaxLOD = D3D12_FLOAT32_MAX;
+    ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rd = {0};
+    rd.NumParameters = 1; rd.pParameters = &rp;
+    rd.NumStaticSamplers = 1; rd.pStaticSamplers = &ss;
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
+        FAILED(s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0, sig->lpVtbl->GetBufferPointer(sig),
+               sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&s_d3d.fxaa_rs)))
+        goto out;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+    hd.NumDescriptors = 1;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd, &IID_ID3D12DescriptorHeap,
+               (void**)&s_d3d.fxaa_srv)))
+        goto out;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+    pd.pRootSignature = s_d3d.fxaa_rs;
+    pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
+    pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
+    pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+    pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.SampleDesc.Count = 1;
+    if (FAILED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+            s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&s_d3d.fxaa_pso)))
+        goto out;
+    failed = 0;
+out:
+    if (vb) vb->lpVtbl->Release(vb);
+    if (pb) pb->lpVtbl->Release(pb);
+    if (sig) sig->lpVtbl->Release(sig);
+    if (err) err->lpVtbl->Release(err);
+    if (failed) fxaa_release();
+    return !failed;
+}
+
+/* The swapchain-sized copy and its SRV. Recreated when the swapchain size changes. */
+static int fxaa_ensure(u32 w, u32 h)
+{
+    if (!fxaa_init()) return 0;
+    if (s_d3d.fxaa_src && s_d3d.fxaa_w == w && s_d3d.fxaa_h == h) return 1;
+    if (s_d3d.fxaa_src) { s_d3d.fxaa_src->lpVtbl->Release(s_d3d.fxaa_src); s_d3d.fxaa_src = NULL; }
+    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {0};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+            s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
+            &IID_ID3D12Resource, (void**)&s_d3d.fxaa_src))) {
+        s_d3d.fxaa_src = NULL;
+        return 0;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
+    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE sh;
+    s_d3d.fxaa_srv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.fxaa_srv, &sh);
+    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.fxaa_src, &sv, sh);
+    s_d3d.fxaa_w = w; s_d3d.fxaa_h = h;
+    return 1;
+}
+
+/* Backbuffer (RENDER_TARGET) -> copy -> FXAA -> backbuffer (RENDER_TARGET). The HUD and the
+ * present barrier that follow expect RENDER_TARGET. */
+static void fxaa_pass(u32 fi)
+{
+    if (!s_aa_fxaa || !s_d3d.cmd_list || !s_d3d.render_targets[fi] || !s_d3d.rtv_heap) return;
+    if (!fxaa_ensure(s_d3d.width, s_d3d.height)) return;
+    ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+    ID3D12Resource* bb = s_d3d.render_targets[fi];
+    D3D12_RESOURCE_BARRIER b[2];
+    memset(b, 0, sizeof b);
+    for (int k = 0; k < 2; k++) {
+        b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[k].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    }
+    b[0].Transition.pResource = bb;
+    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b[1].Transition.pResource = s_d3d.fxaa_src;
+    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+    cl->lpVtbl->ResourceBarrier(cl, 2, b);
+    cl->lpVtbl->CopyResource(cl, s_d3d.fxaa_src, bb);
+    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    cl->lpVtbl->ResourceBarrier(cl, 2, b);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+    s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv);
+    rtv.ptr += (u64)fi * s_d3d.rtv_descriptor_size;
+    dl_reset();
+    cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+    D3D12_VIEWPORT vp = {0, 0, (float)s_d3d.width, (float)s_d3d.height, 0.0f, 1.0f};
+    D3D12_RECT sc = {0, 0, (LONG)s_d3d.width, (LONG)s_d3d.height};
+    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
+    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
+    cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.fxaa_rs);
+    cl->lpVtbl->SetPipelineState(cl, s_d3d.fxaa_pso);
+    ID3D12DescriptorHeap* hp[] = { s_d3d.fxaa_srv };
+    cl->lpVtbl->SetDescriptorHeaps(cl, 1, hp);
+    D3D12_GPU_DESCRIPTOR_HANDLE gh;
+    s_d3d.fxaa_srv->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.fxaa_srv, &gh);
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, gh);
+    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+    /* The heaps, root signature and viewport changed: the rest of this list rebinds. */
+    dl_reset();
+    s_dl_vp_ok = 0;
+    s_srv_bound_win = ~0u;
+}
+
 /* Set by the present entry point: 1 = this batch ends with a swapchain
  * Present, 0 = execute the recorded draws only. An OFFSCREEN-only batch (a
  * render-to-texture pass) must still run -- it is what fills the texture a
@@ -9197,6 +9370,9 @@ prep_reuse_done:
 skip_dump_consider: ;
     guest_fb_present(fi);
     composite_present(fi);
+    /* DES_AA=fxaa: anti-alias the composed frame before the HUD (text stays sharp). Only on a
+     * presenting batch; an offscreen-only batch is never AA'd. Nothing runs when DES_AA is off. */
+    if (s_aa_fxaa && BK->present_this_frame) fxaa_pass(fi);
     /* In-game performance HUD (rsx_hud.c): drawn here while the target is
      * still RENDER_TARGET, before the end-of-frame PRESENT barrier. HUD=0
      * disables it; default is on (user ask: "show performance on screen"). */
@@ -12728,6 +12904,13 @@ void rsx_d3d12_on_game_launch(void)
     des_aniso_refresh();   /* DES_ANISO: mipmapped samplers only (see rsx_sampler_desc) */
     s_res_scale_latched = 0;
     (void)d3d12_res_scale();
+    /* DES_AA (des.ini, read after the file loads): off by default; "fxaa" enables the post pass. */
+    { static int s_aa_logged = 0;
+      s_aa_fxaa = rsx_fxaa_parse(getenv("DES_AA"));
+      if (!s_aa_logged) {
+          s_aa_logged = 1;
+          printf("[D3D12] anti-aliasing: %s\n", s_aa_fxaa ? "fxaa" : "off");
+      } }
     /* DES_OCCLUSION (fallback LD_OCCLUSION), default on; =0 keeps the old 0xFFFF ZPASS report. */
     { const char* e = getenv("DES_OCCLUSION");
       if (!e) e = getenv("LD_OCCLUSION");
@@ -12867,6 +13050,7 @@ void rsx_d3d12_backend_shutdown(void)
     ID3D12Resource* startup_uploads[] = { s_d3d.vp_vb, s_d3d.vp_ib, s_d3d.vp_cb, s_d3d.vp_fpcb };
     for (u32 i = 0; i < sizeof(startup_uploads) / sizeof(startup_uploads[0]); ++i)
         if (startup_uploads[i]) startup_uploads[i]->lpVtbl->Release(startup_uploads[i]);
+    fxaa_release();   /* DES_AA=fxaa resources (no-op when they were never made) */
     if (s_d3d.vp_root_sig) s_d3d.vp_root_sig->lpVtbl->Release(s_d3d.vp_root_sig);
     if (s_d3d.pipeline_state_tex) s_d3d.pipeline_state_tex->lpVtbl->Release(s_d3d.pipeline_state_tex);
     if (s_d3d.srv_heap) s_d3d.srv_heap->lpVtbl->Release(s_d3d.srv_heap);

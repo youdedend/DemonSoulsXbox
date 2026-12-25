@@ -94,6 +94,25 @@ int main(void)
     CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, filt(5, 2), 2.0f));
     CHECK((RSX_SAMPLER_KEY_CLAMP2D & 0x000F0F0Fu) == 0u);            /* key bit clear of the address bits */
 
+    /* 2D sprite predicate (rsx_sprite2d_draw) feeding the clamp: HUD / logo draws. */
+    const unsigned long long ZD = 1ull;   /* zs_key bit 0: depth test on */
+    CHECK(rsx_sprite2d_draw(0, 0, 4, 0));          /* 4-vertex strip logo, backbuffer, no depth */
+    CHECK(rsx_sprite2d_draw(0, 0, 6, 0));          /* 6-vertex tri pair */
+    CHECK(rsx_sprite2d_draw(1, 0, 4, 0));          /* explicit quad */
+    CHECK(rsx_sprite2d_draw(0, 0, 3, 0));          /* single tri */
+    CHECK(!rsx_sprite2d_draw(0, 0, 4, ZD));        /* depth-tested strip: 3D geometry, keep WRAP */
+    CHECK(!rsx_sprite2d_draw(0, 0, 6, ZD));
+    CHECK(!rsx_sprite2d_draw(0, 0, 7, 0));         /* 7 vertices: bigger than a tri pair */
+    CHECK(!rsx_sprite2d_draw(0, 0, 36, 0));        /* a mesh */
+    CHECK(!rsx_sprite2d_draw(0, 5, 4, 0));         /* offscreen RT (rt_off != 0): not screen space */
+    CHECK(rsx_sprite2d_draw(1, 5, 4, ZD) == 1u);   /* quad2d keeps its own meaning */
+    /* The full chain: a HUD strip clamps at 2x, a depth-tested strip and a mipmapped one do not. */
+    CHECK(rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 4, 0), 2, 0, 1, lin, 2.0f));
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 4, ZD), 2, 0, 1, lin, 2.0f));
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 6, 0), 2, 0, 6, lin, 2.0f));   /* mipmapped */
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 6, 0), 2, 0, 1, lin, 1.0f));   /* 1x: unchanged */
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 6, 0), 3, 0, 1, lin, 2.0f));   /* 3D texture */
+
     printf("%s: %d checks, %d failures\n", __FILE__, checks, fails);
     return fails != 0;
 }
