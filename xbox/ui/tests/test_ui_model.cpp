@@ -312,7 +312,7 @@ static void TestParamSfoAndSystemRows() {
 static void TestUnifiedSettingsAndBrowser() {
     std::printf("unified zero-bloat settings and inline USB browser:\n");
     const auto& f = DesFields();
-    CHECK(f.size() == 13, "des.ini table exposes 13 verified live engine settings (zero unwired gamma)");
+    CHECK(f.size() == 16, "des.ini table exposes 16 live engine settings (13 + Sharpening, Gamma, Color)");
     bool hasGamma = false, hasRenderThread = false, hasOcclusion = false, hasAa = false, hasTexpack = false, hasModmenu = false;
     for (auto const& x : f) {
         if (x.key == "DES_GAMMA") hasGamma = true;
@@ -323,7 +323,7 @@ static void TestUnifiedSettingsAndBrowser() {
         if (x.key == "DES_MODMENU") hasModmenu = true;
         CHECK(x.live, "every exposed des.ini setting is live-wired");
     }
-    CHECK(!hasGamma, "unimplemented DES_GAMMA placeholder is removed");
+    CHECK(hasGamma, "Brightness / Gamma (DES_GAMMA) is exposed and live");
     CHECK(hasAa && hasRenderThread && hasOcclusion && hasTexpack && hasModmenu,
           "Anti-Aliasing (FXAA), Render Thread, ZPASS Occlusion, HD Texture Packs, and Mod Menu are all exposed");
 
@@ -338,11 +338,12 @@ static void TestUnifiedSettingsAndBrowser() {
     m.Apply(Action::TabNext); /* Play -> Settings */
     CHECK(m.tab() == Tab::Settings && m.settingsColumn() == 1, "Settings opens directly in the active category's options list");
     const auto rows = m.SettingsRows();
-    CHECK(rows.size() == UiModel::kTotalSettingsRows, "Settings exposes all 23 unified rows");
+    CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 26,
+          "Settings exposes all 26 unified rows (11 Graphics + 5 Enhancements + 6 Controls + 4 Storage)");
 
     /* Row 0 is DES_RES: invalid falls back to Auto (720p Native); Row 5 is DES_AA=FXAA; Right changes immediately and returns SaveDesIni */
     CHECK(rows[0].value == "Auto (720p Native)", "invalid des.ini value falls back to clean default label");
-    CHECK(rows[5].value == "FXAA" && rows[9].value == "2048 MB" && rows[10].value == "Enable",
+    CHECK(rows[5].value == "FXAA" && rows[12].value == "2048 MB" && rows[13].value == "Enable",
           "saved DES_AA=fxaa, DES_TEXPACK_MB=2048 and PS3_NO_SAIL=0 load into unified Settings");
     CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_RES") == "720p",
           "Right on an engine setting updates immediately and triggers atomic des.ini save");
@@ -353,10 +354,10 @@ static void TestUnifiedSettingsAndBrowser() {
     m.Apply(Action::Back);
     CHECK(m.settingsColumn() == 0, "B from options list focuses the left category rail");
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::TexturesMod && m.settingsFocus() == 8,
+    CHECK(m.settingsCategory() == SettingCategory::TexturesMod && m.settingsFocus() == 11,
           "Category 2 focuses Enhancements & Mods");
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 13,
+    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 16,
           "Category 3 focuses Controller & Audio (Stick Deadzone)");
     m.Apply(Action::Right);
     CHECK(m.settingsColumn() == 1, "Right enters Controller & Audio rows");
@@ -373,7 +374,7 @@ static void TestUnifiedSettingsAndBrowser() {
     /* Category 4: Storage & Startup -> Browse USB Folder modal */
     m.Apply(Action::Back);
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 19,
+    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 22,
           "Category 4 focuses Storage & Startup (Game Folder)");
     m.Apply(Action::Select); /* enters column 1 */
     const uint32_t beforeBrowser = m.screenRevision();
@@ -389,6 +390,97 @@ static void TestUnifiedSettingsAndBrowser() {
     m.CompleteBrowserSelection();
     CHECK(!m.browserMode() && m.tab() == Tab::Settings,
           "completing folder selection closes modal and returns to Settings");
+}
+
+static void TestGraphicsRowsScrollAndRoundTrip() {
+    std::printf("graphics rows: new post-process fields, focus, scroll and des.ini round trip:\n");
+    const auto& f = DesFields();
+    int idxAa = -1, idxSharp = -1, idxGamma = -1, idxColor = -1, idxRender = -1;
+    for (int i = 0; i < (int)f.size(); ++i) {
+        if (f[(size_t)i].key == "DES_AA") idxAa = i;
+        if (f[(size_t)i].key == "DES_SHARPEN") idxSharp = i;
+        if (f[(size_t)i].key == "DES_GAMMA") idxGamma = i;
+        if (f[(size_t)i].key == "DES_COLOR") idxColor = i;
+        if (f[(size_t)i].key == "DES_RENDER_THREAD") idxRender = i;
+    }
+    CHECK(idxAa == 5 && idxSharp == 6 && idxGamma == 7 && idxColor == 8 && idxRender == 9,
+          "SHARPEN, GAMMA, COLOR follow DES_AA directly, before the existing Render Thread row");
+    const auto& sh = f[(size_t)idxSharp];
+    CHECK(sh.defaultValue == "off" && sh.options.size() == 4 && sh.live && sh.options.front().value == "off" &&
+          sh.options.back().value == "high", "DES_SHARPEN defaults to off with options off|low|med|high");
+    const auto& gm = f[(size_t)idxGamma];
+    CHECK(gm.defaultValue == "1.00" && gm.options.size() == 13 && gm.live &&
+          gm.options.front().value == "0.80" && gm.options.back().value == "1.40",
+          "DES_GAMMA defaults to 1.00 with 13 steps from 0.80 to 1.40 (step 0.05)");
+    const auto& cl = f[(size_t)idxColor];
+    CHECK(cl.defaultValue == "off" && cl.options.size() == 4 && cl.live && cl.options.back().value == "remake",
+          "DES_COLOR defaults to off with options off|subtle|vivid|remake");
+
+    /* Layout: Graphics = DesFields 0..10, TexturesMod = 11..15, Controls = 16..21, Storage = 22..25. */
+    CHECK(UiModel::kGraphicsRowCount == 11 && UiModel::kTexturesModRowCount == 5 && UiModel::kControlsRowCount == 6 &&
+          UiModel::kBootStorageRowCount == 4, "category row counts are 11 / 5 / 6 / 4");
+    CHECK(UiModel::CategoryOfRow(10) == SettingCategory::Graphics && UiModel::CategoryOfRow(11) == SettingCategory::TexturesMod &&
+          UiModel::CategoryOfRow(15) == SettingCategory::TexturesMod && UiModel::CategoryOfRow(16) == SettingCategory::Controls &&
+          UiModel::CategoryOfRow(21) == SettingCategory::Controls && UiModel::CategoryOfRow(22) == SettingCategory::BootStorage &&
+          UiModel::CategoryOfRow(25) == SettingCategory::BootStorage, "category boundaries land on the shifted rows");
+    CHECK(UiModel::RowRangeOfCategory(SettingCategory::Graphics) == std::make_pair(0, 11) &&
+          UiModel::RowRangeOfCategory(SettingCategory::BootStorage) == std::make_pair(22, 26),
+          "category row ranges are contiguous and cover all 26 rows");
+
+    /* Scroll window: 8 rows fit kSetListSlab (784 px tall, rows at y=236 with pitch 82, height 68). */
+    CHECK(UiModel::kSettingsVisibleRows == 8, "8 visible rows fit the options slab");
+    CHECK(UiModel::ScrollWindowFirst(0, 11, 8) == 0 && UiModel::ScrollWindowFirst(4, 11, 8) == 0 &&
+          UiModel::ScrollWindowFirst(5, 11, 8) == 1 && UiModel::ScrollWindowFirst(10, 11, 8) == 3 &&
+          UiModel::ScrollWindowFirst(7, 11, 8) == 3, "scroll window keeps the focused row visible and clamps at both ends");
+    CHECK(UiModel::ScrollWindowFirst(5, 6, 8) == 0 && UiModel::ScrollWindowFirst(3, 8, 8) == 0,
+          "lists that fit the slab never scroll");
+
+    /* Focus navigation: Graphics list is 0..10. Down stops at the last Graphics row, Up at the first. */
+    UiModel m;
+    m.SetDesFile(DesIniValues(""));
+    m.Apply(Action::TabNext);
+    CHECK(m.settingsColumn() == 1 && m.settingsFocus() == 0, "Settings opens on the first Graphics row");
+    for (int i = 0; i < 12; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 10 && m.settingsCategory() == SettingCategory::Graphics,
+          "Down stops at the last Graphics row (DES_COLOR is row 8, Graphics ends at row 10)");
+    CHECK(m.Apply(Action::Up) == UiModel::Effect::None && m.settingsFocus() == 9, "Up moves to the previous row");
+    for (int i = 0; i < 20; ++i) m.Apply(Action::Up);
+    CHECK(m.settingsFocus() == 0, "Up clamps at row 0");
+
+    /* Right on DES_SHARPEN steps off -> low, saves, and stores the value in the dirty set. */
+    m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down); m.Apply(Action::Down);
+    m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 6, "row 6 is DES_SHARPEN");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_SHARPEN") == "low",
+          "Right on Sharpening steps off -> low and saves des.ini");
+    m.MarkDesSaved();
+
+    /* Gamma: 1.00 steps to 1.05 and clamps at 1.40 at the top end. */
+    m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 7 && m.Apply(Action::Right) == UiModel::Effect::SaveDesIni &&
+          m.DesDirty().at("DES_GAMMA") == "1.05", "Right on Gamma steps 1.00 -> 1.05");
+    m.MarkDesSaved();
+    m.SetDesFile(DesIniValues("DES_GAMMA=1.40\n"));
+    m.Apply(Action::Right);
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::None, "Gamma at 1.40 does not step past the top");
+    m.SetDesFile(DesIniValues("DES_GAMMA=9.9\n"));
+    CHECK(m.SettingsRows()[7].value == "1.00 (Original)", "out-of-range DES_GAMMA loads as the 1.00 default");
+
+    /* Labels reflect the loaded des.ini values. */
+    m.SetDesFile(DesIniValues("DES_SHARPEN=high\nDES_COLOR=vivid\nDES_GAMMA=1.25\n"));
+    const auto rows = m.SettingsRows();
+    CHECK(rows[6].value == "High" && rows[7].value == "1.25" && rows[8].value == "Vivid",
+          "saved SHARPEN / GAMMA / COLOR values show in the Graphics rows");
+
+    /* Round trip: writing the three keys keeps the custom user lines and updates only the changed keys. */
+    const std::string merged = DesIniMerge("# mine\nFOO=bar\nDES_AA=off\n",
+        {{"DES_SHARPEN", "med"}, {"DES_GAMMA", "0.85"}, {"DES_COLOR", "remake"}});
+    /* New keys are appended in key order (the updates map is sorted). */
+    CHECK(merged == "# mine\nFOO=bar\nDES_AA=off\nDES_COLOR=remake\nDES_GAMMA=0.85\nDES_SHARPEN=med\n",
+          "des.ini round trip writes SHARPEN, GAMMA, COLOR and keeps comments and unknown keys");
+    const auto back = DesIniValues(merged);
+    CHECK(back.at("DES_SHARPEN") == "med" && back.at("DES_GAMMA") == "0.85" && back.at("DES_COLOR") == "remake",
+          "des.ini values parse back to the same strings");
 }
 
 static void TestGuide() {
@@ -411,6 +503,7 @@ int main() {
     TestRootVerdictsAndScannerRows();
     TestParamSfoAndSystemRows();
     TestUnifiedSettingsAndBrowser();
+    TestGraphicsRowsScrollAndRoundTrip();
     TestGuide();
 
     /* Dry-run & launch error coverage */

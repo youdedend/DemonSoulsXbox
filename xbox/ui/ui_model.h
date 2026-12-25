@@ -514,9 +514,27 @@ public:
         ClearSavedPath, ExportLogs, HardwareDryRun, SettingsChanged, SaveDesIni
     };
 
-    /* Unified Settings row count: 13 des.ini engine settings + 10 runtime/storage rows = 23 rows. */
-    static constexpr int kEngineRowCount = 13;
-    static constexpr int kTotalSettingsRows = 23;
+    /* Unified Settings rows, by category. Graphics = DesFields 0..10 (11 rows), TexturesMod = 11..15,
+     * then Controls (6) and Storage & Startup (4). Every index below derives from these counts. */
+    static constexpr int kGraphicsRowCount = 11;
+    static constexpr int kTexturesModRowCount = 5;
+    static constexpr int kEngineRowCount = kGraphicsRowCount + kTexturesModRowCount;   /* 16 des.ini rows */
+    static constexpr int kControlsRowCount = 6;
+    static constexpr int kBootStorageRowCount = 4;
+    static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;   /* 26 */
+    /* Runtime rows follow the des.ini rows. */
+    static constexpr int kRowDeadzone = kEngineRowCount;
+    static constexpr int kRowCameraSens = kRowDeadzone + 1;
+    static constexpr int kRowInvertY = kRowDeadzone + 2;
+    static constexpr int kRowInvertX = kRowDeadzone + 3;
+    static constexpr int kRowRumble = kRowDeadzone + 4;
+    static constexpr int kRowMute = kRowDeadzone + 5;
+    static constexpr int kRowGameFolder = kRowDeadzone + 6;
+    static constexpr int kRowResetFolder = kRowDeadzone + 7;
+    static constexpr int kRowDirectBoot = kRowDeadzone + 8;
+    static constexpr int kRowSafeMode = kRowDeadzone + 9;
+    /* The options slab (kSetListSlab, 784 px) fits 8 rows at the 82 px pitch; longer lists scroll. */
+    static constexpr int kSettingsVisibleRows = 8;
 
     Tab tab() const { return tab_; }
     int focus() const {
@@ -689,38 +707,42 @@ public:
     }
 
     static SettingCategory CategoryOfRow(int row) {
-        if (row < 8)  return SettingCategory::Graphics;    /* 0..7: 8 rows */
-        if (row < 13) return SettingCategory::TexturesMod; /* 8..12: 5 rows */
-        if (row < 19) return SettingCategory::Controls;    /* 13..18: 6 rows */
-        return SettingCategory::BootStorage;               /* 19..22: 4 rows */
-    }
-    static int FirstRowOfCategory(SettingCategory c) {
-        switch (c) {
-        case SettingCategory::Graphics:    return 0;
-        case SettingCategory::TexturesMod: return 8;
-        case SettingCategory::Controls:    return 13;
-        case SettingCategory::BootStorage: return 19;
-        }
-        return 0;
+        if (row < kGraphicsRowCount)                     return SettingCategory::Graphics;
+        if (row < kEngineRowCount)                       return SettingCategory::TexturesMod;
+        if (row < kEngineRowCount + kControlsRowCount)   return SettingCategory::Controls;
+        return SettingCategory::BootStorage;
     }
     static std::pair<int, int> RowRangeOfCategory(SettingCategory c) {
+        const int ctl = kEngineRowCount, boot = kEngineRowCount + kControlsRowCount;
         switch (c) {
-        case SettingCategory::Graphics:    return { 0, 8 };
-        case SettingCategory::TexturesMod: return { 8, 13 };
-        case SettingCategory::Controls:    return { 13, 19 };
-        case SettingCategory::BootStorage: return { 19, 23 };
+        case SettingCategory::Graphics:    return { 0, kGraphicsRowCount };
+        case SettingCategory::TexturesMod: return { kGraphicsRowCount, kEngineRowCount };
+        case SettingCategory::Controls:    return { ctl, boot };
+        case SettingCategory::BootStorage: return { boot, kTotalSettingsRows };
         }
-        return { 0, 8 };
+        return { 0, kGraphicsRowCount };
+    }
+    static int FirstRowOfCategory(SettingCategory c) {
+        return RowRangeOfCategory(c).first;
+    }
+    /* First visible local row of a scrolling list. Stateless: the window follows focusLocal, centred
+     * where possible and clamped to the list, so it never drifts and the focused row is always shown. */
+    static int ScrollWindowFirst(int focusLocal, int count, int visible) {
+        if (visible <= 0 || count <= visible) return 0;
+        int first = focusLocal - visible / 2;
+        if (first > count - visible) first = count - visible;
+        if (first < 0) first = 0;
+        return first;
     }
 
     std::vector<SettingRow> SettingsRows() const {
         std::vector<SettingRow> rows;
         const auto& des = DesFields();
         for (size_t i = 0; i < des.size(); ++i) {
-            const SettingCategory cat = i < 8 ? SettingCategory::Graphics : SettingCategory::TexturesMod;
+            const SettingCategory cat = (int)i < kGraphicsRowCount ? SettingCategory::Graphics : SettingCategory::TexturesMod;
             rows.push_back({ des[i].label, DesOptionLabel(des[i], DesValueOf(des[i])), des[i].note, cat, false });
         }
-        /* Controls & Audio (indices 12..17) */
+        /* Controls & Audio (rows kRowDeadzone..kRowMute) */
         rows.push_back({ "Stick Deadzone", std::to_string(settings_.deadzone) + "%",
             "Radial circular deadzone applied to Xbox controller thumbsticks (0% to 30%, 24% recommended).",
             SettingCategory::Controls, false });
@@ -740,7 +762,7 @@ public:
             "Silences XAudio2 game output while keeping audio mixing active.",
             SettingCategory::Controls, false });
 
-        /* Storage & Startup (indices 18..21) */
+        /* Storage & Startup (rows kRowGameFolder..kRowSafeMode) */
         rows.push_back({ "Game Folder",
             settings_.customGameFolder.empty() ? "Auto-Scan USB & Storage" : settings_.customGameFolder,
             "Select a custom game folder on USB (E:\\), D:\\DevelopmentFiles, or LocalState.",
@@ -998,16 +1020,16 @@ private:
         }
         bool changed = true;
         switch (settingsFocus_) {
-        case 13: settings_.deadzone = std::max(0, std::min(30, settings_.deadzone + d)); break;
-        case 14: settings_.cameraSensitivity = std::max(50, std::min(150, settings_.cameraSensitivity + d * 5)); break;
-        case 15: settings_.invertY = !settings_.invertY; break;
-        case 16: settings_.invertX = !settings_.invertX; break;
-        case 17: settings_.rumble = std::max(0, std::min(200, settings_.rumble + d * 10)); break;
-        case 18: settings_.mute = !settings_.mute; break;
-        case 19: return OpenBrowser();
-        case 20: return fromSelect ? Effect::ClearSavedPath : Effect::None;
-        case 21: settings_.directBoot = !settings_.directBoot; break;
-        case 22: settings_.forceSafeMode = !settings_.forceSafeMode; break;
+        case kRowDeadzone:    settings_.deadzone = std::max(0, std::min(30, settings_.deadzone + d)); break;
+        case kRowCameraSens:  settings_.cameraSensitivity = std::max(50, std::min(150, settings_.cameraSensitivity + d * 5)); break;
+        case kRowInvertY:     settings_.invertY = !settings_.invertY; break;
+        case kRowInvertX:     settings_.invertX = !settings_.invertX; break;
+        case kRowRumble:      settings_.rumble = std::max(0, std::min(200, settings_.rumble + d * 10)); break;
+        case kRowMute:        settings_.mute = !settings_.mute; break;
+        case kRowGameFolder:  return OpenBrowser();
+        case kRowResetFolder: return fromSelect ? Effect::ClearSavedPath : Effect::None;
+        case kRowDirectBoot:  settings_.directBoot = !settings_.directBoot; break;
+        case kRowSafeMode:    settings_.forceSafeMode = !settings_.forceSafeMode; break;
         default: changed = false; break;
         }
         if (changed) focusRev_++;

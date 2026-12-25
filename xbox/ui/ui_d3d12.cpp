@@ -1061,8 +1061,15 @@ void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th
 
     const auto allRows = m.SettingsRows();
     const auto range = UiModel::RowRangeOfCategory(m.settingsCategory());
-    for (int i = range.first; i < range.second && i < (int)allRows.size(); ++i) {
-        const int local = i - range.first;
+    /* Scroll window: 8 rows fit the slab; the focused row stays visible (ScrollWindowFirst). */
+    const int count = range.second - range.first;
+    const int focusLocal = std::max(0, std::min(count - 1, m.settingsFocus() - range.first));
+    const int first = UiModel::ScrollWindowFirst(focusLocal, count, UiModel::kSettingsVisibleRows);
+    const int shown = std::min(count - first, UiModel::kSettingsVisibleRows);
+    for (int k = 0; k < shown; ++k) {
+        const int i = range.first + first + k;
+        if (i >= (int)allRows.size()) break;
+        const int local = k;
         const Rect rc = SettingItemRect(local);
         const bool focused = m.settingsColumn() == 1 && m.settingsFocus() == i;
         DrawGlassRow(I, rc, 14.0f, focused, th, false);
@@ -1076,6 +1083,8 @@ void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th
              DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textPrimary,
              false, false, false, true);
     }
+
+    ScrollBar(I, kSetListSlab, count, UiModel::kSettingsVisibleRows, first, th);
 
     /* 3. Right Inspector Glass Slab */
     DrawGlassSlab(I, kSetInfoSlab, (float)th.glassRadiusLg, th, 0.78f, false, false);

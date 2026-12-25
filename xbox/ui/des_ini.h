@@ -60,6 +60,17 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"DES_AA", "Anti-Aliasing", "off",
             "FXAA smooths jagged edges in a fast single post-process pass before the HUD. Off costs zero GPU time. Applies at next launch.", true,
             {{"off", "Off (Default)"}, {"fxaa", "FXAA"}}});
+        f.push_back({"DES_SHARPEN", "Sharpening (CAS)", "off",
+            "AMD-style contrast-adaptive sharpening on the final frame: crisper edges with no halos. Off costs zero GPU time. Applies at next launch.", true,
+            {{"off", "Off (Default)"}, {"low", "Low"}, {"med", "Medium"}, {"high", "High"}}});
+        f.push_back({"DES_GAMMA", "Brightness / Gamma", "1.00",
+            "Gamma on the final frame: above 1.00 brightens, below 1.00 darkens. 1.00 is the original image and costs zero GPU time. Applies at next launch.", true,
+            {{"0.80", "0.80 (Darker)"}, {"0.85", "0.85"}, {"0.90", "0.90"}, {"0.95", "0.95"},
+             {"1.00", "1.00 (Original)"}, {"1.05", "1.05"}, {"1.10", "1.10"}, {"1.15", "1.15"},
+             {"1.20", "1.20"}, {"1.25", "1.25"}, {"1.30", "1.30"}, {"1.35", "1.35"}, {"1.40", "1.40 (Brighter)"}}});
+        f.push_back({"DES_COLOR", "Color & Tone", "off",
+            "Colour grade on the final frame. Subtle and Vivid add vibrance that protects reds and fire; Remake Grade adds a gentle contrast curve and a faint cool-shadow / warm-highlight tint. Applies at next launch.", true,
+            {{"off", "Original PS3 (Default)"}, {"subtle", "Subtle Vibrance"}, {"vivid", "Vivid"}, {"remake", "Remake Grade"}}});
         f.push_back({"DES_RENDER_THREAD", "Multi-Core Render Thread", "1",
             "Pipelines D3D12 command recording onto a dedicated CPU core for smoother frame pacing in dense areas.", true,
             {{"1", "ON (Pipelined)"}, {"0", "OFF (Synchronous)"}}});

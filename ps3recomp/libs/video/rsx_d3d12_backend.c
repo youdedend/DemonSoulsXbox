@@ -27,7 +27,7 @@
 #include "rsx_res_scale.h"
 #include "rsx_zpass_ring.h"   /* ZPASS occlusion bookkeeping (DES_OCCLUSION) */
 #include "rsx_vc_slab.h"      /* VCACHE slab decisions (Round 26) */
-#include "rsx_fxaa.h"        /* DES_AA=fxaa: shader text + parser */
+#include "rsx_post.h"        /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR: shaders, parsers, plan */
 #include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
 #include "rsx_texpack.h"
@@ -649,12 +649,15 @@ typedef struct {
     ID3D12DescriptorHeap* ds_heap;              /* one DSV per OffDS              */
     ID3D12RootSignature*  dsconv_rs;            /* depth -> guest colour bytes    */
     ID3D12PipelineState*  dsconv_pso;
-    /* DES_AA=fxaa (rsx_fxaa.h): created on first use, all NULL/0 when off. */
-    ID3D12RootSignature*  fxaa_rs;
-    ID3D12PipelineState*  fxaa_pso;
-    ID3D12DescriptorHeap* fxaa_srv;             /* 1 shader-visible SRV: the copy */
-    ID3D12Resource*       fxaa_src;             /* swapchain-sized copy of the frame */
-    u32                   fxaa_w, fxaa_h;
+    /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR (rsx_post.h): created on first use, all NULL/0 when off. */
+    ID3D12RootSignature*  post_rs;
+    ID3D12PipelineState*  post_pso[8];          /* by RSX_POST_V_* variant bits */
+    ID3D12DescriptorHeap* post_srv;             /* 2 shader-visible SRVs: 0 = src copy, 1 = mid */
+    ID3D12Resource*       post_src;             /* swapchain-sized copy of the frame */
+    ID3D12Resource*       post_mid;             /* FXAA output, only when FXAA and CAS both run */
+    ID3D12DescriptorHeap* post_mid_rtv;         /* 1 RTV for post_mid */
+    u32                   post_w, post_h;
+    u32                   post_srv_inc;         /* CBV_SRV_UAV descriptor increment */
     /* DRAW_ARRAYS batch merging (see d3d12_draw_arrays): the vertex index one
      * past the last batch, and whether the current BEGIN/END may still be
      * extended. */
@@ -872,8 +875,11 @@ static ID3DBlob* sc_load(const char* path, u64 key)
 
 static void sc_save(const char* path, u64 key, ID3DBlob* blob)
 {
+    /* Round 28: the render thread and apso_worker both compile (and save) through here. The temp
+     * name carries the thread id, so two threads saving the same key never share one .tmp file. */
     char tmp[600];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) <= 0) return;
+    const int tn = snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
+    if (tn <= 0 || (size_t)tn >= sizeof tmp) return;
     const SIZE_T sz = blob->lpVtbl->GetBufferSize(blob);
     if (sz == 0 || sz >= (SIZE_T)(64u << 20)) return;
     FILE* f = fopen(tmp, "wb");
@@ -3667,12 +3673,16 @@ static int fp_force_want(const D3D12DrawRecord* dr)
 typedef struct AsyncPsoJob {
     u32 ticket;
     u32 fp_addr;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;   /* PS is filled in by the worker after sc_compile */
     D3D12_INPUT_ELEMENT_DESC il[16];
     ID3DBlob* vsb;      /* AddRef'd: the VP vertex-shader cache may drop it */
-    ID3DBlob* pb;       /* owned: transferred from the MISS path */
+    char* hlsl;         /* owned: the finished guest FP source (Round 28: sc_compile runs on the worker) */
+    size_t hlsl_len;
     struct AsyncPsoJob* next;
 } AsyncPsoJob;
+
+/* Counters for the [APSO] summary line (interlocked: render thread and worker both touch them). */
+static LONG s_apso_submitted = 0, s_apso_done = 0, s_apso_compile_fail = 0;
 
 static SRWLOCK s_vpfp_lock;
 static CONDITION_VARIABLE s_apso_cv;
@@ -3713,18 +3723,49 @@ static DWORD WINAPI apso_worker(LPVOID arg)
         ReleaseSRWLockExclusive(&s_vpfp_lock);
 
         ID3D12PipelineState* p = NULL;
-        const double t0 = perf_now();
-        HRESULT hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-            s_d3d.device, &j->pd, &IID_ID3D12PipelineState, (void**)&p);
-        const double ms = (perf_now() - t0) * 1000.0;
-        if (FAILED(hr)) p = NULL;
-        if (logged < 64 && (FAILED(hr) || ms >= 20.0)) {
-            logged++;
-            fprintf(stderr, "[PSO-ASYNC] fp=0x%08X create_ms=%.1f hr=0x%08lX\n",
-                    j->fp_addr, ms, (unsigned long)hr);
+        HRESULT hr = S_OK;
+        int compile_ok = 1;
+        if (j->hlsl) {
+            /* sc_compile (disk cache, then D3DCompile) runs here, off the render thread. */
+            ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
+            hr = sc_compile(j->hlsl, j->hlsl_len, "guest_fp", "ps_5_0", &pb, &e);
+            free(j->hlsl);
+            j->hlsl = NULL;
+            if (FAILED(hr) || !pb) {
+                compile_ok = 0;
+                InterlockedIncrement(&s_apso_compile_fail);
+                static int cfail = 0;
+                if (cfail < 16) {
+                    cfail++;
+                    const char* msg = "?";
+                    int ml = 0;
+                    if (e) { msg = (const char*)e->lpVtbl->GetBufferPointer(e); ml = (int)e->lpVtbl->GetBufferSize(e); }
+                    if (ml > 160) ml = 160;
+                    fprintf(stderr, "[APSO] PS compile FAIL fp=0x%08X hr=0x%08lX: %.*s\n",
+                            j->fp_addr, (unsigned long)hr, ml > 0 ? ml : 1, ml > 0 ? msg : "?");
+                }
+            } else {
+                j->pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+                j->pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+            }
+            if (e) e->lpVtbl->Release(e);
+            if (compile_ok) {
+                /* the blob must outlive CreateGraphicsPipelineState: released below */
+                const double t0 = perf_now();
+                hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+                    s_d3d.device, &j->pd, &IID_ID3D12PipelineState, (void**)&p);
+                const double ms = (perf_now() - t0) * 1000.0;
+                if (FAILED(hr)) p = NULL;
+                if (logged < 64 && (FAILED(hr) || ms >= 20.0)) {
+                    logged++;
+                    fprintf(stderr, "[PSO-ASYNC] fp=0x%08X create_ms=%.1f hr=0x%08lX\n",
+                            j->fp_addr, ms, (unsigned long)hr);
+                }
+            }
+            if (pb) pb->lpVtbl->Release(pb);
         }
         j->vsb->lpVtbl->Release(j->vsb);
-        j->pb->lpVtbl->Release(j->pb);
+        InterlockedIncrement(&s_apso_done);
 
         AcquireSRWLockExclusive(&s_vpfp_lock);
         {   /* the entry may have been evicted meanwhile: then nobody wants p */
@@ -3771,14 +3812,27 @@ static void apso_enqueue_locked(AsyncPsoJob* j)
  * jobs are dropped (their blobs leak at process exit, which is acceptable). */
 static void apso_shutdown(void)
 {
-    if (!s_apso_thread) return;
+    if (s_apso_thread) {
+        AcquireSRWLockExclusive(&s_vpfp_lock);
+        s_apso_quit = 1;
+        WakeAllConditionVariable(&s_apso_cv);
+        ReleaseSRWLockExclusive(&s_vpfp_lock);
+        WaitForSingleObject(s_apso_thread, INFINITE);
+        CloseHandle(s_apso_thread);
+        s_apso_thread = NULL;
+    }
+    /* The worker has stopped: jobs still queued were never compiled. Release what they own. */
     AcquireSRWLockExclusive(&s_vpfp_lock);
-    s_apso_quit = 1;
-    WakeAllConditionVariable(&s_apso_cv);
+    AsyncPsoJob* j = s_apso_head;
+    s_apso_head = NULL; s_apso_tail = NULL;
     ReleaseSRWLockExclusive(&s_vpfp_lock);
-    WaitForSingleObject(s_apso_thread, INFINITE);
-    CloseHandle(s_apso_thread);
-    s_apso_thread = NULL;
+    while (j) {
+        AsyncPsoJob* next = j->next;
+        if (j->vsb) j->vsb->lpVtbl->Release(j->vsb);
+        free(j->hlsl);
+        free(j);
+        j = next;
+    }
 }
 
 /* Field-for-field key equality of the PSO cache (everything that selects a
@@ -4496,17 +4550,25 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
                         fp_addr, su, shadow[su].func, shadow[su].linear,
                         shadow[su].unnormalized, 10);
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
+    /* DES_ASYNC_PSO: the compile moves to apso_worker (job->hlsl). The render thread keeps the
+     * HLSL generation above and the descriptions below, and does no D3DCompile and no disk I/O. */
+    const int async_fp = apso_enabled();
+    HRESULT hr = S_OK;
     const double pso_t_compile0 = perf_now();
-    HRESULT hr = sc_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);
-    const double pso_t_compile1 = perf_now();   /* sc_compile alone (exact compile_ms) */
-    if (FAILED(hr) || !pb) {
-        static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
-            printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
-                   e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
-        if (e) e->lpVtbl->Release(e);
-        goto store;   /* negative cache: pso == NULL */
+    if (!async_fp) {
+        hr = sc_compile(hlsl, strlen(hlsl), "guest_fp", "ps_5_0", &pb, &e);
     }
-    if (e) e->lpVtbl->Release(e);
+    const double pso_t_compile1 = perf_now();   /* sc_compile alone (exact compile_ms) */
+    if (!async_fp) {
+        if (FAILED(hr) || !pb) {
+            static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
+                printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
+                       e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
+            if (e) e->lpVtbl->Release(e);
+            goto store;   /* negative cache: pso == NULL */
+        }
+        if (e) e->lpVtbl->Release(e);
+    }
 
     D3D12_INPUT_ELEMENT_DESC il[16];
     for (int _i = 0; _i < 16; _i++) {
@@ -4520,8 +4582,10 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
     pd.pRootSignature = s_d3d.vp_root_sig;
     pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
     pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
-    pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
-    pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+    if (pb) {   /* sync path: the PS bytecode; the async worker sets it after its own compile */
+        pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+        pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+    }
     pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     /* Guest face culling. CULL_OFF=1 forces double-sided, the old
@@ -4631,21 +4695,35 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
                   pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
     pd.SampleDesc.Count = 1;
 
-    if (apso_enabled()) {
+    if (async_fp) {
+        /* The job owns a copy of the finished HLSL. On OOM the key is negative-cached (pso == NULL):
+         * the draw is skipped, the same as a failed compile, instead of a synchronous compile here. */
         AsyncPsoJob* aj = (AsyncPsoJob*)malloc(sizeof(*aj));
-        if (aj) {
+        const size_t hl = strlen(hlsl);
+        char* hcopy = aj ? (char*)malloc(hl + 1) : NULL;
+        if (aj && hcopy) {
+            memcpy(hcopy, hlsl, hl + 1);
             aj->ticket = s_apso_ticket_next++;
             if (!aj->ticket) aj->ticket = s_apso_ticket_next++;
             aj->fp_addr = fp_addr;
             aj->pd = pd;
+            aj->pd.PS.pShaderBytecode = NULL;
+            aj->pd.PS.BytecodeLength = 0;
             memcpy(aj->il, il, sizeof(il));
             aj->pd.InputLayout.pInputElementDescs = aj->il;
             aj->vsb = vsb; vsb->lpVtbl->AddRef(vsb);
-            aj->pb = pb;     /* ownership moves to the job: goto skips the Release below */
+            aj->hlsl = hcopy;
+            aj->hlsl_len = hl;
             aj->next = NULL;
             async_job = aj;
+            InterlockedIncrement(&s_apso_submitted);
             goto store;
         }
+        free(hcopy);
+        free(aj);
+        static int _oom = 0; if (PS3_LOG_FIRST(_oom, 4))
+            fprintf(stderr, "[APSO] job allocation failed fp=0x%08X: negative-cached%c", fp_addr, 10);
+        goto store;
     }
 
     const double pso_t_create0 = perf_now();
@@ -4664,7 +4742,7 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
                     fp_addr, comp_ms, setup_ms, create_ms, (pso_t_create1 - pso_t0) * 1000.0,
                     vs_idx, blend, nrt, (unsigned)rtfmt, ctrl, cmask, cull, (unsigned long long)zs, hr);
     }
-    pb->lpVtbl->Release(pb);
+    if (pb) pb->lpVtbl->Release(pb);
     if (FAILED(hr)) {
         /* The failing recipe, for offline root-cause: which state this
          * combination of guest keys produced (Demon's Souls' character-maker
@@ -6900,63 +6978,119 @@ static void ds_convert(int i, int rt)
     s_d3d.off_ds[i].conv_gen = s_d3d.off_ds[i].gen;
 }
 
-/* ---- DES_AA=fxaa (rsx_fxaa.h). One fullscreen pass after the guest frame and before the
- * HUD: backbuffer -> copy -> FXAA shader -> backbuffer. Nothing here runs when DES_AA is off. */
-static int s_aa_fxaa = 0;   /* DES_AA=fxaa for this launch (rsx_d3d12_on_game_launch) */
+/* ---- Post-process suite (rsx_post.h, Round 28): DES_AA, DES_SHARPEN, DES_GAMMA, DES_COLOR.
+ * One or two fullscreen passes on the composed frame, after the guest frame is presented and
+ * before the HUD and Mod Menu: FXAA -> CAS sharpening -> colour -> gamma. Nothing here runs
+ * unless rsx_post_active() (s_post_on). The plan is in rsx_post_plan():
+ *   FXAA alone, or FXAA + colour/gamma:  backbuffer -> copy -> FXAA+grade -> backbuffer      (1 pass)
+ *   CAS and/or colour/gamma, no FXAA:    backbuffer -> copy -> CAS+grade -> backbuffer        (1 pass)
+ *   FXAA + CAS:  backbuffer -> copy -> FXAA -> post_mid -> CAS+grade -> backbuffer           (2 passes)
+ * post_mid exists only while FXAA and CAS both run. */
+static int s_post_on = 0;                 /* the post-process config is active for this launch */
+static RsxPostCfg s_post_cfg;             /* read in rsx_d3d12_on_game_launch from des.ini */
+static int s_post_fail[8];                /* a variant whose shader failed to compile: never retried */
+static char s_post_ps_src[16384];         /* composed pixel shader text, reused per compile */
 
-static void fxaa_release(void)
+static void post_release_mid(void)
 {
-    if (s_d3d.fxaa_src) s_d3d.fxaa_src->lpVtbl->Release(s_d3d.fxaa_src);
-    if (s_d3d.fxaa_srv) s_d3d.fxaa_srv->lpVtbl->Release(s_d3d.fxaa_srv);
-    if (s_d3d.fxaa_pso) s_d3d.fxaa_pso->lpVtbl->Release(s_d3d.fxaa_pso);
-    if (s_d3d.fxaa_rs)  s_d3d.fxaa_rs->lpVtbl->Release(s_d3d.fxaa_rs);
-    s_d3d.fxaa_src = NULL; s_d3d.fxaa_srv = NULL; s_d3d.fxaa_pso = NULL; s_d3d.fxaa_rs = NULL;
-    s_d3d.fxaa_w = s_d3d.fxaa_h = 0;
+    if (s_d3d.post_mid) s_d3d.post_mid->lpVtbl->Release(s_d3d.post_mid);
+    if (s_d3d.post_mid_rtv) s_d3d.post_mid_rtv->lpVtbl->Release(s_d3d.post_mid_rtv);
+    s_d3d.post_mid = NULL; s_d3d.post_mid_rtv = NULL;
 }
 
-/* Shader, root signature (one SRV table + static linear clamp sampler, no sampler heap) and
- * PSO. Built once; a compile failure is logged and FXAA stays off for this process. */
-static int fxaa_init(void)
+static void post_release(void)
 {
-    if (s_d3d.fxaa_pso) return 1;
+    post_release_mid();
+    for (int i = 0; i < 8; i++)
+        if (s_d3d.post_pso[i]) { s_d3d.post_pso[i]->lpVtbl->Release(s_d3d.post_pso[i]); s_d3d.post_pso[i] = NULL; }
+    if (s_d3d.post_src) s_d3d.post_src->lpVtbl->Release(s_d3d.post_src);
+    if (s_d3d.post_srv) s_d3d.post_srv->lpVtbl->Release(s_d3d.post_srv);
+    if (s_d3d.post_rs)  s_d3d.post_rs->lpVtbl->Release(s_d3d.post_rs);
+    s_d3d.post_src = NULL; s_d3d.post_srv = NULL; s_d3d.post_rs = NULL;
+    s_d3d.post_w = s_d3d.post_h = 0;
+}
+
+/* Root signature (32-bit constants at b0, one SRV table at t0, static linear clamp at s0) and the
+ * 2-slot SRV heap. Built once; a failure is logged and the suite stays off for this process. */
+static int post_init(void)
+{
+    if (s_d3d.post_rs && s_d3d.post_srv) return 1;
     static int failed = 0;
     if (failed) return 0;
     failed = 1;
-    ID3DBlob *vb = NULL, *pb = NULL, *err = NULL, *sig = NULL;
-    if (FAILED(D3DCompile(RSX_FXAA_VS, sizeof RSX_FXAA_VS - 1, "fxaa_vs", NULL, NULL, "main", "vs_5_0", 0, 0, &vb, &err)) ||
-        FAILED(D3DCompile(RSX_FXAA_PS, sizeof RSX_FXAA_PS - 1, "fxaa_ps", NULL, NULL, "main", "ps_5_0", 0, 0, &pb, &err))) {
-        printf("[D3D12] FXAA shader: %s%c", err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?", 10);
-        goto out;
-    }
-    D3D12_DESCRIPTOR_RANGE rg = {0};
+    ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
+    D3D12_ROOT_PARAMETER rp[2];
+    memset(rp, 0, sizeof rp);
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[0].Constants.ShaderRegister = 0;
+    rp[0].Constants.RegisterSpace = 0;
+    rp[0].Constants.Num32BitValues = 4;                   /* sharpen, 1/gamma, mode, reserved */
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_DESCRIPTOR_RANGE rg;
+    memset(&rg, 0, sizeof rg);
     rg.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     rg.NumDescriptors = 1;
-    D3D12_ROOT_PARAMETER rp = {0};
-    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    rp.DescriptorTable.NumDescriptorRanges = 1;
-    rp.DescriptorTable.pDescriptorRanges = &rg;
-    rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_STATIC_SAMPLER_DESC ss = {0};
+    rg.BaseShaderRegister = 0;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable.NumDescriptorRanges = 1;
+    rp[1].DescriptorTable.pDescriptorRanges = &rg;
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC ss;
+    memset(&ss, 0, sizeof ss);
     ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     ss.MaxLOD = D3D12_FLOAT32_MAX;
     ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_ROOT_SIGNATURE_DESC rd = {0};
-    rd.NumParameters = 1; rd.pParameters = &rp;
+    D3D12_ROOT_SIGNATURE_DESC rd;
+    memset(&rd, 0, sizeof rd);
+    rd.NumParameters = 2; rd.pParameters = rp;
     rd.NumStaticSamplers = 1; rd.pStaticSamplers = &ss;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0, sig->lpVtbl->GetBufferPointer(sig),
-               sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&s_d3d.fxaa_rs)))
+               sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&s_d3d.post_rs)))
         goto out;
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
-    hd.NumDescriptors = 1;
+    D3D12_DESCRIPTOR_HEAP_DESC hd;
+    memset(&hd, 0, sizeof hd);
+    hd.NumDescriptors = 2;                                /* 0 = src, 1 = mid */
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd, &IID_ID3D12DescriptorHeap,
-               (void**)&s_d3d.fxaa_srv)))
+               (void**)&s_d3d.post_srv)))
         goto out;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
-    pd.pRootSignature = s_d3d.fxaa_rs;
+    s_d3d.post_srv_inc = s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(s_d3d.device,
+                                                                               D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    failed = 0;
+out:
+    if (sig) sig->lpVtbl->Release(sig);
+    if (err) err->lpVtbl->Release(err);
+    if (failed) post_release();
+    return !failed;
+}
+
+/* The pixel shader for variant v (RSX_POST_V_*) and its PSO. Compiled on first use; a compile
+ * failure is logged once and that variant is never retried (the frame then goes out unfiltered). */
+static int post_pso_for(unsigned v)
+{
+    if (v == 0 || v > 7 || ((v & RSX_POST_V_FXAA) && (v & RSX_POST_V_CAS))) return 0;
+    if (s_d3d.post_pso[v]) return 1;
+    if (s_post_fail[v]) return 0;
+    if (!post_init()) return 0;
+    ID3DBlob* vb = NULL; ID3DBlob* pb = NULL; ID3DBlob* err = NULL;
+    ID3D12PipelineState* pso = NULL;
+    int ok = 0;
+    const size_t n = rsx_post_compose_ps(s_post_ps_src, sizeof s_post_ps_src, v);
+    if (n == 0) goto out;
+    if (FAILED(D3DCompile(RSX_POST_VS, sizeof RSX_POST_VS - 1, "post_vs", NULL, NULL, "main", "vs_5_0", 0, 0, &vb, &err))) {
+        printf("[D3D12] post VS: %s%c", err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?", 10);
+        goto out;
+    }
+    if (FAILED(D3DCompile(s_post_ps_src, n, "post_ps", NULL, NULL, "main", "ps_5_0", 0, 0, &pb, &err))) {
+        printf("[D3D12] post PS (variant %u): %s%c", v, err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?", 10);
+        goto out;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+    memset(&pd, 0, sizeof pd);
+    pd.pRootSignature = s_d3d.post_rs;
     pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
     pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
     pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
@@ -6970,94 +7104,172 @@ static int fxaa_init(void)
     pd.NumRenderTargets = 1;
     pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     pd.SampleDesc.Count = 1;
-    if (FAILED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-            s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&s_d3d.fxaa_pso)))
+    if (FAILED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd, &IID_ID3D12PipelineState,
+               (void**)&pso)))
         goto out;
-    failed = 0;
+    s_d3d.post_pso[v] = pso;
+    ok = 1;
 out:
     if (vb) vb->lpVtbl->Release(vb);
     if (pb) pb->lpVtbl->Release(pb);
-    if (sig) sig->lpVtbl->Release(sig);
     if (err) err->lpVtbl->Release(err);
-    if (failed) fxaa_release();
-    return !failed;
+    if (!ok) s_post_fail[v] = 1;
+    return ok;
 }
 
-/* The swapchain-sized copy and its SRV. Recreated when the swapchain size changes. */
-static int fxaa_ensure(u32 w, u32 h)
+/* The swapchain-sized copy (slot 0) and, when two passes run, the mid target (slot 1, RTV).
+ * Recreated when the swapchain size changes; mid is released whenever it is not needed. */
+static int post_ensure(u32 w, u32 h, int two)
 {
-    if (!fxaa_init()) return 0;
-    if (s_d3d.fxaa_src && s_d3d.fxaa_w == w && s_d3d.fxaa_h == h) return 1;
-    if (s_d3d.fxaa_src) { s_d3d.fxaa_src->lpVtbl->Release(s_d3d.fxaa_src); s_d3d.fxaa_src = NULL; }
-    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC rd = {0};
+    if (!post_init()) return 0;
+    if (s_d3d.post_src && (s_d3d.post_w != w || s_d3d.post_h != h)) {
+        post_release_mid();
+        s_d3d.post_src->lpVtbl->Release(s_d3d.post_src);
+        s_d3d.post_src = NULL;
+    }
+    if (!s_d3d.post_src) {
+        D3D12_HEAP_PROPERTIES hp; memset(&hp, 0, sizeof hp); hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd; memset(&rd, 0, sizeof rd);
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+                s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
+                &IID_ID3D12Resource, (void**)&s_d3d.post_src))) {
+            s_d3d.post_src = NULL;
+            return 0;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv; memset(&sv, 0, sizeof sv);
+        sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE sh;
+        s_d3d.post_srv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.post_srv, &sh);
+        s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.post_src, &sv, sh);
+        s_d3d.post_w = w; s_d3d.post_h = h;
+    }
+    if (!two) { post_release_mid(); return 1; }
+    if (s_d3d.post_mid) return 1;
+    D3D12_HEAP_PROPERTIES hp; memset(&hp, 0, sizeof hp); hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd; memset(&rd, 0, sizeof rd);
     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
     rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
             s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
-            &IID_ID3D12Resource, (void**)&s_d3d.fxaa_src))) {
-        s_d3d.fxaa_src = NULL;
+            &IID_ID3D12Resource, (void**)&s_d3d.post_mid))) {
+        s_d3d.post_mid = NULL;
         return 0;
     }
-    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
+    D3D12_DESCRIPTOR_HEAP_DESC hd; memset(&hd, 0, sizeof hd);
+    hd.NumDescriptors = 1; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    if (FAILED(s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &hd, &IID_ID3D12DescriptorHeap,
+               (void**)&s_d3d.post_mid_rtv))) {
+        s_d3d.post_mid_rtv = NULL;
+        post_release_mid();
+        return 0;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+    s_d3d.post_mid_rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.post_mid_rtv, &rtv);
+    s_d3d.device->lpVtbl->CreateRenderTargetView(s_d3d.device, s_d3d.post_mid, NULL, rtv);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv; memset(&sv, 0, sizeof sv);
     sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sv.Texture2D.MipLevels = 1;
     D3D12_CPU_DESCRIPTOR_HANDLE sh;
-    s_d3d.fxaa_srv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.fxaa_srv, &sh);
-    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.fxaa_src, &sv, sh);
-    s_d3d.fxaa_w = w; s_d3d.fxaa_h = h;
+    s_d3d.post_srv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.post_srv, &sh);
+    sh.ptr += (SIZE_T)s_d3d.post_srv_inc;
+    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.post_mid, &sv, sh);
     return 1;
 }
 
-/* Backbuffer (RENDER_TARGET) -> copy -> FXAA -> backbuffer (RENDER_TARGET). The HUD and the
- * present barrier that follow expect RENDER_TARGET. */
-static void fxaa_pass(u32 fi)
+/* One fullscreen draw into rtv, reading SRV slot `slot`, with the four root constants. */
+static void post_draw(ID3D12GraphicsCommandList* cl, unsigned v, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                      u32 slot, const float rc[4])
 {
-    if (!s_aa_fxaa || !s_d3d.cmd_list || !s_d3d.render_targets[fi] || !s_d3d.rtv_heap) return;
-    if (!fxaa_ensure(s_d3d.width, s_d3d.height)) return;
-    ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
-    ID3D12Resource* bb = s_d3d.render_targets[fi];
-    D3D12_RESOURCE_BARRIER b[2];
-    memset(b, 0, sizeof b);
-    for (int k = 0; k < 2; k++) {
-        b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b[k].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    }
-    b[0].Transition.pResource = bb;
-    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    b[1].Transition.pResource = s_d3d.fxaa_src;
-    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
-    cl->lpVtbl->ResourceBarrier(cl, 2, b);
-    cl->lpVtbl->CopyResource(cl, s_d3d.fxaa_src, bb);
-    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    cl->lpVtbl->ResourceBarrier(cl, 2, b);
-    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
-    s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv);
-    rtv.ptr += (u64)fi * s_d3d.rtv_descriptor_size;
-    dl_reset();
     cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
     D3D12_VIEWPORT vp = {0, 0, (float)s_d3d.width, (float)s_d3d.height, 0.0f, 1.0f};
     D3D12_RECT sc = {0, 0, (LONG)s_d3d.width, (LONG)s_d3d.height};
     cl->lpVtbl->RSSetViewports(cl, 1, &vp);
     cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
-    cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.fxaa_rs);
-    cl->lpVtbl->SetPipelineState(cl, s_d3d.fxaa_pso);
-    ID3D12DescriptorHeap* hp[] = { s_d3d.fxaa_srv };
+    cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.post_rs);
+    cl->lpVtbl->SetPipelineState(cl, s_d3d.post_pso[v]);
+    ID3D12DescriptorHeap* hp[] = { s_d3d.post_srv };
     cl->lpVtbl->SetDescriptorHeaps(cl, 1, hp);
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 0, 4, rc, 0);
     D3D12_GPU_DESCRIPTOR_HANDLE gh;
-    s_d3d.fxaa_srv->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.fxaa_srv, &gh);
-    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, gh);
+    s_d3d.post_srv->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.post_srv, &gh);
+    gh.ptr += (UINT64)slot * (UINT64)s_d3d.post_srv_inc;
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, gh);
     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+}
+
+/* Backbuffer (RENDER_TARGET) -> copy -> pass(es) -> backbuffer (RENDER_TARGET). The HUD and the
+ * present barrier that follow expect RENDER_TARGET. Every PSO is built before the first barrier,
+ * so a failed compile leaves the frame untouched. */
+static void post_pass(u32 fi)
+{
+    if (!s_post_on || !s_d3d.cmd_list || !s_d3d.render_targets[fi] || !s_d3d.rtv_heap) return;
+    RsxPostPlan pl;
+    rsx_post_plan(&s_post_cfg, &pl);
+    if (pl.passes == 0) return;
+    const int two = pl.passes == 2;
+    if (!post_pso_for(pl.v1) || (two && !post_pso_for(pl.v2))) return;
+    if (!post_ensure(s_d3d.width, s_d3d.height, two)) return;
+    ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+    ID3D12Resource* bb = s_d3d.render_targets[fi];
+    float rc[4];
+    rsx_post_consts(&s_post_cfg, rc);
+    D3D12_RESOURCE_BARRIER b[3];
+    unsigned nb = 0;
+    memset(b, 0, sizeof b);
+#define POST_TRANS(res, before, after) do {                                  \
+        b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;                 \
+        b[nb].Transition.pResource = (res);                                  \
+        b[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; \
+        b[nb].Transition.StateBefore = (before);                             \
+        b[nb].Transition.StateAfter = (after);                               \
+        nb++; } while (0)
+    /* 1. backbuffer -> COPY_SOURCE, post_src -> COPY_DEST, and mid -> RENDER_TARGET for pass 1 */
+    POST_TRANS(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    POST_TRANS(s_d3d.post_src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (two) POST_TRANS(s_d3d.post_mid, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cl->lpVtbl->ResourceBarrier(cl, nb, b);
+    cl->lpVtbl->CopyResource(cl, s_d3d.post_src, bb);
+    /* 2. backbuffer -> RENDER_TARGET again, post_src -> PIXEL_SHADER_RESOURCE */
+    nb = 0;
+    POST_TRANS(bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    POST_TRANS(s_d3d.post_src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cl->lpVtbl->ResourceBarrier(cl, nb, b);
+#undef POST_TRANS
+    D3D12_CPU_DESCRIPTOR_HANDLE bbrtv;
+    s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &bbrtv);
+    bbrtv.ptr += (SIZE_T)fi * (SIZE_T)s_d3d.rtv_descriptor_size;
+    dl_reset();
+    if (two) {
+        /* 3. pass 1: FXAA from post_src (slot 0) into post_mid */
+        D3D12_CPU_DESCRIPTOR_HANDLE midrtv;
+        s_d3d.post_mid_rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.post_mid_rtv, &midrtv);
+        post_draw(cl, pl.v1, midrtv, 0, rc);
+        /* 4. post_mid -> PIXEL_SHADER_RESOURCE; 5. pass 2: CAS + grade from post_mid (slot 1) into the backbuffer */
+        D3D12_RESOURCE_BARRIER mb;
+        memset(&mb, 0, sizeof mb);
+        mb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        mb.Transition.pResource = s_d3d.post_mid;
+        mb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        mb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        mb.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        cl->lpVtbl->ResourceBarrier(cl, 1, &mb);
+        post_draw(cl, pl.v2, bbrtv, 1, rc);
+    } else {
+        post_draw(cl, pl.v1, bbrtv, 0, rc);
+    }
     /* The heaps, root signature and viewport changed: the rest of this list rebinds. */
     dl_reset();
     s_dl_vp_ok = 0;
@@ -9278,6 +9490,9 @@ prep_reuse_done:
             vcache_window_line(nfr);
             fprintf(stderr, "[SCACHE] hits=%ld misses=%ld cache=%s%c", (long)s_sc_hits, (long)s_sc_misses,
                     getenv("DES_SHADER_CACHE_DIR") ? "on" : "off", 10);
+            if (apso_enabled())
+                fprintf(stderr, "[APSO] submitted=%ld done=%ld compile_fail=%ld%c", (long)s_apso_submitted,
+                        (long)s_apso_done, (long)s_apso_compile_fail, 10);
             fprintf(stderr, "[GUEST-PROF] srv descriptors per frame: written %.0f, skipped %.0f (identical)%c",
                     (double)s_srv_writes / nfr, (double)s_srv_skips / nfr, 10);
             fprintf(stderr, "[GUEST-PROF] srv dedup per frame: shared %.0f of %.0f draws, private blanks %.0f, spare overflow %u%c",
@@ -9432,9 +9647,9 @@ prep_reuse_done:
 skip_dump_consider: ;
     guest_fb_present(fi);
     composite_present(fi);
-    /* DES_AA=fxaa: anti-alias the composed frame before the HUD (text stays sharp). Only on a
-     * presenting batch; an offscreen-only batch is never AA'd. Nothing runs when DES_AA is off. */
-    if (s_aa_fxaa && BK->present_this_frame) fxaa_pass(fi);
+    /* Post-process suite (FXAA -> CAS -> colour -> gamma): before the HUD (text stays sharp). Only on a
+     * presenting batch; an offscreen-only batch is never processed. Nothing runs when all DES_ are off. */
+    if (s_post_on && BK->present_this_frame) post_pass(fi);
     /* In-game performance HUD (rsx_hud.c): drawn here while the target is
      * still RENDER_TARGET, before the end-of-frame PRESENT barrier. HUD=0
      * disables it; default is on (user ask: "show performance on screen"). */
@@ -13014,13 +13229,20 @@ void rsx_d3d12_on_game_launch(void)
     des_aniso_refresh();   /* DES_ANISO: mipmapped samplers only (see rsx_sampler_desc) */
     s_res_scale_latched = 0;
     (void)d3d12_res_scale();
-    /* DES_AA (des.ini, read after the file loads): off by default; "fxaa" enables the post pass. */
+    /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR (des.ini, read after the file loads): all off by
+     * default. Re-read on every launch; when none is active, the post resources are released. */
     { static int s_aa_logged = 0;
-      s_aa_fxaa = rsx_fxaa_parse(getenv("DES_AA"));
+      rsx_post_cfg_from_env(&s_post_cfg, getenv("DES_AA"), getenv("DES_SHARPEN"), getenv("DES_GAMMA"),
+                            getenv("DES_COLOR"));
+      s_post_on = rsx_post_active(&s_post_cfg);
       if (!s_aa_logged) {
           s_aa_logged = 1;
-          printf("[D3D12] anti-aliasing: %s\n", s_aa_fxaa ? "fxaa" : "off");
-      } }
+          printf("[D3D12] anti-aliasing: %s\n", rsx_post_aa_name(s_post_cfg.aa));
+      }
+      printf("[D3D12] post-process: aa=%s sharpen=%s gamma=%.2f color=%s (active=%d)\n",
+             rsx_post_aa_name(s_post_cfg.aa), rsx_post_sharpen_name(s_post_cfg.sharpen), s_post_cfg.gamma,
+             rsx_post_color_name(s_post_cfg.color), s_post_on);
+      if (!s_post_on) post_release(); }
     /* DES_OCCLUSION (fallback LD_OCCLUSION), default on; =0 keeps the old 0xFFFF ZPASS report. */
     { const char* e = getenv("DES_OCCLUSION");
       if (!e) e = getenv("LD_OCCLUSION");
@@ -13160,7 +13382,7 @@ void rsx_d3d12_backend_shutdown(void)
     ID3D12Resource* startup_uploads[] = { s_d3d.vp_vb, s_d3d.vp_ib, s_d3d.vp_cb, s_d3d.vp_fpcb };
     for (u32 i = 0; i < sizeof(startup_uploads) / sizeof(startup_uploads[0]); ++i)
         if (startup_uploads[i]) startup_uploads[i]->lpVtbl->Release(startup_uploads[i]);
-    fxaa_release();   /* DES_AA=fxaa resources (no-op when they were never made) */
+    post_release();   /* post-process resources (no-op when they were never made) */
     if (s_d3d.vp_root_sig) s_d3d.vp_root_sig->lpVtbl->Release(s_d3d.vp_root_sig);
     if (s_d3d.pipeline_state_tex) s_d3d.pipeline_state_tex->lpVtbl->Release(s_d3d.pipeline_state_tex);
     if (s_d3d.srv_heap) s_d3d.srv_heap->lpVtbl->Release(s_d3d.srv_heap);
