@@ -51,4 +51,41 @@ static inline int spu_llar_backoff_step(spu_llar_bo_state* s, uint32_t ea, int l
     return SPU_LLAR_BO_NONE;
 }
 
+/* ---- Yield-only relief (DES_SPU_LLAR_YIELD, default on) -------------------------------------------------------
+ *
+ * The backoff above is opt-in, because its PAUSE sleeps 1-15 ms on UWP timers. The yield-only step below never
+ * sleeps. It exists for one failure: five SPURS threads spinning in GETLLAR on an unchanged line while the sixth
+ * barrier peer is ready-queued behind them on a loaded host. Windows' starvation boost then takes ~5 s to run the
+ * peer. A SwitchToThread() costs ~150 ns when no thread is waiting for the core, so it cannot slow a healthy
+ * program, and when one is waiting, it runs within tens of microseconds.
+ *
+ * Its own state, so it never mixes with the opt-in counter above:
+ *   - any different ea, or any changed byte: reset unchanged to 0 and do NOTHING;
+ *   - fewer than SPU_LLAR_YI_START unchanged reads: do NOTHING (fast locks and short polls are untouched);
+ *   - from SPU_LLAR_YI_START on, every unchanged read returns PAUSE (a CPU pause hint, after the unlock);
+ *   - and every SPU_LLAR_YI_SWITCH_EVERY-th unchanged read also returns SWITCH (SwitchToThread / sched_yield).
+ *   Never a sleep. The caller runs the action after the line lock is released. */
+#define SPU_LLAR_YI_START          4096u
+#define SPU_LLAR_YI_SWITCH_EVERY   1024u     /* a power of two: the test is (unchanged & (N-1)) == 0 */
+
+enum {
+    SPU_LLAR_YI_NONE   = 0,
+    SPU_LLAR_YI_PAUSE  = 1,   /* a CPU pause hint only */
+    SPU_LLAR_YI_SWITCH = 2    /* a pause hint plus a yield to a ready thread */
+};
+
+/* One GETLLAR for the yield-only relief. Pure: no host calls, the caller acts on the return value. */
+static inline int spu_llar_yield_step(spu_llar_bo_state* s, uint32_t ea, int line_changed)
+{
+    if (ea != s->last_ea || line_changed) {
+        s->last_ea = ea;
+        s->unchanged = 0;
+        return SPU_LLAR_YI_NONE;
+    }
+    if (s->unchanged < UINT32_MAX) s->unchanged++;
+    if (s->unchanged < SPU_LLAR_YI_START) return SPU_LLAR_YI_NONE;
+    if ((s->unchanged & (SPU_LLAR_YI_SWITCH_EVERY - 1u)) == 0u) return SPU_LLAR_YI_SWITCH;
+    return SPU_LLAR_YI_PAUSE;
+}
+
 #endif /* PS3RECOMP_SPU_LLAR_BACKOFF_H */

@@ -3707,6 +3707,7 @@ static int apso_enabled(void)
     return s_apso_on;
 }
 
+static u32 s_vpfp_mut;   /* defined with its initialiser below; the worker bumps it on publish */
 static DWORD WINAPI apso_worker(LPVOID arg)
 {
     static int logged = 0;
@@ -3772,6 +3773,7 @@ static DWORD WINAPI apso_worker(LPVOID arg)
             int found = 0;
             for (int i = 0; i < s_d3d.vp_fp_n; i++) {
                 if (s_d3d.vp_fp[i].job != j->ticket) continue;
+                s_vpfp_mut++;            /* a pending NULL became a PSO: prepass results and memos must re-resolve */
                 s_d3d.vp_fp[i].pso = p;
                 s_d3d.vp_fp[i].job = 0;
                 found = 1;
@@ -3795,6 +3797,10 @@ static void apso_init_once(void)
     if (apso_enabled()) {
         s_apso_thread = CreateThread(NULL, 0, apso_worker, NULL, 0, NULL);
         if (!s_apso_thread) s_apso_on = 0;   /* no thread: stay synchronous */
+        /* Round 29: the background D3DCompile must never take a core from the SPURS barrier threads, PPU threads
+         * or the render thread. At normal priority, one compile on a 6-core Series S starved the sixth SPURS
+         * peer for ~5 s (the GETLLAR freezes). Below-normal lets Windows run it only on a spare core. */
+        if (s_apso_thread) SetThreadPriority(s_apso_thread, THREAD_PRIORITY_BELOW_NORMAL);
         fprintf(stderr, "[PSO-ASYNC] worker %s\n", s_apso_thread ? "started" : "failed");
     }
 }
@@ -3859,9 +3865,9 @@ static int        s_vpfi_n = -1;          /* vp_fp_n the chains were built for *
 static u32        s_vpfp_mut = 0;
 /* 1-entry last-hit memo: the entry index, the membership counter and the full
  * key it was recorded under. */
-static int        s_vpfp_last_idx = -1;
-static u32        s_vpfp_last_mut = 0;
-static VPFPEntry  s_vpfp_last_key;
+static _Thread_local int        s_vpfp_last_idx = -1;   /* Round 29: set on EVERY hit and insert (was lost on shared hits) */
+static _Thread_local u32        s_vpfp_last_mut = 0;
+static _Thread_local VPFPEntry  s_vpfp_last_key;
 static unsigned vpfi_bucket(u32 h)
 {
     return (h ^ (h >> 12)) & 4095u;
@@ -4150,6 +4156,7 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
                 continue;
             vpfp_touch(i);
             hit_pso = s_d3d.vp_fp[i].pso; hit = 1;
+            s_vpfp_last_idx = i; s_vpfp_last_mut = s_vpfp_mut; s_vpfp_last_key = want;
             break;
         }
     }
@@ -4825,6 +4832,7 @@ store:   /* fail paths arrive with pso == NULL; the entry below still gets
     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
     s_d3d.vp_fp[s_d3d.vp_fp_n].job     = async_job ? async_job->ticket : 0;
     s_d3d.vp_fp_n++;
+    s_vpfp_last_idx = s_d3d.vp_fp_n - 1; s_vpfp_last_mut = s_vpfp_mut; s_vpfp_last_key = want;
     if (async_job) apso_enqueue_locked(async_job);
     ReleaseSRWLockExclusive(&s_vpfp_lock);
     return pso;
@@ -6617,6 +6625,12 @@ static u32 s_srv_reuse = 0;                       /* [FIFO-SPLIT] window */
 /* SRV dedup, per prepass (s_srv_pend_gen). s_srv_win_of[d] is the window draw d
  * binds in the execute pass: its own (_d) or an earlier identical draw's. */
 static u32 s_srv_win_of[MAX_DRAWS];
+/* Round 29: the prepass PSO lookup of draw d, reused by execute (no second lookup). s_draw_pso_ok[d] is set
+ * by the prepass and cleared at each frame start. execute reuses the pointer only while s_vpfp_mut is unchanged
+ * (an insert or eviction would Release it, and a publish changes a pending NULL). Otherwise execute looks up. */
+static ID3D12PipelineState* s_draw_pso[MAX_DRAWS];
+static u32 s_draw_pso_mut[MAX_DRAWS];
+static unsigned char s_draw_pso_ok[MAX_DRAWS];
 /* Task 2a: per draw, the TEX_DEPTH units whose window slot was blanked in the
  * prepass (they are part of the dedup key, so every draw with the same blank
  * pattern shares one table). The execute pass skips its private copy for them. */
@@ -7892,6 +7906,7 @@ static void zp_frame_submitted(u64 fence_value)
 
 static int render_frame_body(void)
 {
+    memset(s_draw_pso_ok, 0, sizeof s_draw_pso_ok);   /* Round 29: no prepass result carries into this frame */
     /* Overlay Present may have advanced the chain an odd number of times.
      * Resync BEFORE choosing the allocator, fence or transition resource. */
     if (rsx_d3d12_resync_swapchain() != 0) return 0;   /* device lost: batch stays pending */
@@ -8679,12 +8694,17 @@ prep_reuse_done:
           }
         }
         double _ps0 = perf_on() ? perf_now() : 0.0;
-        if (dr->fp_addr) vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
-                                       dr_num_rts(dr),
-                                       dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
-                                                  : DXGI_FORMAT_R8G8B8A8_UNORM,
-                                       dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr),
-                                       dr->zs_key, fp_force_want(dr), dr);
+        if (dr->fp_addr) {
+            /* Round 29: keep the result for execute instead of discarding it (the second lookup per draw). */
+            s_draw_pso[_d] = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
+                                           dr_num_rts(dr),
+                                           dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
+                                                      : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                           dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr),
+                                           dr->zs_key, fp_force_want(dr), dr);
+            s_draw_pso_mut[_d] = __atomic_load_n(&s_vpfp_mut, __ATOMIC_RELAXED);
+            s_draw_pso_ok[_d] = 1;
+        }
         if (perf_on()) s_perf_pso += perf_now() - _ps0;
     }
 
@@ -9124,14 +9144,20 @@ prep_reuse_done:
                 }
                 /* Per-draw pipeline: prefer the guest's own compiled FP; fall
                  * back to the hardcoded atlas/colour PS pair. */
-                ID3D12PipelineState* dpso =
-                    dr->fp_addr ? vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
-                                                dr_num_rts(dr),
-                                                dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
-                                                           : DXGI_FORMAT_R8G8B8A8_UNORM,
-                                                dr->fp_ctrl, dr->cmask, dr->cull,
-                                                dr_cube_mask(dr), dr->zs_key,
-                                                fp_force_want(dr), dr) : NULL;
+                ID3D12PipelineState* dpso = NULL;
+                if (dr->fp_addr) {
+                    if (s_draw_pso_ok[d] &&
+                        s_draw_pso_mut[d] == __atomic_load_n(&s_vpfp_mut, __ATOMIC_RELAXED))
+                        dpso = s_draw_pso[d];   /* the prepass result: no membership change since it was taken */
+                    else
+                        dpso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
+                                             dr_num_rts(dr),
+                                             dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
+                                                        : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                             dr->fp_ctrl, dr->cmask, dr->cull,
+                                             dr_cube_mask(dr), dr->zs_key,
+                                             fp_force_want(dr), dr);
+                }
                 if (dr->fp_addr && !dpso) continue;
                 dl_set_pso(dpso ? dpso : vpso);
                 dl_set_stencil(dr->stencil_ref & 0xFFu);

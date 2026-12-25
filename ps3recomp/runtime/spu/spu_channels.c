@@ -983,6 +983,37 @@ static __attribute__((noinline)) void spu_llar_bo_wait(int act)
 #endif
 }
 
+/* DES_SPU_LLAR_YIELD (spu_llar_backoff.h, yield-only relief): default ON on every platform, including
+ * PS3RECOMP_UWP. DES_SPU_LLAR_YIELD=0 disables it. It never sleeps. Read once and cached. */
+static inline int spu_llar_yield_on(void)
+{
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("DES_SPU_LLAR_YIELD");
+        v = (e && *e == '0') ? 0 : 1;
+        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* The yield-only state, separate from t_llar_bo so the two relief modes never share a counter. */
+static SPU_THREAD_LOCAL spu_llar_bo_state t_llar_yi = SPU_LLAR_BO_STATE_INIT;
+
+/* The yield-only action, out of line, after the line lock is released. PAUSE is a pause hint; SWITCH adds a
+ * yield to a ready thread. Neither sleeps: no PS3_HIRES_PAUSE_US and no Sleep (the 0.26 FPS regression). */
+static __attribute__((noinline)) void spu_llar_yi_wait(int act)
+{
+    YieldProcessor();
+    if (act == SPU_LLAR_YI_SWITCH) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+
 /* fix 114: spu_mfc_atomic after its classification, shared by spu_mfc_atomic and the lifted-code entries
  * spu_wrch_mfc_getllar / spu_wrch_mfc_putllc / spu_wrch_light. One function, so its function-local
  * statics (the PS3_LOG_FIRST caps, the [spu-spin] counter) stay one object whichever entry inlines it.
@@ -1102,12 +1133,14 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
          * It is taken from the same register copy that fills ls and resv_line, before the snapshot is overwritten. */
         /* bo_on is read once here. Off (the default) takes the plain copy, with no compare. */
         const int bo_on = spu_spin_backoff_on();
+        /* The yield-only relief (default on) also needs line_changed, so the compare runs when either is on. */
+        const int cmp_on = bo_on | spu_llar_yield_on();
         int line_changed = 0;
         {   typedef uint8_t spu_llar16 __attribute__((vector_size(16), aligned(1), may_alias));
             const volatile spu_llar16* const src = (const volatile spu_llar16*)mem;
             spu_llar16* const dl = (spu_llar16*)ls;
             spu_llar16* const ds = (spu_llar16*)ctx->resv_line;
-            if (__builtin_expect(bo_on, 0)) {
+            if (__builtin_expect(cmp_on, 0)) {
                 for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) {
                     const spu_llar16 v = src[i];
                     uint64_t old[2], nw[2];
@@ -1151,6 +1184,11 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
          * unlock, so the thread never yields or pauses while it holds spu_lockline_lock(). */
         { const int act = spu_llar_backoff_step(&t_llar_bo, ea, line_changed, bo_on);
           if (__builtin_expect(act != SPU_LLAR_BO_NONE, 0)) spu_llar_bo_wait(act); }
+        /* Yield-only relief (DES_SPU_LLAR_YIELD): only when the opt-in backoff is off, so the two never both act. */
+        if (!bo_on && spu_llar_yield_on()) {
+            const int yi = spu_llar_yield_step(&t_llar_yi, ea, line_changed);
+            if (__builtin_expect(yi != SPU_LLAR_YI_NONE, 0)) spu_llar_yi_wait(yi);
+        }
         /* SPU_LLARWATCH (fix 77: out of line). */
         if (spu_wrch_diag_on()) spu_atomic_diag_llarwatch(ctx, ea, lsa, ls, mem);
         return 1;

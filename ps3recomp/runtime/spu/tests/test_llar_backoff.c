@@ -79,6 +79,44 @@ int main(void)
     /* The threshold constants are the ones the spec names. */
     CHECK(SPU_LLAR_BO_YIELD_AT == 256u && SPU_LLAR_BO_PAUSE_AT == 1024u);
 
+    /* ---- Yield-only relief (spu_llar_yield_step) ---- */
+    CHECK(SPU_LLAR_YI_START == 4096u && SPU_LLAR_YI_SWITCH_EVERY == 1024u);
+
+    /* Fewer than 4096 unchanged reads: NONE every time (fast locks and short polls are untouched). */
+    spu_llar_bo_state y = SPU_LLAR_BO_STATE_INIT;
+    CHECK(spu_llar_yield_step(&y, EA_A, 0) == SPU_LLAR_YI_NONE);   /* first read: a reset */
+    int early = 0;
+    for (unsigned i = 1; i < 4096; i++)                            /* reads 1..4095 */
+        if (spu_llar_yield_step(&y, EA_A, 0) != SPU_LLAR_YI_NONE) early++;
+    CHECK(early == 0 && y.unchanged == 4095u);
+
+    /* Read 4096 is the first SWITCH; 4097..5119 are PAUSE; 5120 is SWITCH again (every 1024th). */
+    CHECK(spu_llar_yield_step(&y, EA_A, 0) == SPU_LLAR_YI_SWITCH);        /* 4096 */
+    CHECK(spu_llar_yield_step(&y, EA_A, 0) == SPU_LLAR_YI_PAUSE);         /* 4097 */
+    int pauses = 0, switches = 0;
+    for (unsigned i = 4098; i <= 5120; i++) {                              /* reads 4098..5120 */
+        const int a = spu_llar_yield_step(&y, EA_A, 0);
+        if (a == SPU_LLAR_YI_PAUSE) pauses++;
+        if (a == SPU_LLAR_YI_SWITCH) switches++;
+    }
+    CHECK(switches == 1 && pauses == 1022 && y.unchanged == 5120u);      /* only 5120 switches */
+
+    /* Over a long run, the switch count is exactly one per 1024 reads. */
+    int sw = 0;
+    for (unsigned i = 0; i < 1024 * 16; i++)
+        if (spu_llar_yield_step(&y, EA_A, 0) == SPU_LLAR_YI_SWITCH) sw++;
+    CHECK(sw == 16);
+
+    /* Any changed byte resets straight to NONE, and so does a different ea. */
+    CHECK(spu_llar_yield_step(&y, EA_A, 1) == SPU_LLAR_YI_NONE && y.unchanged == 0);
+    run_unchanged(&y, EA_A, 1);
+    CHECK(spu_llar_yield_step(&y, EA_B, 0) == SPU_LLAR_YI_NONE && y.unchanged == 0 && y.last_ea == EA_B);
+
+    /* The yield state is its own object: the opt-in backoff state is not touched by it. */
+    spu_llar_bo_state o = SPU_LLAR_BO_STATE_INIT;
+    spu_llar_yield_step(&o, EA_A, 0);
+    CHECK(o.unchanged == 0 && o.last_ea == EA_A);
+
     printf("test_llar_backoff: %d checks, %d failures\n", checks, fails);
     printf(fails ? "FAILED\n" : "ok all llar backoff checks\n");
     return fails ? 1 : 0;
