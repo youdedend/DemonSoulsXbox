@@ -1,16 +1,20 @@
-// ui_theme.h -- the port's single source of colour, type scale and TV spacing.
+// ui_theme.h -- the port's single source of colour, Liquid Glass materials,
+// type scale and 10-foot TV spacing.
 //
 // Every screen, hint bar and OSD colour in this build comes from here; there
 // are no raw hex literals in widget code. The palette is the Demon's Souls
-// 10-foot theme: near-black fog background, muted gold accent, warm bone text.
+// Nexus Obsidian Liquid Glass theme: deep Boletaria fog backdrop, smoked
+// translucent glass slabs with top specular rim highlights, muted antique-gold
+// refraction accents, and warm bone text.
 //
-//   bg            #0E1014   full-bleed backdrop, fog and vignette sit on it
-//   accent        #D4A44A   focus ring, ENCRYPTED state, active tab
+//   bg            #0E1014   full-bleed backdrop, Boletaria art and fog sit on it
+//   accent        #D4A44A   focus ring, ENCRYPTED state, active pill, specular warm tint
 //   textPrimary   #F2EFE9   headings, values
 //   textMuted     #B4B0A8   secondary text, hints
 //
-// The other tokens (surfaces, border, status colours) are derived from those
-// four and are verified against WCAG AA in xbox/ui/tests/test_theme_contrast.cpp.
+// The other tokens (glass surfaces, specular rims, border, status colours) are
+// derived from those four and verified against WCAG AA in
+// xbox/ui/tests/test_theme_contrast.cpp.
 //
 // Sizes are authored at a 1920x1080 baseline and scaled by the caller with
 // `ScaleFor(height)`, so a 4K output gets proportionally larger type instead
@@ -32,8 +36,7 @@ namespace xbox::ui {
 
 struct Rgba8 { uint8_t r, g, b, a; };
 
-// WCAG 2.x relative luminance: sRGB is linearised first (the 2.4 exponent was
-// missing in an earlier revision, which made every ratio below wrong).
+// WCAG 2.x relative luminance: sRGB is linearised first.
 inline double RelativeLuminance(Rgba8 c) noexcept {
     auto lin = [](uint8_t v) {
         const double s = v / 255.0;
@@ -48,23 +51,30 @@ inline double ContrastRatio(Rgba8 a, Rgba8 b) noexcept {
     return (hi + 0.05) / (lo + 0.05);
 }
 
-// The theme. One instance; mirrored in DESIGN.md.
+// The theme. One instance; mirrored in DESIGN.md and ui_theme_c.h.
 struct ThemeTokens {
     // Surfaces, darkest to lightest.
     Rgba8 bg              { 0x0E, 0x10, 0x14, 0xFF };  // #0E1014 fog-dark backdrop
-    Rgba8 surface         { 0x17, 0x1A, 0x20, 0xFF };  // #171A20 status card, panels
-    Rgba8 surfaceElevated { 0x1E, 0x22, 0x29, 0xFF };  // #1E2229 focused tile fill
-    Rgba8 border          { 0x3A, 0x40, 0x4A, 0xFF };  // #3A404A hairlines
-    Rgba8 accentSoft      { 0x3A, 0x30, 0x20, 0xFF };  // #3A3020 gold wash behind focus
+    Rgba8 surface         { 0x17, 0x1A, 0x20, 0xFF };  // #171A20 smoked glass body tint
+    Rgba8 surfaceElevated { 0x1E, 0x22, 0x29, 0xFF };  // #1E2229 elevated glass capsule / pill
+    Rgba8 border          { 0x3A, 0x40, 0x4A, 0xFF };  // #3A404A outer glass edge hairline
+    Rgba8 accentSoft      { 0x3A, 0x30, 0x20, 0xFF };  // #3A3020 warm gold refraction behind focus
+
+    // Liquid Glass optical highlights & shadows (composited over frosted plate + surface tint).
+    Rgba8 glassRimTop     { 0xFF, 0xF8, 0xEA, 0x38 };  // top specular crest (warm ivory sheen)
+    Rgba8 glassRimSide    { 0xD8, 0xE2, 0xF0, 0x1A };  // cool lateral edge refraction
+    Rgba8 glassSheen      { 0xFF, 0xFD, 0xF8, 0x12 };  // upper-third inner glass reflection wash
+    Rgba8 glassShadow     { 0x04, 0x06, 0x09, 0x90 };  // deep ambient contact shadow beneath slabs
+    Rgba8 glassPill       { 0x12, 0x15, 0x1B, 0xD8 };  // floating nav & footer capsule glass base
 
     // Type.
-    Rgba8 textPrimary     { 0xF2, 0xEF, 0xE9, 0xFF };  // #F2EFE9
-    Rgba8 textMuted       { 0xB4, 0xB0, 0xA8, 0xFF };  // #B4B0A8
+    Rgba8 textPrimary     { 0xF2, 0xEF, 0xE9, 0xFF };  // #F2EFE9 warm bone primary text
+    Rgba8 textMuted       { 0xB4, 0xB0, 0xA8, 0xFF };  // #B4B0A8 secondary labels & hints
 
     // Accent and status. READY uses success, ENCRYPTED uses accent, NOT FOUND
     // uses danger (a crimson lifted until it clears 3:1 on surface).
-    Rgba8 accent          { 0xD4, 0xA4, 0x4A, 0xFF };  // #D4A44A
-    Rgba8 focusRing       { 0xD4, 0xA4, 0x4A, 0xFF };  // #D4A44A
+    Rgba8 accent          { 0xD4, 0xA4, 0x4A, 0xFF };  // #D4A44A antique Boletaria gold
+    Rgba8 focusRing       { 0xD4, 0xA4, 0x4A, 0xFF };  // #D4A44A focus border & active capsule
     Rgba8 danger          { 0xE8, 0x70, 0x5F, 0xFF };  // #E8705F
     Rgba8 success         { 0x7F, 0xBF, 0x7A, 0xFF };  // #7FBF7A
     Rgba8 buttonA         { 0x10, 0x7C, 0x10, 0xFF };  // Xbox A green
@@ -82,6 +92,11 @@ struct ThemeTokens {
     // 5% TV overscan safe area at 1080p.
     int safeX      = 96;
     int safeY      = 54;
+
+    // Liquid Glass corner radii (px at 1080p).
+    int glassRadiusLg = 22;
+    int glassRadiusMd = 14;
+    int glassRadiusPill = 26;
 
     // Focus/animation timing: one cohesive exponential ease-out.
     int focusMs    = 160;

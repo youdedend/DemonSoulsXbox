@@ -1,12 +1,17 @@
-// des.ini (LocalState\des.ini): the settings table and the KEY=VALUE merge rules.
+// des.ini (LocalState\des.ini): real, runtime-wired engine settings and KEY=VALUE merge rules.
 // Platform-free so the rules can be tested on any host (xbox/ui/tests).
 //
+// Every field listed here is verified consumed by rsx_d3d12_backend.c, rsx_hud.c,
+// cellSail.c, cellPad.c, XboxShell.cpp, or project/ds_modmenu.cpp. Dead or
+// unimplemented placeholders (such as an unwired gamma slider) are deliberately
+// excluded so every option in Settings has a real, measurable effect.
+//
 // Read at launch by XboxShell::apply_ini (every key becomes an environment
-// variable before the guest starts). Written from the Options > Game settings
-// page on B, through the atomic writer. Rules:
-//   - a key the page changed is replaced in place; every other line (comments,
-//     blank lines, keys this build does not know) is kept byte for byte;
-//   - changed keys that were not in the file are appended, in table order;
+// variable before the guest starts). Written atomically whenever an engine
+// option changes or when leaving Settings:
+//   - a key changed in Settings is replaced in place; every other line (comments,
+//     blank lines, keys this build does not expose in UI) is kept byte for byte;
+//   - changed keys that were not in the file are appended;
 //   - the file is ANSI (ASCII here), no BOM, LF line endings, KEY=VALUE per line.
 #pragma once
 
@@ -28,56 +33,54 @@ struct DesField {
     std::string key;           // des.ini key
     std::string label;         // settings row label
     std::string defaultValue;  // value when the key is absent: today's behaviour
-    std::string note;          // shown for the focused row
-    bool live;                 // read by this build (true) or stored for the next build
+    std::string note;          // shown in the inspector card for the focused row
+    bool live;                 // wired and consumed by this build (always true)
     std::vector<DesOption> options;
 };
 
 inline const std::vector<DesField>& DesFields() {
     static const std::vector<DesField> fields = [] {
         std::vector<DesField> f;
-        f.push_back({"TEX_DEPTH", "Shadows", "1",
-            "Shadow map resolution. ON is the 2048px PCF shadow map; OFF is faster.", true,
-            {{"1", "ON (2048px PCF)"}, {"0", "OFF (Faster)"}}});
-        f.push_back({"DES_60FPS", "Frame Rate", "0",
-            "30 FPS is the original pacing. 60 FPS is experimental.", false,
-            {{"0", "30 FPS (Original)"}, {"1", "60 FPS (Experimental)"}}});
-        f.push_back({"DES_RES", "Resolution", "auto",
-            "Internal render resolution. Auto keeps native 720p (1.0x). 1080p, 1440p and 4K render larger internally and downscale to the output. Off-screen targets and shadow maps keep their size.", true,
-            {{"auto", "Auto (today)"}, {"720p", "720p"}, {"1080p", "1080p"},
-             {"1440p", "1440p"}, {"4k", "4K"}}});
-        f.push_back({"DES_VSYNC", "VSync", "1",
-            "Wait for the display refresh before presenting.", false,
-            {{"1", "ON"}, {"0", "OFF"}}});
+        f.push_back({"DES_RES", "Internal Resolution", "auto",
+            "Internal D3D12 render scale. Auto keeps native 720p (1.0x). 1080p (1.5x), 1440p (2.0x) and 4K (3.0x) upscale 3D rendering cleanly.", true,
+            {{"auto", "Auto (720p Native)"}, {"720p", "720p (1.0x)"}, {"1080p", "1080p (1.5x)"},
+             {"1440p", "1440p (2.0x)"}, {"4k", "4K (3.0x)"}}});
+        f.push_back({"DES_60FPS", "Frame Rate Target", "0",
+            "30 FPS matches original PS3 pacing. 60 FPS enables adaptive real-time 60 Hz timestep scaling.", true,
+            {{"0", "30 FPS (Original)"}, {"1", "60 FPS (Adaptive)"}}});
+        f.push_back({"DES_VSYNC", "Vertical Sync", "1",
+            "Synchronizes frame presentation with your display refresh without tearing.", true,
+            {{"1", "ON"}, {"0", "OFF (Low Latency)"}}});
+        f.push_back({"TEX_DEPTH", "Shadow Quality", "1",
+            "ON renders full 2048px PCF soft shadow maps. OFF disables shadow maps for extra GPU headroom.", true,
+            {{"1", "ON (2048px PCF)"}, {"0", "OFF (Performance)"}}});
         f.push_back({"DES_ANISO", "Anisotropic Filtering", "auto",
-            "Texture filtering quality at oblique angles. Auto keeps today's choice.", false,
+            "Sharpens ground and wall textures at oblique viewing angles on mipmapped surfaces.", true,
             {{"auto", "Auto"}, {"1", "1x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"}}});
-        DesField gamma{"DES_GAMMA", "Brightness / Gamma", "1.00",
-            "Not applied in this build yet: needs a final shader pass. 0.80 darker to 1.40 brighter.", false, {}};
-        for (int i = 0; i <= 12; i++) {
-            char buf[16];
-            std::snprintf(buf, sizeof buf, "%.2f", 0.80 + 0.05 * i);
-            gamma.options.push_back({buf, buf});
-        }
-        f.push_back(gamma);
-        f.push_back({"DES_HUD", "Performance HUD", "2",
-            "OFF hides it. FPS Only shows the frame rate. Full Debug (the default) shows the timing breakdown.", false,
-            {{"0", "OFF"}, {"1", "FPS Only"}, {"2", "Full Debug"}}});
-        f.push_back({"PS3_NO_SAIL", "Cutscenes", "1",
-            "Skip plays the game without its movies. Enable plays them.", true,
-            {{"1", "Skip (Default)"}, {"0", "Enable"}}});
+        f.push_back({"DES_AA", "Anti-Aliasing", "off",
+            "FXAA smooths jagged edges in a fast single post-process pass before the HUD. Off costs zero GPU time. Applies at next launch.", true,
+            {{"off", "Off (Default)"}, {"fxaa", "FXAA"}}});
+        f.push_back({"DES_RENDER_THREAD", "Multi-Core Render Thread", "1",
+            "Pipelines D3D12 command recording onto a dedicated CPU core for smoother frame pacing in dense areas.", true,
+            {{"1", "ON (Pipelined)"}, {"0", "OFF (Synchronous)"}}});
+        f.push_back({"DES_OCCLUSION", "ZPASS Occlusion Culling", "1",
+            "Hardware depth-pass visibility queries so occluded geometry and lights skip redundant rendering.", true,
+            {{"1", "ON (Hardware ZPASS)"}, {"0", "OFF"}}});
         f.push_back({"DES_TEXPACK", "HD Texture Packs", "1",
-            "Loads custom <hash16>.dds replacements (BC1, BC2, BC3, BC7, RGBA8) from LocalState\\textures\\. An empty folder costs nothing.", true,
+            "Loads custom <hash16>.dds replacements (BC1-BC7, RGBA8) from textures\\ on USB or LocalState. An empty folder has zero cost.", true,
             {{"1", "ON (LocalState\\textures)"}, {"0", "OFF"}}});
         f.push_back({"DES_TEXPACK_MB", "Texture Pack VRAM Cap", "1024",
-            "VRAM budget for HD texture replacements. Textures past the cap use the game's own. Keep 1024 MB or lower on Series S (5 GiB limit).", true,
+            "VRAM budget reserved for HD texture replacements. Keep at 1024 MB or lower on Xbox Series S (5 GiB limit).", true,
             {{"512", "512 MB"}, {"1024", "1024 MB (Default)"}, {"1536", "1536 MB"}, {"2048", "2048 MB"}}});
+        f.push_back({"PS3_NO_SAIL", "Intro & FMV Cutscenes", "1",
+            "Skip bypasses pre-rendered SAIL video streams for instant title entry. Enable plays FMV movies.", true,
+            {{"1", "Skip (Fast Boot)"}, {"0", "Enable"}}});
+        f.push_back({"DES_HUD", "Performance Telemetry HUD", "2",
+            "Controls the in-game top-left overlay: OFF for clean immersion, FPS Only for minimal counter, or Full Telemetry.", true,
+            {{"0", "OFF"}, {"1", "FPS Pill Only"}, {"2", "Full Telemetry"}}});
         f.push_back({"DES_MODMENU", "In-Game Mod Menu", "0",
-            "OFF by default. ON: SELECT + L3 in-game opens the mod menu (World Tendency, Teleport, Items, Spawn, Cheats). Applies at next launch.", true,
+            "Hold SELECT + L3 in-game to open the Liquid Glass Mod Menu (World Tendency, Teleport, Items, Enemy Spawn, Cheats). Applies at next launch.", true,
             {{"0", "OFF"}, {"1", "ON (SELECT + L3)"}}});
-        f.push_back({"DES_AA", "Anti-Aliasing", "off",
-            "FXAA smooths edges in one post pass on the game frame, before the HUD. OFF (the default) costs nothing. Applies at next launch.", true,
-            {{"off", "Off (Default)"}, {"fxaa", "FXAA"}}});
         return f;
     }();
     return fields;

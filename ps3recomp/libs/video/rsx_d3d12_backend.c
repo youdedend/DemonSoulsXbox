@@ -59,6 +59,7 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include "rsx_hud.h"
+#include "rsx_menu.h"
 #include "rsx_ovl_image.h"   /* ps3_overlay_image picture (UWP: boss rush timer) */
 
 /* Link libraries */
@@ -9437,7 +9438,7 @@ skip_dump_consider: ;
       if (hud < 0) { const char* e = getenv("DES_HUD");   /* des.ini: 0 off, 1 FPS only, 2 full */
                      if (e && *e) hud = atoi(e) != 0;
                      else { e = getenv("HUD"); hud = e ? atoi(e) : 1; } }
-      if (hud && s_d3d.rtv_heap && s_d3d.cmd_list) {
+      if ((hud || g_rsx_menu.open) && s_d3d.rtv_heap && s_d3d.cmd_list) {
           dl_reset();
           D3D12_CPU_DESCRIPTOR_HANDLE hrtv = {0};
           s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &hrtv);

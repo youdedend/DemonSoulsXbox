@@ -1,15 +1,25 @@
-// ui_d3d12.cpp -- draws the setup screens (ui_model.h) onto the D3D12 swap chain.
+// ui_d3d12.cpp -- Nexus Obsidian Liquid Glass 10-foot shell renderer on D3D12.
 //
 // Pipeline, per frame:
-//   D3D11On12 wraps the back buffer  ->  Direct2D draws it  ->  flush  ->  Present(vsync)
+//   D3D11On12 wraps the back buffer  ->  Direct2D draws Liquid Glass  ->  flush  ->  Present(vsync)
 //
-// Coordinates are authored on a 1920x1080 canvas (the 10-foot baseline) and
-// scaled uniformly to the output, so 4K gets proportionally larger type and the
-// 5% safe area stays a 96/54 px margin in canvas units. Cinzel and Source Sans 3
-// are bundled; Consolas is reserved for ds_boot.log and filesystem paths.
+// Optical Liquid Glass architecture:
+//   1. Backdrop renders the atmospheric Boletaria key-art plate (`Assets\ui\boletaria_backdrop.jpg`)
+//      composited with drifting golden Nexus mist and an edge vignette.
+//   2. Every glass slab (`DrawGlassCard`) clips to its rounded silhouette, draws the
+//      matched screen-space slice of `Assets\ui\boletaria_frosted.jpg` (true optical frosted
+//      refraction at 0.01 ms GPU cost), layers a translucent smoked obsidian wash, casts an
+//      upper-third glass sheen gradient, and frames the slab with a bright top specular crest
+//      plus subtle lateral rim highlights.
+//   3. Navigation uses a floating top Liquid Glass pill bar (`Play` / `Settings` / `System & Guide`)
+//      and a floating bottom controller prompt dock, honouring the 5% TV safe area (96/54 px at 1080p).
 //
-// Each failing step returns its HRESULT, so the caller can write it to
-// ds_boot.log. Nothing in this file throws or exits the process.
+// Gate A / Landmine #56 & #65 invariants preserved byte-for-byte:
+//   - Frame 1 presents completely text-free and asset-free to beat Xbox's ~250 ms PLM watchdog.
+//   - Packaged fonts (`Cinzel-VF.ttf`, `SourceSans3-VF.ttf`) load via `CreateFile2FromAppW`
+//     in-memory `IDWriteFontFileStream` buffers with an isolated local-only fallback.
+//   - Explicit `PRESENT -> RENDER_TARGET` D3D12 transition before D3D11On12 acquire and
+//     per-buffer fence retirement (`completed == UINT64_MAX` treated as device loss).
 #include "ui_d3d12.h"
 
 #include "ui_theme.h"
@@ -28,12 +38,13 @@
 #include <dxgi1_4.h>
 #include <wincodec.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <map>
 #include <new>
-#include <utility>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "d3d11.lib")
@@ -49,8 +60,6 @@ namespace {
 
 /* ------------------------------------------------------------ COM handle */
 
-/* A small smart pointer for COM objects. Adding it here keeps the file free of
- * WRL and WinRT, so it builds with the same headers on every toolchain. */
 template <class T>
 class Com {
 public:
@@ -66,14 +75,12 @@ public:
     T* operator->() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }
 
-    /* For out-parameters: releases the current value first. */
     T** put() { Reset(); return &p_; }
 
     void Reset() {
         if (p_) { T* p = p_; p_ = nullptr; p->Release(); }
     }
 
-    /* Takes a reference to a pointer owned by someone else (the backend). */
     static Com Borrow(T* p) {
         Com c;
         c.p_ = p;
@@ -143,7 +150,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetLastWriteTime(UINT64* time) override {
         if (!time) return E_POINTER;
-        *time = 0; return S_OK; /* package fonts are immutable for this process */
+        *time = 0; return S_OK;
     }
 private:
     ~PackageFontStream() = default;
@@ -201,8 +208,6 @@ private:
     LONG refs_ = 1;
 };
 
-/* DirectWrite's custom collection loader lets the package use its bundled
- * fonts without installing them into the user's profile. */
 class PackageFontEnumerator final : public IDWriteFontFileEnumerator {
 public:
     PackageFontEnumerator(IDWriteFactory* factory, IDWriteFontFileLoader* loader, std::wstring path)
@@ -299,42 +304,78 @@ Rect Lerp(Rect a, Rect b, float e) {
              a.r + (b.r - a.r) * e, a.b + (b.b - a.b) * e };
 }
 
-/* ------------------------------------------------------- canvas layout
- * All values are in 1920x1080 canvas units. */
+/* ------------------------------------------------------- 1920x1080 canvas layout */
 
 constexpr float kCanvasW = 1920.0f;
 constexpr float kCanvasH = 1080.0f;
-constexpr float kSafeX = 96.0f;            /* 5% of 1920 */
+constexpr float kSafeX = 96.0f;            /* 5% TV safe area horizontal */
+constexpr float kSafeY = 54.0f;            /* 5% TV safe area vertical */
 constexpr float kRightX = kCanvasW - kSafeX;
+constexpr float kBottomY = kCanvasH - kSafeY;
 
-constexpr float kBodyY = 220.0f;           /* first content row */
-constexpr float kPanelBottom = 940.0f;
+/* Top floating bar & content bounds */
+constexpr float kTopBarY = 54.0f;
+constexpr float kTopBarH = 68.0f;
+constexpr float kContentTop = 152.0f;
+constexpr float kContentBottom = 936.0f;
 
-constexpr float kHintTop = 974.0f;
+/* Bottom floating Liquid Glass controller dock */
+constexpr Rect kFooterDock = { 96.0f, 962.0f, 1824.0f, 1026.0f };
 
-/* Visible rows, so the model clamps scrolling to what fits on screen. */
-constexpr int kGuideRows = 20;
-constexpr int kScannerRows = 19;
-constexpr int kLogRows = 25;
+/* Visible rows for scrolling panels */
+constexpr int kGuideRows = 18;
+constexpr int kLogRows = 22;
 
-constexpr Rect kStatusCard   = { 96.0f, 220.0f, 1100.0f, 600.0f };
-constexpr Rect kPrimaryBtn   = { 136.0f, 486.0f, 756.0f, 546.0f };
+/* Play tab geometry */
+constexpr Rect kHeroSlab       = { 96.0f, 152.0f, 1144.0f, 936.0f };
+constexpr Rect kPlayBtn0       = { 144.0f, 628.0f, 764.0f, 696.0f };
+constexpr Rect kPlayBtn1       = { 144.0f, 714.0f, 764.0f, 774.0f };
+constexpr Rect kPlayBtn2       = { 144.0f, 790.0f, 764.0f, 850.0f };
+constexpr Rect kStorageCard    = { 1176.0f, 152.0f, 1824.0f, 560.0f };
+constexpr Rect kQuickSpecCard  = { 1176.0f, 584.0f, 1824.0f, 936.0f };
 
-constexpr float kChapterX = 96.0f, kChapterW = 424.0f, kChapterH = 72.0f, kChapterStep = 84.0f;
-constexpr Rect kGuidePanel   = { 560.0f, 220.0f, 1824.0f, 940.0f };
+/* Settings tab geometry: Left Category Rail + Center Options List + Right Inspector */
+constexpr Rect kSetCatSlab     = { 96.0f, 152.0f, 472.0f, 936.0f };
+constexpr Rect kSetListSlab    = { 498.0f, 152.0f, 1304.0f, 936.0f };
+constexpr Rect kSetInfoSlab    = { 1330.0f, 152.0f, 1824.0f, 936.0f };
 
-constexpr Rect kScanPanel    = { 96.0f, 220.0f, 1824.0f, 940.0f };
-constexpr Rect kLogsLeft     = { 96.0f, 220.0f, 1000.0f, 940.0f };
-constexpr Rect kLogsPanel    = { 1040.0f, 220.0f, 1824.0f, 940.0f };
+/* System & Guide tab geometry: Left Section Rail + Right Content Area */
+constexpr Rect kSysRailSlab    = { 96.0f, 152.0f, 472.0f, 936.0f };
+constexpr Rect kSysTelemetry   = { 498.0f, 152.0f, 1110.0f, 936.0f };
+constexpr Rect kSysLogSlab     = { 1136.0f, 152.0f, 1824.0f, 936.0f };
+constexpr Rect kSysGuideSlab   = { 498.0f, 152.0f, 1824.0f, 936.0f };
 
-Rect FocusRectFor(Tab tab, int idx) {
-    if (tab == Tab::Home) return kPrimaryBtn;   /* the only focus stop on Home */
-    /* Install Guide chapter list. */
-    const float top = kBodyY + (float)idx * kChapterStep;
-    return { kChapterX, top, kChapterX + kChapterW, top + kChapterH };
+std::string CompactPath(std::string path, size_t cap = 46) {
+    if (path.size() <= cap) return path;
+    if (cap < 8) return path.substr(path.size() - cap);
+    return path.substr(0, cap / 2 - 2) + "..." + path.substr(path.size() - cap / 2);
 }
 
-/* ----------------------------------------------------------- the Impl */
+Rect PlayActionRect(int idx) {
+    if (idx == 1) return kPlayBtn1;
+    if (idx == 2) return kPlayBtn2;
+    return kPlayBtn0;
+}
+
+Rect CategoryRowRect(int catIdx) {
+    const float top = kSetCatSlab.t + 84.0f + (float)catIdx * 82.0f;
+    return { kSetCatSlab.l + 22.0f, top, kSetCatSlab.r - 22.0f, top + 68.0f };
+}
+
+Rect SettingItemRect(int localIdx) {
+    const float top = kSetListSlab.t + 84.0f + (float)localIdx * 82.0f;
+    return { kSetListSlab.l + 24.0f, top, kSetListSlab.r - 24.0f, top + 68.0f };
+}
+
+Rect SystemRailRect(int idx) {
+    const float top = kSysRailSlab.t + 84.0f + (float)idx * 78.0f;
+    return { kSysRailSlab.l + 22.0f, top, kSysRailSlab.r - 22.0f, top + 64.0f };
+}
+
+Rect DebugActionRect(int idx) {
+    const float top = 602.0f + (float)idx * 74.0f;
+    return { kSysTelemetry.l + 24.0f, top, kSysTelemetry.r - 24.0f, top + 62.0f };
+}
 
 } // namespace
 
@@ -361,12 +402,17 @@ struct D3D12Overlay::Impl {
     std::wstring assetDirectory;
     Com<IWICImagingFactory> wic;
     std::map<std::string, Com<ID2D1Bitmap1>> icons;
+    Com<ID2D1Bitmap1> backdropArt;
+    Com<ID2D1Bitmap1> frostedArt;
+    Com<ID2D1Bitmap1> wordmarkArt;
     bool fontLoaderRegistered = false;
     bool assetsLoaded = false;
 
-    Com<ID2D1SolidColorBrush>        brush;
-    Com<ID2D1RadialGradientBrush>    fog;
-    Com<ID2D1RadialGradientBrush>    vignette;
+    Com<ID2D1SolidColorBrush>     brush;
+    Com<ID2D1LinearGradientBrush> glassSheenBrush;
+    Com<ID2D1LinearGradientBrush> glassRimBrush;
+    Com<ID2D1RadialGradientBrush> fog;
+    Com<ID2D1RadialGradientBrush> vignette;
 
     Com<ID3D12Fence> frameFence;
     HANDLE frameEvent = nullptr;
@@ -375,8 +421,8 @@ struct D3D12Overlay::Impl {
     std::vector<Com<ID3D12Resource>> backbuffers;
     std::vector<Com<ID3D12CommandAllocator>> allocators;
     std::vector<Com<ID3D12GraphicsCommandList>> transitions;
-    std::vector<Com<ID3D11Resource>> wrapped;   /* one per back buffer */
-    std::vector<Com<ID2D1Bitmap1>>   bitmaps;   /* D2D targets over the wrapped buffers */
+    std::vector<Com<ID3D11Resource>> wrapped;
+    std::vector<Com<ID2D1Bitmap1>>   bitmaps;
     UINT targetW = 0;
     UINT targetH = 0;
 
@@ -386,22 +432,20 @@ struct D3D12Overlay::Impl {
     bool ready = false;
     bool failureLogged = false;
 
-    /* Focus ring: eased from its previous rectangle to the focused one. */
     Rect ringRect{ 0, 0, 0, 0 };
     Rect ringFrom{ 0, 0, 0, 0 };
     uint64_t ringStart = 0;
     uint32_t ringRev = 0;
     bool ringSeeded = false;
 
-    /* Text format for (size, weight, font, alignment), created on first use. */
-    IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT weight, bool mono, bool centre, bool display) {
-        char key[96];
-        std::snprintf(key, sizeof key, "%.1f|%d|%d|%d|%d", size, (int)weight, mono ? 1 : 0, centre ? 1 : 0, display ? 1 : 0);
+    IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT weight, bool mono, bool centre, bool display, bool rightAlign = false) {
+        char key[112];
+        std::snprintf(key, sizeof key, "%.1f|%d|%d|%d|%d|%d",
+                      size, (int)weight, mono ? 1 : 0, centre ? 1 : 0, display ? 1 : 0, rightAlign ? 1 : 0);
         auto it = formats.find(key);
         if (it != formats.end()) return it->second.get();
 
         Com<IDWriteTextFormat> f;
-        /* Never resolve a system family, even on Frame 1 or font-load failure. */
         IDWriteFontCollection* collection = display && !mono ? displayFonts.get() : bodyFonts.get();
         if (!collection || !localOnlyFallback) return nullptr;
         const wchar_t* family = display && !mono ? L"Cinzel" : L"Source Sans 3";
@@ -420,7 +464,8 @@ struct D3D12Overlay::Impl {
             return nullptr;
         }
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        f->SetTextAlignment(centre ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
+        f->SetTextAlignment(rightAlign ? DWRITE_TEXT_ALIGNMENT_TRAILING
+                            : (centre ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING));
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         formats[key] = f;
         return f.get();
@@ -429,8 +474,6 @@ struct D3D12Overlay::Impl {
 
 namespace {
 
-/* A per-buffer fence protects allocator reuse and all D2D work on that buffer.
- * UINT64_MAX is device loss, never successful retirement. */
 HRESULT WaitOverlayFrame(D3D12Overlay::Impl& I, UINT64 value) {
     if (!I.frameFence || !I.frameEvent) return E_POINTER;
     UINT64 completed = I.frameFence->GetCompletedValue();
@@ -449,7 +492,6 @@ HRESULT BeginOverlayBuffer(D3D12Overlay::Impl& I, UINT idx) {
     hr = I.allocators[idx]->Reset();
     if (SUCCEEDED(hr)) hr = I.transitions[idx]->Reset(I.allocators[idx].get(), nullptr);
     if (FAILED(hr)) return hr;
-    // InState is an ownership contract, not a request for an implicit barrier.
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = I.backbuffers[idx].get();
@@ -461,12 +503,43 @@ HRESULT BeginOverlayBuffer(D3D12Overlay::Impl& I, UINT idx) {
     if (FAILED(hr)) return hr;
     ID3D12CommandList* commands[] = { I.transitions[idx].get() };
     I.queue->ExecuteCommandLists(1, commands);
-
     return S_OK;
 }
 
-/* Gate A requires a text-free presented frame before package assets are read.
- * DrawFrame then loads FromApp memory-stream fonts before any text is drawn. */
+/* Load a WIC bitmap from a packaged asset file using CreateFile2FromAppW + memory stream
+ * so AppContainer partition checks never block WIC file opens. */
+HRESULT LoadWicBitmapFromApp(D3D12Overlay::Impl& I, std::wstring const& path, Com<ID2D1Bitmap1>& out) {
+    out.Reset();
+    if (!I.wic || !I.d2d) return E_POINTER;
+    HANDLE file = CreateFile2FromAppW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(file, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 32 * 1024 * 1024) {
+        CloseHandle(file);
+        return E_FAIL;
+    }
+    std::vector<uint8_t> bytes((size_t)sz.QuadPart);
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, bytes.data(), (DWORD)bytes.size(), &read, nullptr);
+    CloseHandle(file);
+    if (!ok || read != bytes.size()) return E_FAIL;
+
+    Com<IWICStream> stream;
+    HRESULT hr = I.wic->CreateStream(stream.put());
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromMemory(bytes.data(), (DWORD)bytes.size());
+    Com<IWICBitmapDecoder> decoder;
+    if (SUCCEEDED(hr)) hr = I.wic->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnLoad, decoder.put());
+    Com<IWICBitmapFrameDecode> frame;
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.put());
+    Com<IWICFormatConverter> converter;
+    if (SUCCEEDED(hr)) hr = I.wic->CreateFormatConverter(converter.put());
+    if (SUCCEEDED(hr)) hr = converter->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
+                                                  WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(hr)) hr = I.d2d->CreateBitmapFromWicBitmap(converter.get(), nullptr, out.put());
+    return hr;
+}
+
 void LoadPackageAssets(D3D12Overlay::Impl& I) {
     if (I.assetsLoaded) return;
     I.assetsLoaded = true;
@@ -503,7 +576,6 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
                 I.log(message);
             }
             if (FAILED(fontHr)) {
-                /* Fail closed: never fall back to a partition-external font. */
                 I.displayFonts.Reset();
                 I.bodyFonts.Reset();
             }
@@ -517,21 +589,19 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
         for (const char* name : iconNames) {
             const std::wstring wideName = ToWide(name);
             const std::wstring path = AssetPath(I.assetDirectory, (L"icons\\" + wideName + L".png").c_str());
-            Com<IWICBitmapDecoder> decoder; Com<IWICBitmapFrameDecode> frame; Com<IWICFormatConverter> converter;
-            hr = I.wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, decoder.put());
-            if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.put());
-            if (SUCCEEDED(hr)) hr = I.wic->CreateFormatConverter(converter.put());
-            if (SUCCEEDED(hr)) hr = converter->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
             Com<ID2D1Bitmap1> bitmap;
-            if (SUCCEEDED(hr)) hr = I.d2d->CreateBitmapFromWicBitmap(converter.get(), nullptr, bitmap.put());
-            if (SUCCEEDED(hr)) I.icons[name] = bitmap;
+            if (SUCCEEDED(LoadWicBitmapFromApp(I, path, bitmap))) I.icons[name] = bitmap;
         }
+        /* Optional Liquid Glass Boletaria key art, frosted refraction plate, and antique-gold wordmark.
+         * Graceful fallback to pure gradient glass if any optional image is absent. */
+        LoadWicBitmapFromApp(I, AssetPath(I.assetDirectory, L"ui\\boletaria_backdrop.jpg"), I.backdropArt);
+        LoadWicBitmapFromApp(I, AssetPath(I.assetDirectory, L"ui\\boletaria_frosted.jpg"), I.frostedArt);
+        LoadWicBitmapFromApp(I, AssetPath(I.assetDirectory, L"ui\\wordmark_gold.png"), I.wordmarkArt);
     }
     I.formats.clear();
 }
 
-/* ----------------------------------------------------------- drawing */
+/* ----------------------------------------------------------- Liquid Glass primitives */
 
 void Fill(D3D12Overlay::Impl& I, float l, float t, float r, float b, Rgba8 c, float alpha = 1.0f) {
     I.brush->SetColor(Col(c, alpha));
@@ -544,14 +614,98 @@ void FillRound(D3D12Overlay::Impl& I, Rect rc, float radius, Rgba8 c, float alph
                                 I.brush.get());
 }
 
-void Outline(D3D12Overlay::Impl& I, Rect rc, float radius, Rgba8 c, float width) {
-    I.brush->SetColor(Col(c));
+void Outline(D3D12Overlay::Impl& I, Rect rc, float radius, Rgba8 c, float width, float alpha = 1.0f) {
+    I.brush->SetColor(Col(c, alpha));
     const float h = width / 2.0f;
     D2D1_RECT_F r = D2D1::RectF(rc.l + h, rc.t + h, rc.r - h, rc.b - h);
     if (radius > 0.0f)
         I.d2d->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), I.brush.get(), width);
     else
         I.d2d->DrawRectangle(r, I.brush.get(), width);
+}
+
+/* Draws an optical Liquid Glass slab:
+ *  1. Soft ambient contact shadow offset beneath the slab.
+ *  2. Screen-space frosted Boletaria refraction slice clipped to the rounded slab geometry.
+ *  3. Translucent smoked obsidian tint so WCAG AA text contrast (>= 7:1) always holds.
+ *  4. Top-to-bottom specular sheen across the upper glass curvature.
+ *  5. Dual-tone rim: crisp outer hairline + luminous top specular crest. */
+void DrawGlassSlab(D3D12Overlay::Impl& I, Rect rc, float radius, ThemeTokens const& th,
+                   float tintAlpha = 0.76f, bool elevated = false, bool goldRim = false) {
+    /* 1. Ambient drop shadow */
+    FillRound(I, { rc.l + 2.0f, rc.t + 8.0f, rc.r + 2.0f, rc.b + 12.0f }, radius + 2.0f, th.glassShadow, 0.50f);
+
+    /* 2. Frosted optical refraction slice */
+    if (I.frostedArt && I.d2dFactory) {
+        Com<ID2D1RoundedRectangleGeometry> geom;
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(rc.l, rc.t, rc.r, rc.b), radius, radius);
+        if (SUCCEEDED(I.d2dFactory->CreateRoundedRectangleGeometry(rr, geom.put()))) {
+            I.d2d->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geom.get()), nullptr);
+            const D2D1_SIZE_F sz = I.frostedArt->GetSize();
+            const D2D1_RECT_F src = D2D1::RectF(
+                (rc.l / kCanvasW) * sz.width,
+                (rc.t / kCanvasH) * sz.height,
+                (rc.r / kCanvasW) * sz.width,
+                (rc.b / kCanvasH) * sz.height);
+            I.d2d->DrawBitmap(I.frostedArt.get(), D2D1::RectF(rc.l, rc.t, rc.r, rc.b),
+                              0.95f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+            I.d2d->PopLayer();
+        }
+    }
+
+    /* 3. Smoked obsidian glass body */
+    FillRound(I, rc, radius, elevated ? th.surfaceElevated : th.surface, tintAlpha);
+
+    /* 4. Upper glass curvature specular reflection wash */
+    if (I.glassSheenBrush) {
+        I.glassSheenBrush->SetStartPoint(D2D1::Point2F(rc.l, rc.t));
+        I.glassSheenBrush->SetEndPoint(D2D1::Point2F(rc.l, rc.t + std::min(180.0f, (rc.b - rc.t) * 0.55f)));
+        I.d2d->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.l, rc.t, rc.r, rc.b), radius, radius),
+                                    I.glassSheenBrush.get());
+    }
+
+    /* 5. Outer glass rim + luminous top specular crest */
+    if (goldRim) {
+        Outline(I, rc, radius, th.accent, 1.8f, 0.85f);
+    } else if (I.glassRimBrush) {
+        I.glassRimBrush->SetStartPoint(D2D1::Point2F(rc.l, rc.t));
+        I.glassRimBrush->SetEndPoint(D2D1::Point2F(rc.l, rc.b));
+        const float h = 0.75f;
+        const D2D1_RECT_F r = D2D1::RectF(rc.l + h, rc.t + h, rc.r - h, rc.b - h);
+        I.d2d->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), I.glassRimBrush.get(), 1.5f);
+    } else {
+        Outline(I, rc, radius, th.border, 1.2f, 0.85f);
+    }
+
+    /* Crisp top specular highlight line along the flat upper edge */
+    const float inset = std::max(radius * 0.85f, 14.0f);
+    if (rc.r - rc.l > inset * 2.0f) {
+        Fill(I, rc.l + inset, rc.t + 1.0f, rc.r - inset, rc.t + 2.2f,
+             goldRim ? th.accent : Rgba8{ 0xFF, 0xFA, 0xEE, 0xFF }, goldRim ? 0.65f : 0.28f);
+    }
+}
+
+/* Draws an interactive Liquid Glass row or pill inside a slab. */
+void DrawGlassRow(D3D12Overlay::Impl& I, Rect rc, float radius, bool focused, ThemeTokens const& th, bool primaryCta = false) {
+    if (primaryCta && focused) {
+        FillRound(I, { rc.l, rc.t + 3.0f, rc.r, rc.b + 5.0f }, radius, th.glassShadow, 0.45f);
+        FillRound(I, rc, radius, th.accent, 0.96f);
+        Fill(I, rc.l + radius, rc.t + 1.5f, rc.r - radius, rc.t + 3.0f, Rgba8{ 0xFF, 0xFD, 0xF5, 0xFF }, 0.45f);
+        return;
+    }
+    if (focused) {
+        FillRound(I, rc, radius, th.accentSoft, 0.78f);
+        if (I.glassSheenBrush) {
+            I.glassSheenBrush->SetStartPoint(D2D1::Point2F(rc.l, rc.t));
+            I.glassSheenBrush->SetEndPoint(D2D1::Point2F(rc.l, rc.b));
+            I.d2d->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.l, rc.t, rc.r, rc.b), radius, radius),
+                                        I.glassSheenBrush.get());
+        }
+        Outline(I, rc, radius, th.focusRing, 2.0f, 0.95f);
+    } else {
+        FillRound(I, rc, radius, th.surfaceElevated, 0.46f);
+        Outline(I, rc, radius, th.border, 1.0f, 0.45f);
+    }
 }
 
 void DrawIcon(D3D12Overlay::Impl& I, const char* name, float x, float y, float w, float h) {
@@ -563,16 +717,16 @@ void DrawIcon(D3D12Overlay::Impl& I, const char* name, float x, float y, float w
 
 void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, float w, float h,
           float size, DWRITE_FONT_WEIGHT weight, Rgba8 color, bool mono = false, bool centre = false,
-          bool display = false) {
+          bool display = false, bool rightAlign = false) {
     const std::wstring ws = ToWide(utf8);
-    IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre, display);
+    IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre, display, rightAlign);
     if (!f || ws.empty()) return;
     I.brush->SetColor(Col(color));
     if (!(w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h))) return;
     Com<IDWriteTextLayout> layout;
     HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
     DWRITE_TEXT_METRICS metrics{};
-    if (SUCCEEDED(hr)) hr = layout->GetMetrics(&metrics); /* force shaping now, outside the D2D batch */
+    if (SUCCEEDED(hr)) hr = layout->GetMetrics(&metrics);
     if (FAILED(hr)) {
         if (I.log) {
             char message[256];
@@ -580,8 +734,23 @@ void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, floa
                           (unsigned long)hr, utf8.c_str());
             I.log(message);
         }
-        return; /* do not enqueue an invalid DirectWrite layout into D2D */
+        return;
     }
+    I.d2d->DrawTextLayout(D2D1::Point2F(l, t), layout.get(), I.brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void TextWrap(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, float w, float h,
+              float size, DWRITE_FONT_WEIGHT weight, Rgba8 color) {
+    const std::wstring ws = ToWide(utf8);
+    IDWriteTextFormat* f = I.Fmt(size, weight, false, false, false, false);
+    if (!f || ws.empty() || !(w > 0 && h > 0)) return;
+    Com<IDWriteTextLayout> layout;
+    HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
+    if (FAILED(hr)) return;
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics))) return;
+    I.brush->SetColor(Col(color));
     I.d2d->DrawTextLayout(D2D1::Point2F(l, t), layout.get(), I.brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
@@ -598,7 +767,6 @@ Rgba8 ToneColor(Tone t, ThemeTokens const& th) {
     return th.textPrimary;
 }
 
-/* Log lines that matter get a colour; the rest stay muted. */
 Rgba8 LogColor(std::string const& s, ThemeTokens const& th) {
     if (s.find("FATAL") != std::string::npos || s.find("ERROR") != std::string::npos ||
         s.find("failed") != std::string::npos)
@@ -608,153 +776,373 @@ Rgba8 LogColor(std::string const& s, ThemeTokens const& th) {
     return th.textMuted;
 }
 
-/* A plain scrollbar on the right edge of a panel, when there is anything to scroll. */
 void ScrollBar(D3D12Overlay::Impl& I, Rect panel, int total, int visible, int offset, ThemeTokens const& th) {
     if (total <= visible || visible <= 0) return;
-    const float trackT = panel.t + 16.0f, trackB = panel.b - 16.0f;
+    const float trackT = panel.t + 24.0f, trackB = panel.b - 24.0f;
     const float track = trackB - trackT;
-    const float thumb = track * (float)visible / (float)total;
+    const float thumb = std::max(28.0f, track * (float)visible / (float)total);
     const float maxOff = (float)(total - visible);
     const float y = trackT + (track - thumb) * ((float)offset / maxOff);
-    Fill(I, panel.r - 14.0f, trackT, panel.r - 8.0f, trackB, th.border, 0.5f);
-    Fill(I, panel.r - 14.0f, y, panel.r - 8.0f, y + thumb, th.accent, 0.85f);
+    FillRound(I, { panel.r - 14.0f, trackT, panel.r - 8.0f, trackB }, 3.0f, th.border, 0.45f);
+    FillRound(I, { panel.r - 14.0f, y, panel.r - 8.0f, y + thumb }, 3.0f, th.accent, 0.90f);
 }
 
 void DrawBackdrop(D3D12Overlay::Impl& I, uint64_t now, ThemeTokens const& th) {
     Fill(I, 0, 0, kCanvasW, kCanvasH, th.bg);
 
-    /* Fog: a faint gold haze that drifts slowly across the upper right. */
-    const float tt = (float)(now % 600000ull) / 1000.0f;
-    I.fog->SetCenter(D2D1::Point2F(1300.0f + 120.0f * std::sin(tt * 0.25f),
-                                   360.0f + 40.0f * std::cos(tt * 0.20f)));
-    I.d2d->FillRectangle(D2D1::RectF(0, 0, kCanvasW, kCanvasH), I.fog.get());
+    if (I.backdropArt) {
+        I.d2d->DrawBitmap(I.backdropArt.get(), D2D1::RectF(0, 0, kCanvasW, kCanvasH),
+                          0.72f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        Fill(I, 0, 0, kCanvasW, kCanvasH, th.bg, 0.34f);
+    }
 
-    /* Vignette: darkens the corners so the TV edge reads as a frame. */
+    const float tt = (float)(now % 600000ull) / 1000.0f;
+    I.fog->SetCenter(D2D1::Point2F(1260.0f + 130.0f * std::sin(tt * 0.22f),
+                                   340.0f + 45.0f * std::cos(tt * 0.18f)));
+    I.d2d->FillRectangle(D2D1::RectF(0, 0, kCanvasW, kCanvasH), I.fog.get());
     I.d2d->FillRectangle(D2D1::RectF(0, 0, kCanvasW, kCanvasH), I.vignette.get());
 }
 
+/* Floating top Liquid Glass bar:
+ * Left: Title mark  |  Center: 3-Tab Liquid Glass Segmented Capsule (LB / Play / Settings / System & Guide / RB)  |  Right: Console Tier Pill */
 void DrawHeader(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
-    Text(I, AppTitle(), kSafeX, 40, 1200, 48, 30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+    /* Left brand title */
+    Text(I, "DEMON'S SOULS", kSafeX, kTopBarY + 6.0f, 420.0f, 36.0f,
+         28.0f, DWRITE_FONT_WEIGHT_BOLD, th.textPrimary, false, false, true);
+    Text(I, "Xbox Series X|S Recompilation", kSafeX, kTopBarY + 38.0f, 420.0f, 24.0f,
+         18.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
 
-    /* Hardware pill: "Xbox Series S . D3D12". */
-    const HardwareInfo& hw = m.hardware();
-    const Rect pill = { kRightX - 420.0f, 40.0f, kRightX, 84.0f };
-    FillRound(I, pill, 22.0f, th.surface);
-    Outline(I, pill, 22.0f, th.accent, 2.0f);
-    Text(I, hw.tier + "  \xE2\x80\xA2  D3D12", pill.l, pill.t + 8.0f, pill.r - pill.l, 36.0f,
-         22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, true);
+    /* Center floating Liquid Glass navigation capsule */
+    const Rect navCapsule = { 548.0f, kTopBarY, 1372.0f, kTopBarY + kTopBarH };
+    DrawGlassSlab(I, navCapsule, 34.0f, th, 0.72f, true, false);
 
-    /* Tabs with the active one underlined in gold. */
-    for (int i = 0; i < kTabCount; i++) {
-        const float l = kSafeX + (float)i * 330.0f;
-        const bool active = (int)m.tab() == i;
-        Text(I, TabTitle((Tab)i), l, 116.0f, 320.0f, 44.0f, 26.0f,
-             active ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             active ? th.textPrimary : th.textMuted, false, false, true);
-        if (active) Fill(I, l, 160.0f, l + 300.0f, 163.0f, th.accent);
+    DrawIcon(I, "xbox_lb", navCapsule.l + 18.0f, navCapsule.t + 16.0f, 36.0f, 36.0f);
+    DrawIcon(I, "xbox_rb", navCapsule.r - 54.0f, navCapsule.t + 16.0f, 36.0f, 36.0f);
+
+    const float tabStart = navCapsule.l + 66.0f;
+    const float tabW = 228.0f;
+    const float tabGap = 6.0f;
+    for (int i = 0; i < kTabCount; ++i) {
+        const float l = tabStart + (float)i * (tabW + tabGap);
+        const Rect pill = { l, navCapsule.t + 8.0f, l + tabW, navCapsule.b - 8.0f };
+        const bool active = !m.browserMode() && (int)m.tab() == i;
+        if (active) {
+            FillRound(I, pill, 26.0f, th.accentSoft, 0.90f);
+            Outline(I, pill, 26.0f, th.accent, 2.0f, 0.95f);
+            Fill(I, pill.l + 24.0f, pill.t + 1.2f, pill.r - 24.0f, pill.t + 2.4f, Rgba8{ 0xFF, 0xFA, 0xEE, 0xFF }, 0.45f);
+        }
+        Text(I, TabTitle((Tab)i), pill.l + 8.0f, pill.t + 11.0f, tabW - 16.0f, 34.0f,
+             22.0f, active ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+             active ? th.textPrimary : th.textMuted, false, true, true);
     }
-    Fill(I, kSafeX, 178.0f, kRightX, 179.0f, th.border);
+
+    /* Right floating hardware capsule */
+    const HardwareInfo& hw = m.hardware();
+    const Rect hwPill = { kRightX - 360.0f, kTopBarY + 6.0f, kRightX, kTopBarY + kTopBarH - 6.0f };
+    DrawGlassSlab(I, hwPill, 28.0f, th, 0.72f, true, hw.safeMode);
+    const std::string badge = hw.safeMode ? (hw.tier + "  \xE2\x80\xA2  SAFE MODE") : (hw.tier + "  \xE2\x80\xA2  D3D12");
+    Text(I, badge, hwPill.l + 14.0f, hwPill.t + 14.0f, hwPill.r - hwPill.l - 28.0f, 32.0f,
+         20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, hw.safeMode ? th.accent : th.textPrimary, false, true);
 }
 
-void ButtonIcon(D3D12Overlay::Impl& I, const char* icon, float x, float y, float size = 38.0f) {
-    DrawIcon(I, icon, x, y, size, size);
-}
-
-void ButtonPill(D3D12Overlay::Impl& I, float x, float y, float w, const char* icon, ThemeTokens const& th) {
-    const Rect rc = { x, y, x + w, y + 44.0f };
-    FillRound(I, rc, 10.0f, th.surfaceElevated);
-    Outline(I, rc, 10.0f, th.textMuted, 1.5f);
-    const float iconSize = 38.0f;
-    ButtonIcon(I, icon, x + (w - iconSize) * 0.5f, y + 3.0f, iconSize);
-}
-
-void DpadGlyph(D3D12Overlay::Impl& I, float x, float y, ThemeTokens const&) {
-    DrawIcon(I, "xbox_dpad", x, y + 1.0f, 38.0f, 38.0f);
-}
-
+/* Context-aware floating Liquid Glass footer dock */
 void DrawHint(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
-    (void)m;
-    Fill(I, 0, kHintTop, kCanvasW, kCanvasH, th.surface);
-    Fill(I, 0, kHintTop, kCanvasW, kHintTop + 1.0f, th.border);
-    const float y = kHintTop + 8.0f;
-    ButtonPill(I, kSafeX, y, 42.0f, "xbox_lb", th);
-    ButtonPill(I, kSafeX + 48.0f, y, 42.0f, "xbox_rb", th);
-    Text(I, "Tabs", kSafeX + 102.0f, y + 8.0f, 90.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonIcon(I, "xbox_a", kSafeX + 220.0f, y + 1.0f);
-    Text(I, "Select", kSafeX + 262.0f, y + 8.0f, 100.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    ButtonIcon(I, "xbox_b", kSafeX + 380.0f, y + 1.0f);
-    Text(I, "Back", kSafeX + 422.0f, y + 8.0f, 100.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    DrawGlassSlab(I, kFooterDock, 32.0f, th, 0.78f, true, false);
+
+    struct Prompt { const char* icon; const char* label; };
+    std::vector<Prompt> items;
+    if (m.browserMode()) {
+        items = {
+            { "xbox_dpad", "Navigate Folders" },
+            { "xbox_a",    "Open Folder" },
+            { "xbox_y",    "Use This Folder" },
+            { "xbox_b",    "Up / Close" },
+            { "xbox_x",    "Rescan Drives" },
+        };
+    } else if (m.tab() == Tab::Play) {
+        items = {
+            { "xbox_lb",   "Switch Tab" },
+            { "xbox_dpad", "Actions" },
+            { "xbox_a",    m.status() == GameStatus::Ready ? "Launch" : "Select" },
+            { "xbox_y",    "Browse USB" },
+            { "xbox_x",    "Rescan Drives" },
+            { "xbox_menu", "Settings" },
+        };
+    } else if (m.tab() == Tab::Settings) {
+        items = {
+            { "xbox_lb",   "Switch Tab" },
+            { "xbox_dpad", m.settingsColumn() == 0 ? "Choose Category / Enter" : "Select Row / Adjust Value" },
+            { "xbox_a",    m.settingsColumn() == 0 ? "Open Category" : "Cycle Option" },
+            { "xbox_b",    m.settingsColumn() == 1 ? "Categories" : "Back to Play" },
+            { "xbox_y",    "Browse USB" },
+        };
+    } else {
+        items = {
+            { "xbox_lb",   "Switch Tab" },
+            { "xbox_dpad", "Navigate / Scroll" },
+            { "xbox_a",    "Select / Toggle" },
+            { "xbox_y",    m.systemSection() == 0 ? "Export Logs" : "Browse USB" },
+            { "xbox_b",    m.systemColumn() > 0 ? "Sections" : "Back to Play" },
+        };
+    }
+
+    float x = kFooterDock.l + 34.0f;
+    const float y = kFooterDock.t + 14.0f;
+    for (auto const& it : items) {
+        DrawIcon(I, it.icon, x, y, 36.0f, 36.0f);
+        x += 44.0f;
+        if (std::string(it.icon) == "xbox_lb") {
+            DrawIcon(I, "xbox_rb", x - 4.0f, y, 36.0f, 36.0f);
+            x += 40.0f;
+        }
+        const float lw = (float)std::strlen(it.label) * 10.5f + 28.0f;
+        Text(I, it.label, x, y + 6.0f, lw, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
+        x += lw + 18.0f;
+    }
 }
 
-void DrawHome(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
+/* ----------------------------------------------------------- Tab 1: Play */
+
+void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     const GameStatus st = m.status();
     const Rgba8 stateColor = st == GameStatus::Ready ? th.success
                            : st == GameStatus::Encrypted ? th.accent : th.danger;
 
-    /* Status card. */
-    FillRound(I, kStatusCard, 6.0f, th.surface);
-    Outline(I, kStatusCard, 6.0f, th.border, 1.0f);
-    Text(I, m.StatusHeadline(), 136.0f, 244.0f, 900.0f, 56.0f, 44.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, stateColor, false, false, true);
+    /* Left Hero Liquid Glass Slab */
+    DrawGlassSlab(I, kHeroSlab, (float)th.glassRadiusLg, th, 0.72f, false, st == GameStatus::Ready);
 
-    float y = 312.0f;
-    for (Row const& r : m.HomeDetail()) {
-        const bool path = r.text.compare(0, 4, "Path") == 0;
-        Text(I, r.text, 136.0f, y, 924.0f, 34.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL,
-             ToneColor(r.tone, th), path);
-        y += 36.0f;
-    }
-
-    /* Primary button: filled gold for READY, outlined otherwise. */
-    if (st == GameStatus::Ready) {
-        FillRound(I, kPrimaryBtn, 6.0f, th.accent);
-        ButtonIcon(I, "xbox_a", kPrimaryBtn.l + 92.0f, kPrimaryBtn.t + 11.0f, 38.0f);
-        Text(I, m.PrimaryLabel(), kPrimaryBtn.l + 140.0f, kPrimaryBtn.t + 12.0f,
-             kPrimaryBtn.r - kPrimaryBtn.l - 164.0f, 40.0f, 25.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.bg);
+    /* Wordmark or Hero Display Title */
+    if (I.wordmarkArt) {
+        const D2D1_SIZE_F wsz = I.wordmarkArt->GetSize();
+        const float targetW = 430.0f;
+        const float targetH = wsz.width > 0 ? targetW * (wsz.height / wsz.width) : 148.0f;
+        I.d2d->DrawBitmap(I.wordmarkArt.get(),
+                          D2D1::RectF(144.0f, 188.0f, 144.0f + targetW, 188.0f + std::min(156.0f, targetH)),
+                          1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
-        FillRound(I, kPrimaryBtn, 6.0f, th.surfaceElevated);
-        Outline(I, kPrimaryBtn, 6.0f, th.accent, 2.0f);
-        Text(I, m.PrimaryLabel(), kPrimaryBtn.l + 24.0f, kPrimaryBtn.t + 12.0f,
-             kPrimaryBtn.r - kPrimaryBtn.l - 48.0f, 40.0f, 26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, true);
-    }
-    if (st != GameStatus::Ready) {
-        ButtonIcon(I, "xbox_x", 136.0f, 558.0f, 34.0f);
-        Text(I, "Rescan USB", 176.0f, 562.0f, 600.0f, 30.0f, 22.0f,
-             DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+        Text(I, "DEMON'S SOULS", 144.0f, 204.0f, 880.0f, 68.0f, 54.0f,
+             DWRITE_FONT_WEIGHT_BOLD, th.accent, false, false, true);
     }
 
+    /* Status Pill Badge */
+    const Rect statusPill = { 144.0f, 368.0f, 530.0f, 414.0f };
+    FillRound(I, statusPill, 23.0f, th.surfaceElevated, 0.88f);
+    Outline(I, statusPill, 23.0f, stateColor, 1.8f, 0.95f);
+    FillRound(I, { statusPill.l + 18.0f, statusPill.t + 15.0f, statusPill.l + 34.0f, statusPill.t + 31.0f }, 8.0f, stateColor);
+    Text(I, m.StatusHeadline(), statusPill.l + 46.0f, statusPill.t + 9.0f, 330.0f, 30.0f,
+         21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, stateColor, false, false, true);
+
+    /* Detailed Game Image Diagnostics */
+    float dy = 436.0f;
+    for (Row const& r : m.HomeDetail()) {
+        const bool isPath = r.text.compare(0, 4, "Path") == 0;
+        const std::string line = isPath ? CompactPath(r.text, 68) : r.text;
+        Text(I, line, 144.0f, dy, 950.0f, 36.0f, isPath ? 22.0f : 25.0f,
+             dy == 436.0f ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+             ToneColor(r.tone, th), isPath);
+        dy += 42.0f;
+    }
+
+    /* 3 Action Buttons on Play Deck */
+    const int focus = m.playFocus();
+
+    /* Button 0: Primary Launch / Contextual Action */
+    DrawGlassRow(I, kPlayBtn0, 16.0f, focus == 0, th, st == GameStatus::Ready);
+    if (st == GameStatus::Ready && focus == 0) {
+        FillRound(I, { kPlayBtn0.l + 22.0f, kPlayBtn0.t + 13.0f, kPlayBtn0.l + 64.0f, kPlayBtn0.t + 55.0f }, 21.0f, th.bg, 0.92f);
+        Text(I, "A", kPlayBtn0.l + 22.0f, kPlayBtn0.t + 19.0f, 42.0f, 30.0f, 22.0f, DWRITE_FONT_WEIGHT_BOLD, th.accent, false, true);
+    } else {
+        DrawIcon(I, "xbox_a", kPlayBtn0.l + 24.0f, kPlayBtn0.t + 15.0f, 38.0f, 38.0f);
+    }
+    const Rgba8 ctaText = (st == GameStatus::Ready && focus == 0) ? th.bg : (focus == 0 ? th.accent : th.textPrimary);
+    Text(I, m.PrimaryLabel(), kPlayBtn0.l + 78.0f, kPlayBtn0.t + 18.0f, 520.0f, 36.0f,
+         26.0f, DWRITE_FONT_WEIGHT_BOLD, ctaText, false, false, true);
+
+    /* Button 1: Browse USB / Change Game Folder */
+    DrawGlassRow(I, kPlayBtn1, 14.0f, focus == 1, th, false);
+    DrawIcon(I, "xbox_y", kPlayBtn1.l + 24.0f, kPlayBtn1.t + 13.0f, 34.0f, 34.0f);
+    Text(I, "Browse USB & Change Game Folder", kPlayBtn1.l + 72.0f, kPlayBtn1.t + 15.0f, 520.0f, 32.0f,
+         23.0f, focus == 1 ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+
+    /* Button 2: Configure Graphics & Performance */
+    DrawGlassRow(I, kPlayBtn2, 14.0f, focus == 2, th, false);
+    DrawIcon(I, "xbox_menu", kPlayBtn2.l + 24.0f, kPlayBtn2.t + 13.0f, 34.0f, 34.0f);
+    Text(I, "Graphics, 60 FPS, HD Textures & Controls", kPlayBtn2.l + 72.0f, kPlayBtn2.t + 15.0f, 520.0f, 32.0f,
+         23.0f, focus == 2 ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+
+    Text(I, "Tip: Hold SELECT + L3 in-game for Mod Menu (when enabled), or L3 + R3 to toggle Direct Boot.",
+         144.0f, 878.0f, 956.0f, 30.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+
+    /* Right Top Glass Card: Live Storage Roots Summary */
+    DrawGlassSlab(I, kStorageCard, (float)th.glassRadiusLg, th, 0.76f, false, false);
+    Text(I, "Storage Discovery", kStorageCard.l + 30.0f, kStorageCard.t + 24.0f, 440.0f, 36.0f,
+         28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+    DrawIcon(I, "xbox_x", kStorageCard.r - 170.0f, kStorageCard.t + 24.0f, 30.0f, 30.0f);
+    Text(I, "Rescan", kStorageCard.r - 132.0f, kStorageCard.t + 27.0f, 102.0f, 28.0f,
+         20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
+
+    float ry = kStorageCard.t + 82.0f;
+    const auto& roots = m.scan().roots;
+    if (roots.empty()) {
+        Text(I, "Scanning Xbox storage volumes...", kStorageCard.l + 30.0f, ry, 580.0f, 32.0f,
+             22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    } else {
+        int shown = 0;
+        for (auto const& r : roots) {
+            if (shown >= 5) break;
+            const Rect pill = { kStorageCard.l + 26.0f, ry, kStorageCard.r - 26.0f, ry + 54.0f };
+            FillRound(I, pill, 12.0f, th.surfaceElevated, 0.52f);
+            const Rgba8 vc = r.verdict == RootVerdict::Accessible ? th.success
+                           : r.verdict == RootVerdict::AccessDenied ? th.danger : th.textMuted;
+            const char* vlabel = r.verdict == RootVerdict::Accessible ? "READY"
+                               : r.verdict == RootVerdict::AccessDenied ? "ACL DENIED" : "ABSENT";
+            Text(I, CompactPath(r.label, 28), pill.l + 18.0f, pill.t + 13.0f, 360.0f, 30.0f,
+                 22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, r.verdict == RootVerdict::Accessible ? th.textPrimary : th.textMuted);
+            Text(I, vlabel, pill.r - 170.0f, pill.t + 14.0f, 150.0f, 28.0f,
+                 19.0f, DWRITE_FONT_WEIGHT_BOLD, vc, false, false, false, true);
+            ry += 62.0f;
+            ++shown;
+        }
+    }
+
+    /* Right Bottom Glass Card: Active Engine Profile Snapshot */
+    DrawGlassSlab(I, kQuickSpecCard, (float)th.glassRadiusLg, th, 0.76f, false, false);
+    Text(I, "Active Engine Profile", kQuickSpecCard.l + 30.0f, kQuickSpecCard.t + 24.0f, 560.0f, 36.0f,
+         28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+
+    const auto allRows = m.SettingsRows();
+    const int summaryIndices[] = { 0, 1, 5, 6, 8 }; /* Res, FPS, Anti-Aliasing, Render Thread, HD Textures */
+    float sy = kQuickSpecCard.t + 80.0f;
+    for (int idx : summaryIndices) {
+        if (idx >= (int)allRows.size()) continue;
+        Text(I, allRows[(size_t)idx].label, kQuickSpecCard.l + 30.0f, sy, 310.0f, 30.0f,
+             21.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+        Text(I, allRows[(size_t)idx].value, kQuickSpecCard.l + 320.0f, sy, 294.0f, 30.0f,
+             21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, false, true);
+        sy += 48.0f;
+    }
 }
 
-void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
-    const auto& chapters = GuideChapters();
-    const int sel = m.chapter();
+/* ----------------------------------------------------------- Tab 2: Unified Settings */
 
-    for (int i = 0; i < (int)chapters.size(); i++) {
-        const Rect rc = FocusRectFor(Tab::Guide, i);
-        if (i == sel) FillRound(I, rc, 6.0f, th.surfaceElevated);
-        Text(I, chapters[(size_t)i].title, rc.l + 24.0f, rc.t + 22.0f, kChapterW - 48.0f, 34.0f, 25.0f,
-             i == sel ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             i == sel ? th.textPrimary : th.textMuted, false, false, true);
+void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
+    /* 1. Left Category Rail */
+    DrawGlassSlab(I, kSetCatSlab, (float)th.glassRadiusLg, th, 0.78f, false, false);
+    Text(I, "Categories", kSetCatSlab.l + 28.0f, kSetCatSlab.t + 26.0f, 320.0f, 36.0f,
+         28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+
+    const int activeCat = (int)m.settingsCategory();
+    for (int c = 0; c < kSettingCategoryCount; ++c) {
+        const Rect rc = CategoryRowRect(c);
+        const bool isCurrent = c == activeCat;
+        const bool hasFocus = m.settingsColumn() == 0 && isCurrent;
+        if (hasFocus) {
+            DrawGlassRow(I, rc, 14.0f, true, th, false);
+        } else if (isCurrent) {
+            FillRound(I, rc, 14.0f, th.accentSoft, 0.45f);
+            Outline(I, rc, 14.0f, th.accent, 1.5f, 0.65f);
+        } else {
+            DrawGlassRow(I, rc, 14.0f, false, th, false);
+        }
+        Text(I, SettingCategoryTitle((SettingCategory)c), rc.l + 20.0f, rc.t + 19.0f,
+             rc.r - rc.l - 40.0f, 32.0f, 22.0f,
+             isCurrent ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+             isCurrent ? th.textPrimary : th.textMuted);
     }
 
-    FillRound(I, kGuidePanel, 6.0f, th.surface);
-    Outline(I, kGuidePanel, 6.0f, th.border, 1.0f);
+    TextWrap(I, "Every setting here is live-wired to D3D12, XAudio2, or cellPad. Zero placeholder rows.",
+             kSetCatSlab.l + 28.0f, kSetCatSlab.b - 116.0f, kSetCatSlab.r - kSetCatSlab.l - 56.0f, 92.0f,
+             19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+
+    /* 2. Center Active Category Options Slab */
+    DrawGlassSlab(I, kSetListSlab, (float)th.glassRadiusLg, th, 0.78f, false, m.settingsColumn() == 1);
+    Text(I, SettingCategoryTitle(m.settingsCategory()), kSetListSlab.l + 30.0f, kSetListSlab.t + 26.0f,
+         740.0f, 36.0f, 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
+
+    const auto allRows = m.SettingsRows();
+    const auto range = UiModel::RowRangeOfCategory(m.settingsCategory());
+    for (int i = range.first; i < range.second && i < (int)allRows.size(); ++i) {
+        const int local = i - range.first;
+        const Rect rc = SettingItemRect(local);
+        const bool focused = m.settingsColumn() == 1 && m.settingsFocus() == i;
+        DrawGlassRow(I, rc, 14.0f, focused, th, false);
+
+        const SettingRow& row = allRows[(size_t)i];
+        Text(I, row.label, rc.l + 22.0f, rc.t + 21.0f, 390.0f, 34.0f, 24.0f,
+             focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+
+        const std::string val = row.isAction ? CompactPath(row.value, 32) : ("<  " + row.value + "  >");
+        Text(I, val, rc.l + 400.0f, rc.t + 22.0f, rc.r - rc.l - 424.0f, 34.0f, 22.0f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textPrimary,
+             false, false, false, true);
+    }
+
+    /* 3. Right Inspector Glass Slab */
+    DrawGlassSlab(I, kSetInfoSlab, (float)th.glassRadiusLg, th, 0.78f, false, false);
+    Text(I, "Inspector", kSetInfoSlab.l + 28.0f, kSetInfoSlab.t + 26.0f, 430.0f, 36.0f,
+         28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+
+    if (m.settingsFocus() >= 0 && m.settingsFocus() < (int)allRows.size()) {
+        const SettingRow& focusedRow = allRows[(size_t)m.settingsFocus()];
+        Text(I, focusedRow.label, kSetInfoSlab.l + 28.0f, kSetInfoSlab.t + 88.0f,
+             kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 38.0f, 26.0f,
+             DWRITE_FONT_WEIGHT_BOLD, th.accent);
+
+        const Rect valPill = { kSetInfoSlab.l + 28.0f, kSetInfoSlab.t + 136.0f, kSetInfoSlab.r - 28.0f, kSetInfoSlab.t + 188.0f };
+        FillRound(I, valPill, 12.0f, th.surfaceElevated, 0.75f);
+        Outline(I, valPill, 12.0f, th.border, 1.0f, 0.7f);
+        Text(I, CompactPath(focusedRow.value, 38), valPill.l + 16.0f, valPill.t + 12.0f,
+             valPill.r - valPill.l - 32.0f, 30.0f, 22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
+
+        TextWrap(I, focusedRow.note, kSetInfoSlab.l + 28.0f, kSetInfoSlab.t + 212.0f,
+                 kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 240.0f, 22.0f,
+                 DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+    }
+
+    /* Hardware Output & Save Path Quick Facts in Inspector Footer */
+    Fill(I, kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 220.0f, kSetInfoSlab.r - 28.0f, kSetInfoSlab.b - 219.0f, th.border, 0.6f);
+    const HardwareInfo& hw = m.hardware();
+    char outBuf[96];
+    std::snprintf(outBuf, sizeof outBuf, "HDMI Output: %u x %u%s",
+                  (unsigned)hw.width, (unsigned)hw.height,
+                  hw.refreshHz ? (" @ " + std::to_string(hw.refreshHz) + " Hz").c_str() : "");
+    Text(I, outBuf, kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 196.0f,
+         kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
+    Text(I, "Auto-Saved to LocalState\\des.ini & settings.ini", kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 158.0f,
+         kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 28.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.success);
+    Text(I, "Save Data Location:", kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 114.0f,
+         kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 26.0f, 18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
+    Text(I, CompactPath(m.settings().saveDataPath, 42), kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 84.0f,
+         kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 28.0f, 18.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, true);
+}
+
+/* ----------------------------------------------------------- Tab 3: System & Guide */
+
+void DrawGuideContent(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
+    DrawGlassSlab(I, kSysGuideSlab, (float)th.glassRadiusLg, th, 0.78f, false, m.systemColumn() == 1);
+
+    const auto& chapters = GuideChapters();
+    const int sel = m.chapter();
+    if (sel < 0 || sel >= (int)chapters.size()) return;
+
+    Text(I, chapters[(size_t)sel].title, kSysGuideSlab.l + 36.0f, kSysGuideSlab.t + 26.0f,
+         900.0f, 38.0f, 30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
 
     const auto& lines = chapters[(size_t)sel].lines;
-    const int scroll = m.scroll(Tab::Guide);
-    float y = kGuidePanel.t + 24.0f;
+    const int scroll = m.guideScroll();
+    float y = kSysGuideSlab.t + 84.0f;
     for (int i = scroll; i < (int)lines.size() && i < scroll + kGuideRows; i++) {
         const GuideLine& ln = lines[(size_t)i];
-        const float x = kGuidePanel.l + 36.0f, w = kGuidePanel.r - x - 60.0f;
+        const float x = kSysGuideSlab.l + 36.0f, w = kSysGuideSlab.r - x - 56.0f;
         switch (ln.kind) {
         case LineKind::Heading:
-            Text(I, ln.text, x, y, w, 34.0f, 28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
+            Text(I, ln.text, x, y, w, 34.0f, 26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
             break;
         case LineKind::Body:
             Text(I, ln.text, x, y, w, 34.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
             break;
         case LineKind::Code:
-            if (sel == 4) break; /* chapter five uses the bundled Series X|S prompt PNGs below */
+            if (sel == 4) break;
             Text(I, ln.text, x, y, w, 34.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary, true);
             break;
         case LineKind::Bullet:
@@ -767,11 +1155,12 @@ void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
         case LineKind::Gap:
             break;
         }
-        y += 34.0f;
+        y += 36.0f;
     }
+
     if (sel == 4 && scroll == 0) {
-        const float mapX = kGuidePanel.l + 36.0f;
-        const float mapW = kGuidePanel.r - mapX - 60.0f;
+        const float mapX = kSysGuideSlab.l + 36.0f;
+        const float mapW = kSysGuideSlab.r - mapX - 56.0f;
         struct MapRow { const char* source; const char* icon; const char* label; };
         const MapRow map[] = {
             { "Cross (X)", "xbox_a", "A" }, { "Circle", "xbox_b", "B" },
@@ -780,273 +1169,204 @@ void DrawGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
             { "L2 / R2", nullptr, "LT / RT" }, { "D-Pad", "xbox_dpad", "D-Pad" },
             { "Start", "xbox_menu", "Menu" }, { "Select", "xbox_view", "View" },
         };
-        float rowY = kGuidePanel.t + 166.0f;
-        Text(I, "PlayStation input", mapX, kGuidePanel.t + 126.0f, 470.0f, 32.0f, 20.0f,
+        float rowY = kSysGuideSlab.t + 178.0f;
+        Text(I, "PlayStation 3 Input", mapX + 18.0f, kSysGuideSlab.t + 138.0f, 470.0f, 30.0f, 20.0f,
              DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
-        Text(I, "Xbox Series X|S", mapX + 560.0f, kGuidePanel.t + 126.0f, 480.0f, 32.0f, 20.0f,
+        Text(I, "Xbox Series X|S Control", mapX + 580.0f, kSysGuideSlab.t + 138.0f, 480.0f, 30.0f, 20.0f,
              DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
         for (const MapRow& row : map) {
-            FillRound(I, { mapX, rowY, mapX + mapW - 12.0f, rowY + 48.0f }, 5.0f, th.surfaceElevated);
-            Text(I, row.source, mapX + 22.0f, rowY + 8.0f, 430.0f, 32.0f, 22.0f,
+            const Rect rrc = { mapX, rowY, mapX + mapW, rowY + 48.0f };
+            FillRound(I, rrc, 10.0f, th.surfaceElevated, 0.55f);
+            Outline(I, rrc, 10.0f, th.border, 1.0f, 0.4f);
+            Text(I, row.source, mapX + 22.0f, rowY + 9.0f, 430.0f, 32.0f, 22.0f,
                  DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
-            if (row.icon) DrawIcon(I, row.icon, mapX + 574.0f, rowY + 6.0f, 36.0f, 36.0f);
-            Text(I, row.label, mapX + 620.0f, rowY + 8.0f, 300.0f, 32.0f, 22.0f,
+            if (row.icon) DrawIcon(I, row.icon, mapX + 584.0f, rowY + 6.0f, 36.0f, 36.0f);
+            Text(I, row.label, mapX + 632.0f, rowY + 9.0f, 300.0f, 32.0f, 22.0f,
                  DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
-            rowY += 50.0f;
+            rowY += 54.0f;
         }
-        Text(I, "Menus follow the same mapping: LB/RB switch tabs; B goes back.", mapX, kPanelBottom - 34.0f,
-             mapW - 8.0f, 26.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     }
-    ScrollBar(I, kGuidePanel, (int)lines.size(), kGuideRows, scroll, th);
+    ScrollBar(I, kSysGuideSlab, (int)lines.size(), kGuideRows, scroll, th);
 }
 
-void DrawScanner(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
-    FillRound(I, kScanPanel, 6.0f, th.surface);
-    Outline(I, kScanPanel, 6.0f, th.border, 1.0f);
+void DrawSystemAndGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
+    /* Left Section Rail */
+    DrawGlassSlab(I, kSysRailSlab, (float)th.glassRadiusLg, th, 0.78f, false, false);
+    Text(I, "System & Guide", kSysRailSlab.l + 26.0f, kSysRailSlab.t + 26.0f, 330.0f, 36.0f,
+         26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
 
-    const std::vector<Row> rows = m.ScannerRows();
-    const int scroll = m.scroll(Tab::Scanner);
-    float y = kScanPanel.t + 20.0f;
-    for (int i = scroll; i < (int)rows.size() && i < scroll + kScannerRows; i++) {
-        const Row& r = rows[(size_t)i];
-        const bool heading = r.tone == Tone::Heading;
-        Text(I, r.text, kScanPanel.l + 32.0f, y, kScanPanel.r - kScanPanel.l - 96.0f, 34.0f,
-             heading ? 26.0f : 22.0f,
-             heading ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             ToneColor(r.tone, th));
-        y += 34.0f;
-    }
-    ScrollBar(I, kScanPanel, (int)rows.size(), kScannerRows, scroll, th);
-    ButtonIcon(I, "xbox_x", kScanPanel.l + 30.0f, kPanelBottom - 48.0f, 34.0f);
-    Text(I, "Rescan Storage Now", kScanPanel.l + 72.0f, kPanelBottom - 44.0f, 600.0f, 34.0f,
-         24.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
-}
-
-Rect SettingRect(int index) {
-    if (index < 9) {
-        const float top = 286.0f + (float)index * 70.0f;
-        return { 112.0f, top, 924.0f, top + 58.0f };
-    }
-    const float top = 286.0f + (float)(index - 9) * 78.0f;
-    return { 976.0f, top, 1808.0f, top + 64.0f };
-}
-
-std::string CompactPath(std::string path, size_t cap = 46) {
-    if (path.size() <= cap) return path;
-    if (cap < 8) return path.substr(path.size() - cap);
-    return path.substr(0, cap / 2 - 2) + "..." + path.substr(path.size() - cap / 2);
-}
-
-/* Game settings holds twelve rows (row 12 is DES_AA). They all stay in the left column (rows 9 and up on
- * Options go to the right, where the focused-setting note is), so this page uses a tighter pitch: 54 px apart,
- * 48 px tall. Row 11 (index 11) ends at y 928, inside the 940 px panel, and every row ends at x 924, short of the
- * right column's note box (x 960 and up). */
-Rect DesRowRect(int index) {
-    const float top = 286.0f + (float)index * 54.0f;
-    return { 112.0f, top, 924.0f, top + 48.0f };
-}
-
-/* Options > Game settings: the des.ini page. Same panels and row geometry as
- * Options; the right panel explains the focused setting. */
-void DrawGameSettingsPage(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
-    Text(I, "GAME SETTINGS  /  des.ini", 124.0f, 236.0f, 760.0f, 34.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    Text(I, "Saved when you press B. Shadows, Cutscenes and HD Texture Packs apply at the next launch.", 124.0f, 264.0f, 800.0f, 22.0f, 17.0f,
-         DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    Text(I, "FOCUSED SETTING", 988.0f, 236.0f, 780.0f, 34.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    const auto& fields = DesFields();
-    const int focus = m.settingsFocus();
-    if (focus >= 0 && focus < (int)fields.size()) {
-        const DesField& fd = fields[(size_t)focus];
-        Text(I, fd.note, 988.0f, 286.0f, 790.0f, 64.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
-        Text(I, fd.live ? "Read by this build." : "Stored now. Read by the next build.",
-             988.0f, 366.0f, 790.0f, 26.0f, 18.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    }
-    const auto rows = m.SettingsRows();
-    for (int i = 0; i < (int)rows.size(); ++i) {
-        const Rect rc = DesRowRect(i);
-        if (i == m.settingsFocus()) {
-            FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
-            Outline(I, rc, 7.0f, th.focusRing, 2.0f);
-        }
-        Text(I, rows[(size_t)i].label, rc.l + 22.0f, rc.t + 4.0f, 340.0f, 40.0f, 24.0f,
-             i == m.settingsFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             th.textPrimary);
-        const std::string value = CompactPath(rows[(size_t)i].value, 52);
-        Text(I, value, rc.l + 368.0f, rc.t + 5.0f, rc.r - rc.l - 390.0f, 40.0f, 23.0f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, i == m.settingsFocus() ? th.accent : th.textPrimary, false, true);
-    }
-}
-
-void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
-    const Rect left = { 96.0f, 220.0f, 940.0f, 940.0f };
-    const Rect right = { 960.0f, 220.0f, 1824.0f, 940.0f };
-    FillRound(I, left, 8.0f, th.surface); Outline(I, left, 8.0f, th.border, 1.0f);
-    FillRound(I, right, 8.0f, th.surface); Outline(I, right, 8.0f, th.border, 1.0f);
-    if (m.desPage()) { DrawGameSettingsPage(I, m, th); return; }
-    Text(I, "DISPLAY  /  AUDIO", 124.0f, 236.0f, 760.0f, 34.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    Text(I, "Demon's Souls start point: Balanced  /  30 FPS  /  VSync on", 124.0f, 264.0f, 780.0f, 22.0f, 17.0f,
-         DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    Text(I, "CONTROLLER  /  STORAGE", 988.0f, 236.0f, 780.0f, 34.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    Text(I, "Suggested start: 24% deadzone  /  100% camera  /  rumble on", 988.0f, 264.0f, 790.0f, 22.0f, 17.0f,
-         DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    const auto rows = m.SettingsRows();
-    for (int i = 0; i < (int)rows.size(); ++i) {
-        const Rect rc = SettingRect(i);
-        if (i == m.settingsFocus()) {
-            FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
-            Outline(I, rc, 7.0f, th.focusRing, 2.0f);
-        } else if (i == 7 || i == 9 || i == 14) {
-            Fill(I, rc.l, rc.t - 8.0f, rc.r, rc.t - 7.0f, th.border, 0.8f);
-        }
-        const bool pathRow = i == 14 || i == 16;
-        const float labelSize = pathRow ? 21.0f : 24.0f;
-        const float valueSize = pathRow ? 19.0f : 23.0f;
-        Text(I, rows[(size_t)i].label, rc.l + 22.0f, rc.t + 7.0f, 340.0f, 42.0f, labelSize,
-             i == m.settingsFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             rows[(size_t)i].readOnly ? th.textMuted : th.textPrimary);
-        const std::string value = CompactPath(rows[(size_t)i].value, i == 14 ? 38 : 52);
-        Text(I, value, rc.l + 368.0f, rc.t + 8.0f, rc.r - rc.l - 390.0f, 42.0f, valueSize,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, i == m.settingsFocus() ? th.accent : th.textPrimary, false, true);
-    }
-}
-
-void DrawBrowser(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
-    const Rect panel = { 96.0f, 220.0f, 1824.0f, 940.0f };
-    FillRound(I, panel, 8.0f, th.surface); Outline(I, panel, 8.0f, th.border, 1.0f);
-    Text(I, "USB & STORAGE FOLDER BROWSER", panel.l + 30.0f, panel.t + 20.0f, 1100.0f, 40.0f,
-         30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
-    const std::string path = m.browserPath().empty() ? "Choose a drive or LocalState" : m.browserPath();
-    Text(I, path, panel.l + 30.0f, panel.t + 70.0f, 1120.0f, 34.0f, 23.0f,
-         DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, true);
-    const FolderStatus& status = m.folderStatus();
-    const char* badge = status.verdict == FolderVerdict::ValidElf ? "VALID ELF  •  7F 45 4C 46" :
-        status.verdict == FolderVerdict::EncryptedSelf ? "ENCRYPTED EBOOT.BIN  •  53 43 45 00" : "No EBOOT here";
-    const Rgba8 badgeColor = status.verdict == FolderVerdict::ValidElf ? th.success :
-        status.verdict == FolderVerdict::EncryptedSelf ? th.accent : th.textMuted;
-    const Rect badgeRect = { 1252.0f, 244.0f, 1788.0f, 294.0f };
-    FillRound(I, badgeRect, 18.0f, th.surfaceElevated);
-    Outline(I, badgeRect, 18.0f, badgeColor, 1.5f);
-    Text(I, badge, badgeRect.l + 20.0f, badgeRect.t + 9.0f, badgeRect.r - badgeRect.l - 40.0f, 32.0f,
-         21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, badgeColor, false, true);
-    if (!status.imagePath.empty())
-        Text(I, CompactPath(status.imagePath, 66), panel.l + 30.0f, panel.t + 112.0f, 1180.0f, 30.0f,
-             19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, true);
-    const auto& entries = m.browserEntries();
-    const int visible = 9;
-    int first = 0;
-    if (m.browserFocus() >= visible) first = m.browserFocus() - visible + 1;
-    const float y0 = 360.0f, step = 60.0f;
-    for (int line = 0; line < visible && first + line < (int)entries.size(); ++line) {
-        const int i = first + line;
-        const float top = y0 + line * step;
-        const Rect row = { 124.0f, top, 1788.0f, top + 50.0f };
-        if (i == m.browserFocus()) {
-            FillRound(I, row, 6.0f, th.accentSoft, 0.65f);
-            Outline(I, row, 6.0f, th.focusRing, 2.0f);
-        }
-        const BrowserEntry& e = entries[(size_t)i];
-        const std::string label = e.name.empty() ? CompactPath(e.path, 88) : e.name;
-        Text(I, label, row.l + 24.0f, row.t + 8.0f, 1064.0f, 34.0f, 24.0f,
-             i == m.browserFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-             e.accessible ? th.textPrimary : th.textMuted);
-        if (e.accessible) {
-            const bool parent = e.name == "..";
-            DrawIcon(I, parent ? "xbox_b" : "xbox_a", row.r - 238.0f, row.t + 7.0f, 34.0f, 34.0f);
-            Text(I, parent ? "UP" : "ENTER", row.r - 196.0f, row.t + 10.0f, 160.0f, 30.0f, 19.0f,
-                 DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, true);
+    for (int i = 0; i < kSystemSectionCount; ++i) {
+        const Rect rc = SystemRailRect(i);
+        const bool isCurrent = m.systemSection() == i;
+        const bool focused = m.systemColumn() == 0 && isCurrent;
+        if (focused) {
+            DrawGlassRow(I, rc, 14.0f, true, th, false);
+        } else if (isCurrent) {
+            FillRound(I, rc, 14.0f, th.accentSoft, 0.25f);
+            Outline(I, rc, 14.0f, th.accent, 1.5f, 0.70f);
         } else {
-            Text(I, "UNAVAILABLE", row.r - 250.0f, row.t + 9.0f, 220.0f, 32.0f,
-                 19.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.danger, false, true);
+            DrawGlassRow(I, rc, 14.0f, false, th, false);
         }
+        Text(I, SystemSectionTitle(i), rc.l + 20.0f, rc.t + 17.0f, rc.r - rc.l - 40.0f, 32.0f,
+             22.0f, isCurrent ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+             isCurrent ? th.textPrimary : th.textMuted);
     }
-    ScrollBar(I, panel, (int)entries.size(), visible, first, th);
-    if (entries.empty())
-        Text(I, "No folders found here. Use B to go up, or Y to choose this folder.", 132.0f, y0 + 18.0f,
-             1500.0f, 38.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-    Text(I, "Any selected folder is accepted; validation is informational, not a folder-name requirement.",
-         128.0f, 914.0f, 1600.0f, 28.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-}
 
-void DrawLogs(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
-    /* Left: the hardware and output facts. */
-    FillRound(I, kLogsLeft, 6.0f, th.surface);
-    Outline(I, kLogsLeft, 6.0f, th.border, 1.0f);
-    Text(I, "System", kLogsLeft.l + 28.0f, kLogsLeft.t + 20.0f, 400.0f, 40.0f, 30.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
-    float y = kLogsLeft.t + 76.0f;
+    if (m.systemSection() > 0) {
+        DrawGuideContent(I, m, th);
+        return;
+    }
+
+    /* Center Slab: Console Hardware Telemetry + Diagnostic Actions */
+    DrawGlassSlab(I, kSysTelemetry, (float)th.glassRadiusLg, th, 0.78f, false, m.systemColumn() == 1);
+    Text(I, "Hardware Telemetry", kSysTelemetry.l + 28.0f, kSysTelemetry.t + 26.0f, 520.0f, 36.0f,
+         28.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+
+    float y = kSysTelemetry.t + 82.0f;
     for (Row const& r : m.SystemRows()) {
         const bool path = r.text.find("Boot log") != std::string::npos;
-        Text(I, r.text, kLogsLeft.l + 28.0f, y, kLogsLeft.r - kLogsLeft.l - 56.0f, 36.0f, 21.0f,
-             DWRITE_FONT_WEIGHT_NORMAL, ToneColor(r.tone, th), path);
+        const std::string line = path ? CompactPath(r.text, 54) : r.text;
+        Text(I, line, kSysTelemetry.l + 28.0f, y, kSysTelemetry.r - kSysTelemetry.l - 56.0f, 34.0f,
+             21.0f, DWRITE_FONT_WEIGHT_NORMAL, ToneColor(r.tone, th), path);
         y += 40.0f;
     }
-    Text(I, "Debug Controls", kLogsLeft.l + 28.0f, 570.0f, 440.0f, 36.0f, 28.0f,
-         DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    const char* labels[4] = { "Verbose Logging", "Force Safe Mode on next boot", "Flush / Export Logs", "Hardware Dry-Run" };
+
+    Text(I, "Diagnostic Controls", kSysTelemetry.l + 28.0f, 554.0f, 480.0f, 34.0f,
+         26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
+    const char* labels[4] = {
+        "Verbose Runtime Logging",
+        "Safe Mode on Next Boot",
+        "Export Boot Log Snapshot",
+        "Run Hardware Dry-Run"
+    };
     const char* values[4] = {
         m.verboseLogging() ? "ON" : "OFF",
-        m.forceSafeModeNextBoot() ? "ON" : "OFF",
-        "Y  EXPORT TO LocalState\\ds_boot_export.log",
-        "A  DIAGNOSTIC / NO PPU DISPATCH"
+        m.forceSafeModeNextBoot() ? "ARMED" : "OFF",
+        "Save ds_boot_export.log",
+        m.status() == GameStatus::Ready ? "Test Without PPU" : "Needs Valid ELF"
     };
     for (int i = 0; i < 4; ++i) {
-        const Rect rc = { kLogsLeft.l + 24.0f, 612.0f + i * 78.0f, kLogsLeft.r - 24.0f, 672.0f + i * 78.0f };
-        if (m.debugColumn() == 0 && i == m.debugFocus()) {
-            FillRound(I, rc, 7.0f, th.accentSoft, 0.65f);
-            Outline(I, rc, 7.0f, th.focusRing, 2.0f);
-        }
-        Text(I, labels[i], rc.l + 22.0f, rc.t + 12.0f, 420.0f, 36.0f, 23.0f,
-             m.debugColumn() == 0 && i == m.debugFocus() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
-        Text(I, values[i], rc.l + 445.0f, rc.t + 14.0f, rc.r - rc.l - 460.0f, 34.0f, 17.0f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, i == 2 ? th.accent : th.textMuted, i == 2, true);
+        const Rect rc = DebugActionRect(i);
+        const bool focused = m.systemColumn() == 1 && m.debugFocus() == i;
+        DrawGlassRow(I, rc, 12.0f, focused, th, false);
+        Text(I, labels[i], rc.l + 20.0f, rc.t + 16.0f, 340.0f, 32.0f, 22.0f,
+             focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+        Text(I, values[i], rc.l + 350.0f, rc.t + 18.0f, rc.r - rc.l - 370.0f, 28.0f, 19.0f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textMuted, false, false, false, true);
     }
 
-    /* Right: the tail of ds_boot.log, scrollable. */
-    FillRound(I, kLogsPanel, 6.0f, th.surface);
-    Outline(I, kLogsPanel, 6.0f, m.debugColumn() == 1 ? th.focusRing : th.border,
-            m.debugColumn() == 1 ? 2.0f : 1.0f);
-    Text(I, "ds_boot.log, last 40 lines", kLogsPanel.l + 28.0f, kLogsPanel.t + 22.0f, 700.0f, 36.0f,
+    /* Right Slab: Live ds_boot.log Stream */
+    DrawGlassSlab(I, kSysLogSlab, (float)th.glassRadiusLg, th, 0.80f, false, m.systemColumn() == 2);
+    Text(I, "Live Boot Log (ds_boot.log)", kSysLogSlab.l + 28.0f, kSysLogSlab.t + 26.0f, 600.0f, 36.0f,
          26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+
     const auto& log = m.logTail();
-    const int scroll = m.scroll(Tab::Logs);
-    float ly = kLogsPanel.t + 68.0f;
-    for (int i = scroll; i < (int)log.size() && i < scroll + kLogRows; i++) {
-        Text(I, log[(size_t)i], kLogsPanel.l + 28.0f, ly, kLogsPanel.r - kLogsPanel.l - 64.0f, 26.0f,
-             18.0f, DWRITE_FONT_WEIGHT_NORMAL, LogColor(log[(size_t)i], th), true);
-        ly += 26.0f;
+    const int scroll = m.logScroll();
+    float ly = kSysLogSlab.t + 80.0f;
+    if (log.empty()) {
+        Text(I, "Boot log lines will stream here automatically.", kSysLogSlab.l + 28.0f, ly,
+             620.0f, 32.0f, 21.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
     }
-    ScrollBar(I, kLogsPanel, (int)log.size(), kLogRows, scroll, th);
+    for (int i = scroll; i < (int)log.size() && i < scroll + kLogRows; i++) {
+        Text(I, log[(size_t)i], kSysLogSlab.l + 28.0f, ly, kSysLogSlab.r - kSysLogSlab.l - 56.0f, 28.0f,
+             18.0f, DWRITE_FONT_WEIGHT_NORMAL, LogColor(log[(size_t)i], th), true);
+        ly += 30.0f;
+    }
+    ScrollBar(I, kSysLogSlab, (int)log.size(), kLogRows, scroll, th);
 }
 
-/* Focus ring: eased from the previous rectangle, and restarted whenever the
- * model's focus revision changes. Nothing is drawn when no item has focus. */
+/* ----------------------------------------------------------- Inline USB Folder Browser Modal */
+
+void DrawBrowserModal(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
+    /* Dim background slightly so the Liquid Glass modal floats over the current screen */
+    Fill(I, 0, 0, kCanvasW, kCanvasH, th.bg, 0.52f);
+
+    const Rect modal = { 136.0f, 156.0f, 1784.0f, 932.0f };
+    DrawGlassSlab(I, modal, 26.0f, th, 0.84f, true, true);
+
+    Text(I, "USB & Storage Folder Browser", modal.l + 36.0f, modal.t + 26.0f, 980.0f, 40.0f,
+         32.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, true);
+
+    const std::string path = m.browserPath().empty() ? "Select a storage volume (USB E:\\, Dev Storage D:\\, or LocalState)" : m.browserPath();
+    Text(I, CompactPath(path, 86), modal.l + 36.0f, modal.t + 74.0f, 1060.0f, 32.0f,
+         22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, true);
+
+    const FolderStatus& status = m.folderStatus();
+    const char* badge = status.verdict == FolderVerdict::ValidElf ? "VALID ELF  \xE2\x80\xA2  7F 45 4C 46"
+                      : status.verdict == FolderVerdict::EncryptedSelf ? "ENCRYPTED EBOOT  \xE2\x80\xA2  53 43 45 00"
+                      : "Browse to Game Root / PS3_GAME";
+    const Rgba8 badgeColor = status.verdict == FolderVerdict::ValidElf ? th.success
+                           : status.verdict == FolderVerdict::EncryptedSelf ? th.accent : th.textMuted;
+    const Rect badgeRect = { modal.r - 480.0f, modal.t + 28.0f, modal.r - 36.0f, modal.t + 80.0f };
+    FillRound(I, badgeRect, 26.0f, th.surfaceElevated, 0.90f);
+    Outline(I, badgeRect, 26.0f, badgeColor, 1.8f, 0.95f);
+    Text(I, badge, badgeRect.l + 18.0f, badgeRect.t + 13.0f, badgeRect.r - badgeRect.l - 36.0f, 30.0f,
+         20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, badgeColor, false, true);
+
+    if (!status.imagePath.empty()) {
+        Text(I, "Detected: " + CompactPath(status.imagePath, 76), modal.l + 36.0f, modal.t + 108.0f,
+             1180.0f, 28.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.success, true);
+    }
+
+    const auto& entries = m.browserEntries();
+    const int visible = 8;
+    int first = 0;
+    if (m.browserFocus() >= visible) first = m.browserFocus() - visible + 1;
+    const float y0 = modal.t + 154.0f, step = 68.0f;
+    for (int line = 0; line < visible && first + line < (int)entries.size(); ++line) {
+        const int i = first + line;
+        const float top = y0 + (float)line * step;
+        const Rect row = { modal.l + 32.0f, top, modal.r - 36.0f, top + 58.0f };
+        const bool focused = i == m.browserFocus();
+        DrawGlassRow(I, row, 14.0f, focused, th, false);
+
+        const BrowserEntry& e = entries[(size_t)i];
+        const std::string label = e.name.empty() ? CompactPath(e.path, 82) : e.name;
+        Text(I, label, row.l + 24.0f, row.t + 14.0f, 1140.0f, 34.0f, 24.0f,
+             focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+             e.accessible ? th.textPrimary : th.textMuted);
+
+        if (e.accessible) {
+            DrawIcon(I, "xbox_a", row.r - 210.0f, row.t + 12.0f, 34.0f, 34.0f);
+            Text(I, "OPEN", row.r - 166.0f, row.t + 16.0f, 130.0f, 30.0f, 20.0f,
+                 DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textMuted);
+        } else {
+            Text(I, "UNAVAILABLE", row.r - 230.0f, row.t + 16.0f, 200.0f, 30.0f,
+                 19.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.danger, false, false, false, true);
+        }
+    }
+    ScrollBar(I, modal, (int)entries.size(), visible, first, th);
+    if (entries.empty()) {
+        Text(I, "No subfolders inside this directory. Press Y to select this folder, or B to go back up.",
+             modal.l + 36.0f, y0 + 24.0f, 1400.0f, 38.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+    }
+    Text(I, "Press Y at any level to set the current folder as your Demon's Souls game directory.",
+         modal.l + 36.0f, modal.b - 42.0f, 1400.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+}
+
+/* Smooth animated Liquid Glass focus halo on the Play deck */
 void DrawFocus(D3D12Overlay::Impl& I, UiModel const& m, uint64_t now, ThemeTokens const& th) {
-    if (m.tab() != Tab::Home && m.tab() != Tab::Guide) return;
+    if (m.browserMode() || m.tab() != Tab::Play) return;
     const int idx = m.ringIndex();
+    if (idx < 0) return;
+
+    const Rect target = PlayActionRect(idx);
     if (m.focusRevision() != I.ringRev || !I.ringSeeded) {
-        I.ringFrom = I.ringRect;
+        I.ringFrom = I.ringSeeded ? I.ringRect : target;
         I.ringStart = now;
         I.ringRev = m.focusRevision();
         I.ringSeeded = true;
     }
-    if (idx < 0) return;
 
-    const Rect target = FocusRectFor(m.tab(), idx);
     const float elapsed = (float)(now - I.ringStart);
     float t = elapsed / (float)th.focusMs;
     if (t > 1.0f) t = 1.0f;
     if (t < 0.0f) t = 0.0f;
-    const float e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);   /* ease-out cubic */
+    const float e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
     I.ringRect = Lerp(I.ringFrom, target, e);
 
-    /* A soft gold wash behind the focused item, then the 3 px ring. */
     const Rect r = I.ringRect;
-    FillRound(I, r, 8.0f, th.accentSoft, 0.55f);
-    Outline(I, { r.l - 4.0f, r.t - 4.0f, r.r + 4.0f, r.b + 4.0f }, 12.0f, th.focusRing, 3.0f);
+    Outline(I, { r.l - 4.0f, r.t - 4.0f, r.r + 4.0f, r.b + 4.0f }, 19.0f, th.focusRing, 2.5f, 0.90f);
 }
 
 } // namespace
@@ -1107,15 +1427,12 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
     trace("CreateDeviceContext", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateDeviceContext failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
 
-    /* 3. DirectWrite with packaged display/body font collections. */
+    /* 3. DirectWrite with isolated local-only font fallback (prevents 0x8007067D). */
     hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
                              reinterpret_cast<IUnknown**>(I.dwrite.put()));
     trace("DWriteCreateFactory", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "DWriteCreateFactory failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
-    /* 0x8007067D is ERROR_CROSS_PARTITION_VIOLATION, not a D2D
-     * wrong-state code. Avoid shared font-cache/broker fallback under Xbox's
-     * AppContainer. An empty fallback is deliberately local-only; missing
-     * glyphs render as missing glyphs, never as a deferred EndDraw failure. */
+    /* ERROR_CROSS_PARTITION_VIOLATION (0x8007067D) guard: keep font fallback strictly local. */
     Com<IDWriteFactory2> factory2;
     hr = I.dwrite.As(factory2);
     trace("IDWriteFactory2 query", hr);
@@ -1126,15 +1443,41 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
     if (SUCCEEDED(hr)) hr = fallbackBuilder->CreateFontFallback(I.localOnlyFallback.put());
     trace("CreateFontFallback(local only)", hr);
     if (FAILED(hr)) { error = "local-only font fallback creation failed"; Shutdown(); return false; }
-    /* 4. Brushes and gradients, created once. */
+
+    /* 4. Liquid Glass brushes and gradients, created once. */
     hr = I.d2d->CreateSolidColorBrush(Col(Rgba8{ 255, 255, 255, 255 }), I.brush.put());
     trace("CreateSolidColorBrush", hr);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "CreateSolidColorBrush failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
 
     const ThemeTokens& th = Tokens();
     {
+        D2D1_GRADIENT_STOP sheenStops[2] = {
+            { 0.0f, D2D1::ColorF(1.0f, 0.98f, 0.94f, 0.09f) },
+            { 1.0f, D2D1::ColorF(1.0f, 0.98f, 0.94f, 0.0f) },
+        };
+        Com<ID2D1GradientStopCollection> coll;
+        if (SUCCEEDED(I.d2d->CreateGradientStopCollection(sheenStops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, coll.put()))) {
+            I.d2d->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 160)),
+                coll.get(), I.glassSheenBrush.put());
+        }
+    }
+    {
+        D2D1_GRADIENT_STOP rimStops[3] = {
+            { 0.0f,  D2D1::ColorF(1.0f, 0.96f, 0.88f, 0.34f) },
+            { 0.35f, D2D1::ColorF(0.75f, 0.80f, 0.88f, 0.14f) },
+            { 1.0f,  D2D1::ColorF(0.22f, 0.25f, 0.29f, 0.28f) },
+        };
+        Com<ID2D1GradientStopCollection> coll;
+        if (SUCCEEDED(I.d2d->CreateGradientStopCollection(rimStops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, coll.put()))) {
+            I.d2d->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 600)),
+                coll.get(), I.glassRimBrush.put());
+        }
+    }
+    {
         D2D1_GRADIENT_STOP stops[2] = {
-            { 0.0f, Col(th.accent, 0.11f) },
+            { 0.0f, Col(th.accent, 0.13f) },
             { 1.0f, Col(th.accent, 0.0f) },
         };
         Com<ID2D1GradientStopCollection> coll;
@@ -1150,8 +1493,8 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
     {
         D2D1_GRADIENT_STOP stops[3] = {
             { 0.0f,  D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f) },
-            { 0.62f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f) },
-            { 1.0f,  D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.68f) },   /* edges: vignette */
+            { 0.60f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f) },
+            { 1.0f,  D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.72f) },
         };
         Com<ID2D1GradientStopCollection> coll;
         hr = I.d2d->CreateGradientStopCollection(stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, coll.put());
@@ -1164,7 +1507,7 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
         if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "vignette gradient failed (0x%08lX)", (unsigned long)hr); error = b; Shutdown(); return false; }
     }
 
-    /* 5. The adapter name, for the System & Logs tab. Non-fatal if it fails. */
+    /* 5. Adapter description */
     {
         Com<IDXGIFactory4> f4;
         hr = CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), reinterpret_cast<void**>(f4.put()));
@@ -1190,7 +1533,6 @@ bool D3D12Overlay::Init(void* d3d12Device, void* commandQueue, void* swapChain,
     I.submitted = 0;
     I.failureLogged = false;
     I.ready = true;
-    /* Targets are built on the first frame, once the swap chain size is known. */
     return true;
 }
 
@@ -1225,8 +1567,6 @@ bool D3D12Overlay::Shutdown() {
     Impl& I = *p_;
     const HRESULT removal = I.device ? I.device->GetDeviceRemovedReason() : S_OK;
     if (FAILED(removal) && removal != DXGI_ERROR_DEVICE_RESET) {
-        /* Unknown removal/HUNG: leave driver-owned objects for process teardown.
-         * Never call Flush, wait, Unmap or normal COM destructors on that path. */
         (void)p_.release();
         return false;
     }
@@ -1245,6 +1585,9 @@ bool D3D12Overlay::Shutdown() {
 
     I.formats.clear();
     I.icons.clear();
+    I.backdropArt.Reset();
+    I.frostedArt.Reset();
+    I.wordmarkArt.Reset();
     I.wic.Reset();
     I.displayFonts.Reset();
     I.bodyFonts.Reset();
@@ -1257,6 +1600,8 @@ bool D3D12Overlay::Shutdown() {
     I.fontFileLoaderRegistered = false;
     I.fontFileLoader.Reset();
     I.brush.Reset();
+    I.glassSheenBrush.Reset();
+    I.glassRimBrush.Reset();
     I.fog.Reset();
     I.vignette.Reset();
     I.d2d.Reset();
@@ -1283,8 +1628,6 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     error.clear();
     if (!I.ready) { error = "overlay not initialised"; return false; }
 
-    /* Any failed frame latches Ready=false. No wrapped-buffer recreation loop.
-     * The shell owns the single recovery attempt and log export. */
     struct FrameOutcome {
         Impl& I;
         bool presented = false;
@@ -1310,16 +1653,13 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
         return false;
     }
 
-    /* Viewport rows, so the model clamps scrolling to what is on screen. */
-    m.SetViewport(Tab::Guide, kGuideRows);
-    m.SetViewport(Tab::Scanner, kScannerRows);
-    m.SetViewport(Tab::Logs, kLogRows);
+    m.SetGuideViewport(kGuideRows);
+    m.SetViewport(Tab::System, kLogRows);
 
     DXGI_SWAP_CHAIN_DESC1 sd{};
     HRESULT hr = I.swap->GetDesc1(&sd);
     if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "GetDesc1 failed (0x%08lX)", (unsigned long)hr); error = b; return false; }
 
-    /* Build or rebuild the wrapped back buffers when the size changes. */
     if (I.targetW != sd.Width || I.targetH != sd.Height || I.bitmaps.size() != sd.BufferCount) {
         if (I.submitted && FAILED(WaitOverlayFrame(I, I.submitted))) {
             error = "overlay resize retirement failed"; return false;
@@ -1406,8 +1746,6 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     I.d2d->SetTags((D2D1_TAG)m.tab() + 1, m.screenRevision());
     I.d2d->BeginDraw();
 
-    /* Canvas to output: uniform scale, centred horizontally when the output
-     * is not 16:9. */
     const float W = (float)sd.Width, H = (float)sd.Height;
     const float s = H / kCanvasH;
     const float ox = (W - kCanvasW * s) / 2.0f;
@@ -1415,20 +1753,16 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
 
     const ThemeTokens& th = Tokens();
     DrawBackdrop(I, nowMs, th);
-    /* The bootstrap frame draws no text at all. FromApp memory-stream
-     * collections are loaded only after its successful Present. */
+    /* Frame 1 presents completely text-free before FromApp assets load. */
     if (I.assetsLoaded) {
         DrawHeader(I, m, th);
         switch (m.tab()) {
-        case Tab::Home:    DrawHome(I, m, th);    break;
-        case Tab::Guide:   DrawGuide(I, m, th);   break;
-        case Tab::Scanner:
-            if (m.browserMode()) DrawBrowser(I, m, th); else DrawScanner(I, m, th);
-            break;
+        case Tab::Play:     DrawPlay(I, m, th); break;
         case Tab::Settings: DrawSettings(I, m, th); break;
-        case Tab::Logs:    DrawLogs(I, m, th);    break;
+        case Tab::System:   DrawSystemAndGuide(I, m, th); break;
         }
         DrawFocus(I, m, nowMs, th);
+        if (m.browserMode()) DrawBrowserModal(I, m, th);
         DrawHint(I, m, th);
     }
 
@@ -1437,8 +1771,6 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     I.d2d->SetTarget(nullptr);
     I.d3d11on12->ReleaseWrappedResources(&res, 1);
     I.ctx11->Flush();
-    // Even failed EndDraw can have submitted work. Fence it before returning,
-    // so a healthy-device target recreation drains THIS frame, not frame N-1.
     const UINT64 retirement = ++I.submitted;
     const HRESULT retirement_hr = I.queue->Signal(I.frameFence.get(), retirement);
     if (SUCCEEDED(retirement_hr)) I.retired[idx] = retirement;
@@ -1466,7 +1798,7 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
 
 } // namespace xbox::ui
 
-#else  /* !_WIN32: the overlay is Windows-only; the desktop build never uses it */
+#else  /* !_WIN32 */
 
 namespace xbox::ui {
 

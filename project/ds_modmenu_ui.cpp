@@ -146,6 +146,21 @@ struct Canvas {
             if (cov > 0.0f) put(x, y, c, (int)(cov * 255.0f + 0.5f));
         }
     }
+    /* anti-aliased rounded rectangle border (SDF ring) for Liquid Glass rims */
+    void rrect_stroke(float x0, float y0, float x1, float y1, float r, float thickness, Rgba c) {
+        const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hx = (x1 - x0) * 0.5f, hy = (y1 - y0) * 0.5f;
+        const float half_t = thickness * 0.5f;
+        for (int y = (int)floorf(y0 - 1.0f); y < (int)ceilf(y1 + 1.0f); y++)
+            for (int x = (int)floorf(x0 - 1.0f); x < (int)ceilf(x1 + 1.0f); x++) {
+                const float px_ = x + 0.5f - cx, py_ = y + 0.5f - cy;
+                const float qx = fabsf(px_) - (hx - r), qy = fabsf(py_) - (hy - r);
+                const float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+                const float sd = sqrtf(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+                const float ring = fabsf(sd + half_t) - half_t;
+                const float cov = std::min(1.0f, std::max(0.0f, 0.5f - ring));
+                if (cov > 0.0f) put(x, y, c, (int)(cov * 255.0f + 0.5f));
+            }
+    }
     /* a triangle, 4x4 supersampled */
     void tri(float ax, float ay, float bx, float by, float cx, float cy, Rgba c) {
         const int x0 = (int)floorf(std::min(ax, std::min(bx, cx))), x1 = (int)ceilf(std::max(ax, std::max(bx, cx)));
@@ -321,17 +336,31 @@ std::string fit_text(const std::string& s, int px, int maxw)
     return out + dots;
 }
 
-/* ---- the panel ---- */
+/* ---- the panel (Nexus Obsidian Liquid Glass) ---- */
 void render(const View& v, const Theme& th, const Metrics& m, Image* out)
 {
     lut_init();
     Layout L = make_layout(m, (int)v.rows.size(), v.cursor, v.first);
     Canvas c(L.W, L.H);
-    /* background: the list panel, the header bar, the accent stripe (red -> amber) */
-    c.rect(0, m.header_h + m.stripe_h, L.W, L.H, th.panel);
-    c.rect(0, 0, L.W, m.header_h, th.header);
-    for (int x = 0; x < L.W; x++) {
-        const Rgba col = lerp(th.accent_a, th.accent_b, (float)x / (float)(L.W - 1));
+
+    /* 1. Rounded Liquid Glass slab body + elevated upper header glass */
+    const float panelR = 16.0f;
+    c.rrect(1.0f, 1.0f, (float)(L.W - 1), (float)(L.H - 1), panelR, th.panel);
+    /* Upper specular glass wash across the header + top rows */
+    for (int y = 2; y < m.header_h; y++) {
+        const float fade = 1.0f - (float)y / (float)m.header_h;
+        const int sheenA = (int)(fade * 26.0f);
+        for (int x = 14; x < L.W - 14; x++)
+            c.put(x, y, { 255, 250, 238, 255 }, sheenA);
+    }
+    /* Outer glass rim + top ivory specular crest */
+    c.rrect_stroke(1.0f, 1.0f, (float)(L.W - 1), (float)(L.H - 1), panelR, 1.5f, { 120, 134, 154, 120 });
+    c.rect(20, 2, L.W - 20, 3, { 255, 248, 234, 96 });
+
+    /* Gold -> cool glass specular divider line under header */
+    for (int x = m.pad; x < L.W - m.pad; x++) {
+        const float t = (float)(x - m.pad) / (float)std::max(1, L.W - 2 * m.pad - 1);
+        const Rgba col = lerp(th.accent_a, th.accent_b, t);
         for (int y = m.header_h; y < m.header_h + m.stripe_h; y++) c.put(x, y, col, 255);
     }
     /* header: the title, the ALTERED SAVE badge, the page indicator */
@@ -339,21 +368,22 @@ void render(const View& v, const Theme& th, const Metrics& m, Image* out)
         const int cy = m.header_h / 2;
         int right = L.W - m.pad;
         if (v.pages > 1) {
-            char pg[16]; snprintf(pg, sizeof pg, "%d/%d", v.page, v.pages);
-            const int tw = text_width(pg, th.px_pager), w = tw + 20, h = th.px_pager + 12;
+            char pg[16]; snprintf(pg, sizeof pg, "%d / %d", v.page, v.pages);
+            const int tw = text_width(pg, th.px_pager), w = tw + 22, h = th.px_pager + 12;
             c.rrect((float)(right - w), (float)(cy - h / 2), (float)right, (float)(cy + h / 2), h / 2.0f, th.pager_bg);
-            draw_text(c, (float)(right - w + 10), baseline_centered(th.px_pager, cy), pg, th.px_pager, th.title);
+            c.rrect_stroke((float)(right - w), (float)(cy - h / 2), (float)right, (float)(cy + h / 2), h / 2.0f, 1.0f, { 212, 164, 74, 135 });
+            draw_text(c, (float)(right - w + 11), baseline_centered(th.px_pager, cy), pg, th.px_pager, th.on);
             right -= w + 10;
         }
         if (v.altered) {
             const char* t = "ALTERED SAVE";
             const int tw = text_width(t, th.px_badge), w = tw + 18, h = th.px_badge + 10;
-            c.rrect((float)(right - w), (float)(cy - h / 2), (float)right, (float)(cy + h / 2), 4.0f, th.badge_bg);
+            c.rrect((float)(right - w), (float)(cy - h / 2), (float)right, (float)(cy + h / 2), h / 2.0f, th.badge_bg);
+            c.rrect_stroke((float)(right - w), (float)(cy - h / 2), (float)right, (float)(cy + h / 2), h / 2.0f, 1.0f, th.bad);
             draw_text(c, (float)(right - w + 9), baseline_centered(th.px_badge, cy), t, th.px_badge, th.badge_text);
             right -= w + 10;
         }
         const std::string title = fit_text(v.title, th.px_title, right - m.pad);
-        /* a little letter spacing: draw the title glyph run with 1 px extra per character */
         float x = (float)m.pad;
         const char* p = title.c_str();
         while (*p) { const char* q = p; next_cp(q); const std::string one(p, q);
@@ -368,32 +398,33 @@ void render(const View& v, const Theme& th, const Metrics& m, Image* out)
         const int top = L.row_top(k), cy = top + m.row_h / 2;
         const int x0 = L.row_x0, x1 = L.row_x1;
         if (sel) {
-            c.rrect((float)x0, (float)top + 1, (float)x1, (float)(top + m.row_h - 1), 3.0f, th.sel_bg);
-            c.rect(x0, top + 3, x0 + 4, top + m.row_h - 3, th.sel_edge);
+            c.rrect((float)x0, (float)top + 1.0f, (float)x1, (float)(top + m.row_h - 1), 8.0f, th.sel_bg);
+            c.rrect_stroke((float)x0, (float)top + 1.0f, (float)x1, (float)(top + m.row_h - 1), 8.0f, 1.5f, th.sel_edge);
+            c.rect(x0 + 10, top + 2, x1 - 10, top + 3, { 255, 248, 232, 70 });
         }
         const Rgba tc = row_color(r, sel, th);
         const int by = baseline_centered(th.px_row, cy);
-        const int lx = x0 + 14 + (r.kind == Row::BACK ? 14 : 0);
-        const int vr = x1 - 12;                                 /* right edge of the value */
+        const int lx = x0 + 16 + (r.kind == Row::BACK ? 14 : 0);
+        const int vr = x1 - 14;                                 /* right edge of the value */
         /* the value (right) first, so the label can be cut to the room that is left */
         int vleft = vr;
         const float ay = (float)cy;
         switch (r.kind) {
         case Row::TOGGLE: {
-            const int tw = 36, tha = 18;
-            const Rgba track = r.on ? (sel ? th.sel_text : th.on) : (sel ? with_alpha(th.sel_text, 90) : th.bar_track);
-            const Rgba knob = r.on ? (sel ? th.sel_bg : th.header) : (sel ? th.sel_bg : th.dim);
+            const int tw = 38, tha = 18;
+            const Rgba track = r.on ? th.on : (sel ? Rgba{ 70, 78, 92, 220 } : th.bar_track);
+            const Rgba knob = r.on ? Rgba{ 16, 19, 25, 255 } : Rgba{ 222, 218, 210, 255 };
             c.rrect((float)(vr - tw), ay - tha / 2.0f, (float)vr, ay + tha / 2.0f, tha / 2.0f, r.enabled ? track : with_alpha(track, 90));
             const float kx = r.on ? (float)(vr - tha / 2.0f) : (float)(vr - tw + tha / 2.0f);
             c.rrect(kx - 6.0f, ay - 6.0f, kx + 6.0f, ay + 6.0f, 6.0f, r.enabled ? knob : with_alpha(knob, 90));
-            vleft = vr - tw - 8;
+            vleft = vr - tw - 10;
         } break;
         case Row::STEPPER: {
-            const int aw = 6, ah = 8;
-            const Rgba arrow = !r.enabled ? th.disabled : sel ? th.sel_text : th.dim;
+            const int aw = 6, ah = 7;
+            const Rgba arrow = !r.enabled ? th.disabled : sel ? th.on : th.dim;
             c.tri((float)(vr), ay, (float)(vr - aw), ay - ah, (float)(vr - aw), ay + ah, arrow);              /* right arrow */
             const int tw = text_width(r.value.c_str(), th.px_row);
-            const Rgba vc = !r.enabled ? th.disabled : sel ? th.sel_text : th.on;
+            const Rgba vc = !r.enabled ? th.disabled : th.on;
             draw_text(c, (float)(vr - aw - 8 - tw), by, r.value.c_str(), th.px_row, vc);
             const int lx2 = vr - aw - 8 - tw - 8;
             c.tri((float)(lx2 - aw), ay, (float)lx2, ay - ah, (float)lx2, ay + ah, arrow);                    /* left arrow */
@@ -403,30 +434,30 @@ void render(const View& v, const Theme& th, const Metrics& m, Image* out)
         case Row::ACTION: {
             if (!r.value.empty()) {
                 const int tw = text_width(r.value.c_str(), th.px_row);
-                const Rgba vc = !r.enabled ? th.disabled : sel ? th.sel_text : (r.kind == Row::READOUT ? th.text : th.on);
+                const Rgba vc = !r.enabled ? th.disabled : (r.kind == Row::READOUT ? th.text : th.on);
                 draw_text(c, (float)(vr - tw), by, r.value.c_str(), th.px_row, vc);
                 vleft = vr - tw - 12;
             }
         } break;
         case Row::SUBPAGE: {
-            const Rgba arrow = !r.enabled ? th.disabled : sel ? th.sel_text : th.dim;
-            c.tri((float)(vr), ay, (float)(vr - 7), ay - 9, (float)(vr - 7), ay + 9, arrow);
+            const Rgba arrow = !r.enabled ? th.disabled : sel ? th.on : th.dim;
+            c.tri((float)(vr), ay, (float)(vr - 7), ay - 8, (float)(vr - 7), ay + 8, arrow);
             vleft = vr - 7 - 10;
         } break;
         case Row::BACK: {
-            const Rgba arrow = sel ? th.sel_text : th.dim;
-            c.tri((float)(x0 + 14), ay, (float)(x0 + 21), ay - 8, (float)(x0 + 21), ay + 8, arrow);
+            const Rgba arrow = sel ? th.on : th.dim;
+            c.tri((float)(x0 + 14), ay, (float)(x0 + 21), ay - 7, (float)(x0 + 21), ay + 7, arrow);
         } break;
         }
         const std::string lab = fit_text(r.label, th.px_row, vleft - lx);
         draw_text(c, (float)lx, by, lab.c_str(), th.px_row, tc);
     }
     /* 'more' arrows (rows above / below the window) and the scrollbar */
-    if (L.more_up)   c.tri((float)(L.W / 2), (float)(L.list_y + 2), (float)(L.W / 2 - 8), (float)(L.list_y + 8), (float)(L.W / 2 + 8), (float)(L.list_y + 8), th.on);
-    if (L.more_down) c.tri((float)(L.W / 2), (float)(L.footer_y - 2), (float)(L.W / 2 - 8), (float)(L.footer_y - 8), (float)(L.W / 2 + 8), (float)(L.footer_y - 8), th.on);
+    if (L.more_up)   c.tri((float)(L.W / 2), (float)(L.list_y + 2), (float)(L.W / 2 - 7), (float)(L.list_y + 8), (float)(L.W / 2 + 7), (float)(L.list_y + 8), th.on);
+    if (L.more_down) c.tri((float)(L.W / 2), (float)(L.footer_y - 2), (float)(L.W / 2 - 7), (float)(L.footer_y - 8), (float)(L.W / 2 + 7), (float)(L.footer_y - 8), th.on);
     if (L.has_bar) {
         c.rrect((float)L.bar_x, (float)L.bar_y, (float)(L.bar_x + m.bar_w), (float)(L.bar_y + L.bar_h), m.bar_w / 2.0f, th.bar_track);
-        c.rrect((float)L.bar_x, (float)L.thumb_y, (float)(L.bar_x + m.bar_w), (float)(L.thumb_y + L.thumb_h), m.bar_w / 2.0f, th.sel_bg);
+        c.rrect((float)L.bar_x, (float)L.thumb_y, (float)(L.bar_x + m.bar_w), (float)(L.thumb_y + L.thumb_h), m.bar_w / 2.0f, th.on);
     }
     /* footer: separator, the selected row's help (or a banner), the controls */
     c.rect(m.pad, L.footer_y, L.W - m.pad, L.footer_y + 1, th.sep);

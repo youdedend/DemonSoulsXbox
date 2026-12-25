@@ -1,165 +1,478 @@
-"""Regenerate five static 1920x1080 setup-screen previews and contact sheet.
-Requires Pillow; uses the exact bundled font and CC0 prompt files that the Xbox UI uses.
+"""Regenerate five static 1920x1080 Nexus Obsidian Liquid Glass previews and contact sheet.
+Uses the exact bundled fonts, CC0 Xbox Series controller icons, Boletaria backdrop,
+and optical frosted refraction plates packaged inside xbox/Assets/.
 """
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont
 from pathlib import Path
-ROOT=Path(__file__).resolve().parents[2]
-OUT=Path(__file__).resolve().parent
-ASSETS=ROOT/'xbox'/'Assets'
-wall=Image.open(OUT/'background.jpg').convert('RGB').resize((1920,1080))
-logo_src=Image.open(OUT/'wordmark.png').convert('RGBA')
-logo=Image.new('RGBA',logo_src.size,(212,164,74,0)); logo.putalpha(logo_src.getchannel('A'))
-DISPLAY=ASSETS/'fonts'/'Cinzel-VF.ttf'; BODY=ASSETS/'fonts'/'SourceSans3-VF.ttf'; MONO='/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf'
-ICONS={n:Image.open(ASSETS/'icons'/f'xbox_{n}.png').convert('RGBA') for n in ('a','b','x','y','lb','rb','dpad','view','menu')}
-CURRENT=None
-C={'bg':'#0E1014','surface':'#171A20','elev':'#1E2229','border':'#3A404A','gold':'#D4A44A','goldsoft':'#3A3020','primary':'#F2EFE9','muted':'#B4B0A8','green':'#7FBF7A','red':'#E8705F','blue':'#00A8E8'}
-def font(sz,b=False,mono=False,display=False):
-    f=ImageFont.truetype(MONO if mono else DISPLAY if display else BODY,sz)
-    if not mono: f.set_variation_by_axes([700 if b else 400] if display else [700 if b else 400])
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = Path(__file__).resolve().parent
+ASSETS = ROOT / "xbox" / "Assets"
+
+BACKDROP = Image.open(ASSETS / "ui" / "boletaria_backdrop.jpg").convert("RGBA")
+FROSTED = Image.open(ASSETS / "ui" / "boletaria_frosted.jpg").convert("RGBA")
+WORDMARK = Image.open(ASSETS / "ui" / "wordmark_gold.png").convert("RGBA")
+
+DISPLAY = ASSETS / "fonts" / "Cinzel-VF.ttf"
+BODY = ASSETS / "fonts" / "SourceSans3-VF.ttf"
+MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+ICONS = {
+    n: Image.open(ASSETS / "icons" / f"xbox_{n}.png").convert("RGBA")
+    for n in ("a", "b", "x", "y", "lb", "rb", "dpad", "view", "menu")
+}
+
+C = {
+    "bg": (14, 16, 20),
+    "surface": (23, 26, 32),
+    "elev": (30, 34, 41),
+    "border": (58, 64, 74),
+    "gold": (212, 164, 74),
+    "goldsoft": (58, 48, 32),
+    "primary": (242, 239, 233),
+    "muted": (180, 176, 168),
+    "green": (127, 191, 122),
+    "red": (232, 112, 95),
+}
+
+
+def font(sz, bold=False, mono=False, display=False):
+    f = ImageFont.truetype(MONO if mono else str(DISPLAY if display else BODY), sz)
+    if not mono:
+        f.set_variation_by_axes([700 if bold else 400])
     return f
 
-def icon(d,name,x,y,size=36):
-    sprite=ICONS[name].resize((size,size),Image.Resampling.LANCZOS)
-    CURRENT.alpha_composite(sprite,(int(x),int(y)))
-def bg():
-    art=ImageEnhance.Brightness(wall.filter(ImageFilter.GaussianBlur(7))).enhance(.50)
-    base=Image.new('RGB',(1920,1080),C['bg'])
-    im=Image.blend(art,base,.62).convert('RGBA')
-    shade=Image.new('RGBA',(1920,1080),(0,0,0,0)); d=ImageDraw.Draw(shade)
-    d.rectangle((0,0,1920,1080),fill=(14,16,20,65)); im=Image.alpha_composite(im,shade)
+
+def make_canvas():
+    im = Image.new("RGBA", (1920, 1080), C["bg"] + (255,))
+    art = BACKDROP.copy()
+    art.putalpha(188)
+    im = Image.alpha_composite(im, art)
+    shade = Image.new("RGBA", (1920, 1080), (14, 16, 20, 88))
+    im = Image.alpha_composite(im, shade)
+    # Soft vignette & warm golden Nexus haze upper-right
+    ov = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    od.ellipse((860, -80, 1960, 740), fill=(212, 164, 74, 24))
+    im = Image.alpha_composite(im, ov)
     return im
 
-def panel(d,box,fill=C['surface'],outline=C['border'],r=8,w=2):
-    d.rounded_rectangle(box,radius=r,fill=fill,outline=outline,width=w)
-def text(d,xy,s,sz=24,color=C['primary'],bold=False,mono=False,display=False):
-    d.text(xy,s,font=font(sz,bold,mono,display),fill=color)
-def fitted(d,xy,s,maxw,sz=24,color=C['primary'],bold=False,mono=False,display=False):
-    f=font(sz,bold,mono,display)
-    while d.textbbox((0,0),s,font=f)[2] > maxw and sz>15:
-        sz-=1; f=font(sz,bold,mono,display)
-    d.text(xy,s,font=f,fill=color)
-def header(im,tab):
-    global CURRENT
-    CURRENT=im
-    d=ImageDraw.Draw(im)
-    text(d,(96,38),"DEMON'S SOULS — XBOX EDITION",30,C['primary'],True,display=True)
-    text(d,(1440,42),"XBOX SERIES X  •  D3D12",21,C['primary'],True)
-    tabs=['1. Home','2. Install Guide','3. USB Browser','4. Options','5. Debug & Logs']
-    for i,label in enumerate(tabs):
-        x=96+i*330; text(d,(x,116),label,24,C['primary'] if i==tab else C['muted'],i==tab,display=True)
-        if i==tab: d.rectangle((x,159,x+300,163),fill=C['gold'])
-    d.line((96,178,1824,178),fill=C['border'],width=2)
-    d.rectangle((0,974,1920,1080),fill=C['surface']); d.line((0,974,1920,974),fill=C['border'],width=2)
-    # Genuine Kenney CC0 Xbox Series controller PNG prompts, matching the app.
-    items=[('lb','Tabs'),('dpad','Navigate / scroll'),('a','Select / enter'),('b','Back / up'),('x','Rescan'),('y','Choose / export'),('view','Browser'),('menu','Options')]
-    x=96
-    for glyph,label in items:
-        size=36 if glyph not in ('view','menu') else 38
-        icon(d,glyph,x,995,size); x+=size+8
-        text(d,(x,1003),label,17,C['muted']); x+=len(label)*8+23
 
-def save(im,name):
-    im.convert('RGB').save(OUT/name,format='PNG',optimize=True)
+def glass_slab(im, box, r=22, tint_alpha=194, elevated=False, gold_rim=False):
+    l, t, rr, b = [int(v) for v in box]
+    w, h = rr - l, b - t
+    if w <= 0 or h <= 0:
+        return
 
-# 1. Home
-im=bg(); header(im,0); d=ImageDraw.Draw(im)
-panel(d,(96,220,1100,600)); text(d,(136,244),'READY',44,C['green'],True,display=True)
-text(d,(136,312),'Valid decrypted ELF image  •  7F 45 4C 46',24,C['green'])
-fitted(d,(136,352),r'Path  E:\DemonSouls\PS3_GAME\USRDIR\EBOOT.elf',900,22,C['muted'],mono=True)
-text(d,(136,392),'Title ID  BLUS30443',23,C['primary'])
-panel(d,(136,486,756,546),C['elev'],C['gold'],6,3); icon(d,'a',236,497,38); text(d,(284,500),"LAUNCH DEMON'S SOULS",24,C['gold'],True)
-icon(d,'x',136,556,34); text(d,(178,563),'Rescan storage',20,C['muted'])
-cards=[('Install Guide','Files, decrypt, USB, Dev Mode, controls'),('USB Browser','Choose any game folder; validate EBOOT'),('Options / Settings','Display, audio, controller, storage'),('Debug & Logs','Hardware, safe mode, live ds_boot.log')]
-for i,(a,b) in enumerate(cards):
-    y=220+i*132; panel(d,(1140,y,1824,y+116),C['surface'],C['gold'] if i==0 else C['border'],7,2)
-    text(d,(1168,y+22),a,27,C['primary'],True,display=True); fitted(d,(1168,y+66),b,625,21,C['muted'])
-# Use the supplied wordmark as the hero artwork; preserve its transparency.
-mark=logo.copy(); mark.thumbnail((420,154),Image.Resampling.LANCZOS); im.alpha_composite(mark,(96,710))
-d=ImageDraw.Draw(im); text(d,(535,746),'XBOX SERIES X|S DEV MODE',28,C['gold'],True,display=True); text(d,(535,792),'A focused setup and recovery shell for the game.',23,C['muted'])
-save(im,'home-1920x1080.png')
+    # 1. Ambient drop shadow
+    sh = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh)
+    sd.rounded_rectangle((l + 2, t + 8, rr + 2, b + 12), radius=r + 2, fill=(4, 6, 9, 115))
+    im.alpha_composite(sh)
 
-# 2. Install Guide
-im=bg(); header(im,1); d=ImageDraw.Draw(im)
-chapters=['1. Game Files','2. Decrypt','3. USB Drive','4. Dev Mode','5. Controller Map']
-for i,c in enumerate(chapters):
- y=220+i*84; active=i==4; panel(d,(96,y,520,y+72),C['goldsoft'] if active else C['surface'],C['gold'] if active else C['border'],7,2); text(d,(122,y+21),c,24,C['primary'],active,display=True)
-panel(d,(560,220,1824,940)); text(d,(600,246),'CONTROLLER MAP  /  DUALSHOCK 3 TO XBOX SERIES X|S',30,C['gold'],True,display=True)
-text(d,(600,302),'The familiar PlayStation controls map directly to Xbox prompts.',24,C['primary'])
-text(d,(622,354),'PLAYSTATION INPUT',19,C['muted'],True,display=True); text(d,(1174,354),'XBOX SERIES X|S',19,C['muted'],True,display=True)
-rows=[('Cross (X)','a','A'),('Circle','b','B'),('Square','x','X'),('Triangle','y','Y'),('L1','lb','LB'),('R1','rb','RB'),('L2 / R2',None,'LT / RT'),('D-Pad','dpad','D-Pad'),('Start','menu','Menu'),('Select','view','View')]
-for i,(source,sprite,label) in enumerate(rows):
-    y=390+i*50; panel(d,(600,y,1780,y+48),C['elev'],C['border'],6,1)
-    text(d,(624,y+10),source,22,C['primary'])
-    if sprite: icon(d,sprite,1172,y+5,36)
-    text(d,(1220,y+10),label,22,C['gold'],True)
-text(d,(600,914),'Menu controls follow the same mapping: LB/RB switch tabs; B goes back.',20,C['muted'])
-save(im,'install-guide-1920x1080.png')
+    # 2. Clipped optical frosted refraction plate
+    mask = Image.new("L", (w, h), 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle((0, 0, w - 1, h - 1), radius=r, fill=255)
+    frost_crop = FROSTED.crop((l, t, rr, b)).copy()
+    im.paste(frost_crop, (l, t), mask)
 
-# 3. Browser
-im=bg(); header(im,2); d=ImageDraw.Draw(im)
-panel(d,(96,220,1824,940)); text(d,(128,240),'USB & STORAGE FOLDER BROWSER',30,C['primary'],True)
-fitted(d,(128,300),r'E:\Games\Demon Souls - Remastered',1060,23,C['muted'],False,True)
-panel(d,(1252,244,1788,294),C['elev'],C['green'],18,2); text(d,(1274,256),'VALID ELF  •  7F 45 4C 46',21,C['green'],True)
-text(d,(128,346),r'Image: E:\Games\Demon Souls - Remastered\PS3_GAME\USRDIR\EBOOT.elf',20,C['muted'],False,True)
-folders=[('..','Parent folder'),('Archive 2022','folder'),('Demon Souls - Remastered','selected game folder'),('JRPG Collection','folder'),('PS3 Backups','folder'),('Racing Collection','folder'),('Unsorted discs','folder')]
-for i,(name,meta) in enumerate(folders):
- y=382+i*66; sel=i==2
- panel(d,(124,y,1788,y+54),C['goldsoft'] if sel else C['surface'],C['gold'] if sel else C['border'],6,2 if sel else 1)
- text(d,(148,y+12),name,24,C['primary'],sel)
- icon(d,'b' if i==0 else 'a',1510,y+9,34); text(d,(1552,y+14),'UP' if i==0 else 'ENTER',18,C['gold'] if sel else C['muted'],True)
-text(d,(128,882),'Choose any folder. Validation is informational; folder names are not required.',21,C['muted'])
-save(im,'usb-browser-1920x1080.png')
+    # 3. Smoked obsidian glass tint + smooth vertical gradient sheen + top ivory crest
+    layer = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    base_rgb = C["elev"] if elevated else C["surface"]
+    ld.rounded_rectangle((l, t, rr, b), radius=r, fill=base_rgb + (tint_alpha,))
 
-# 4. Options / Settings
-im=bg(); header(im,3); d=ImageDraw.Draw(im)
-panel(d,(96,220,940,940)); panel(d,(960,220,1824,940))
-text(d,(124,236),'DISPLAY  /  AUDIO',27,C['gold'],True,display=True); text(d,(988,236),'CONTROLLER  /  STORAGE',27,C['gold'],True,display=True)
-text(d,(124,264),"Demon's Souls start point: Balanced rendering / synchronized output",16,C['muted'])
-text(d,(988,264),'Suggested start: 24% deadzone  /  100% camera  /  rumble on',16,C['muted'])
-left=[('Performance Preset','Balanced'),('Output Resolution','1920 x 1080'),('VSync','On (UWP fixed)'),('Frame Pacing','Synchronized to Xbox display'),('Sharpness','Renderer-controlled on UWP'),('Aspect Ratio','Auto (HDMI-managed)'),('Safe Mode Next Boot','Off'),('Master Volume','Use Xbox system audio controls'),('Mute','Off')]
-right=[('Stick Deadzone','24%'),('Camera Sensitivity','100%'),('Invert Y','Off'),('Invert X','Off'),('Rumble Intensity','100%'),('Current Game Folder',r'E:\Games\Demon Souls - Remastered'),('Clear Saved Path','Press A to clear'),('Save Data Path',r'LocalState\hdd0\home\00000001\savedata')]
-for i,(label,val) in enumerate(left):
- y=286+i*70; sel=i==0
- if sel: panel(d,(112,y,924,y+58),C['goldsoft'],C['gold'],7,2)
- elif i in (7,): d.line((112,y-8,924,y-8),fill=C['border'],width=1)
- text(d,(134,y+12),label,22,C['primary'],sel); fitted(d,(498,y+12),val,404,19,C['gold'] if sel else C['muted'],True)
-for i,(label,val) in enumerate(right):
- y=286+i*78; sel=i==0
- if sel: panel(d,(976,y,1808,y+64),C['goldsoft'],C['gold'],7,2)
- elif i in (0,5): d.line((976,y-8,1808,y-8),fill=C['border'],width=1)
- text(d,(998,y+15),label,21,C['primary'],sel); fitted(d,(1350,y+15),val,440,18,C['gold'] if sel else C['muted'],True, i in (5,7))
-save(im,'options-settings-1920x1080.png')
+    # Smooth vertical gradient sheen clipped by the rounded slab mask (matches D2D LinearGradientBrush)
+    sheen_h = min(170, int(h * 0.52))
+    if sheen_h > 10:
+        grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(grad)
+        for yy in range(sheen_h):
+            alpha = int(23 * ((1.0 - yy / float(sheen_h)) ** 1.6))
+            if alpha > 0:
+                gd.line((0, yy, w - 1, yy), fill=(255, 250, 240, alpha))
+        clipped_sheen = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        clipped_sheen.paste(grad, (0, 0), mask)
+        layer.alpha_composite(clipped_sheen, (l, t))
 
-# 5. Debug / System & Logs
-im=bg(); header(im,4); d=ImageDraw.Draw(im)
-panel(d,(96,220,1000,940)); panel(d,(1040,220,1824,940),C['surface'],C['gold'],6,2)
-text(d,(124,242),'System',30,C['primary'],True,display=True)
-rows=['Console        Xbox Series X','D3D12 adapter  AMD Custom GPU','Output         1920 x 1080 @ 60 Hz','RAM budget     5120 MiB','Safe-mode crash counter  0','Boot log       LocalState\\ds_boot.log']
-for i,r in enumerate(rows): text(d,(124,296+i*40),r,19,C['primary'] if i<4 else C['muted'],False,i==5)
-text(d,(124,570),'Debug Controls',27,C['gold'],True,display=True)
-controls=[('Verbose Logging','OFF'),('Force Safe Mode on next boot','OFF'),('Flush / Export Logs','Y  EXPORT TO LocalState\\ds_boot_export.log')]
-for i,(a,b) in enumerate(controls):
- y=612+i*78
- if i==0: panel(d,(120,y,976,y+60),C['goldsoft'],C['gold'],7,2)
- text(d,(144,y+17),a,20,C['primary'],i==0); fitted(d,(564,y+18),b,394,16,C['gold'] if i==2 else C['muted'],True)
-text(d,(1064,236),'ds_boot.log, last 40 lines',25,C['primary'],True,display=True)
-logs=['=== BOOT SESSION START ===','ds_boot: Initialize (no CoreWindow yet)','ds_boot: hardware tier = Xbox Series X','ds_boot: PLM handlers registered','ds_boot: Load','ds_boot: scan -- READY, 1 root(s), 1 game image','ds_boot: D3D12 backend up at 1920x1080','ds_boot: UI overlay up on AMD Custom GPU','ds_boot: custom game folder selected','ds_boot: EBOOT candidate ... magic 7F 45 4C 46 (ELF)','ds_boot: output mode 1920x1080 @ 60 Hz','ds_boot: boot guard healthy; safe mode disabled']
-for i,line in enumerate(logs):
- y=286+i*43
- color=C['red'] if 'ERROR' in line or 'failed' in line else C['gold'] if 'WARN' in line or 'SAFE' in line else C['muted']
- fitted(d,(1064,y),line,700,17,color,False,True)
-save(im,'debug-system-logs-1920x1080.png')
+    # Rim & top specular highlight
+    rim_col = C["gold"] + (215,) if gold_rim else (140, 154, 174, 96)
+    ld.rounded_rectangle((l, t, rr, b), radius=r, outline=rim_col, width=2 if gold_rim else 1)
+    inset = max(int(r * 0.85), 14)
+    if rr - l > inset * 2:
+        crest = C["gold"] + (175,) if gold_rim else (255, 250, 238, 86)
+        ld.line((l + inset, t + 1, rr - inset, t + 1), fill=crest, width=2)
 
-# Contact sheet: five distinct previews, unique titles, no header collisions.
-from PIL import ImageDraw
-files=[('HOME','home-1920x1080.png'),('INSTALL GUIDE','install-guide-1920x1080.png'),('USB FOLDER BROWSER','usb-browser-1920x1080.png'),('OPTIONS / SETTINGS','options-settings-1920x1080.png'),('DEBUG / SYSTEM & LOGS','debug-system-logs-1920x1080.png')]
-thumb_w,thumb_h=620,349; gap=26; margin=28; title_h=54; cell_h=title_h+thumb_h+22
-sheet=Image.new('RGB',(margin*2+thumb_w*3+gap*2,margin*2+cell_h*2+gap),(14,16,20)); sd=ImageDraw.Draw(sheet)
-for i,(title,name) in enumerate(files):
-    row,col=divmod(i,3)
-    if row==1: col+=0  # keep the two bottom previews left-aligned for an orderly grid
-    x=margin+col*(thumb_w+gap); y=margin+row*(cell_h+gap)
-    sd.text((x,y+7),title,font=font(24,True,display=True),fill=C['gold'])
-    shot=Image.open(OUT/name).convert('RGB').resize((thumb_w,thumb_h),Image.Resampling.LANCZOS)
-    sheet.paste(shot,(x,y+title_h))
-sheet.save(OUT/'contact-sheet.png',optimize=True)
+    im.alpha_composite(layer)
+
+
+def glass_row(im, box, r=14, focused=False, primary_cta=False):
+    l, t, rr, b = [int(v) for v in box]
+    layer = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    if primary_cta and focused:
+        ld.rounded_rectangle((l, t + 3, rr, b + 5), radius=r, fill=(4, 6, 9, 115))
+        ld.rounded_rectangle((l, t, rr, b), radius=r, fill=C["gold"] + (245,))
+        ld.line((l + r, t + 2, rr - r, t + 2), fill=(255, 253, 245, 130), width=2)
+    elif focused:
+        ld.rounded_rectangle((l, t, rr, b), radius=r, fill=C["goldsoft"] + (205,), outline=C["gold"] + (245,), width=2)
+        ld.line((l + r, t + 2, rr - r, t + 2), fill=(255, 250, 238, 72), width=1)
+    else:
+        ld.rounded_rectangle((l, t, rr, b), radius=r, fill=C["elev"] + (120,), outline=C["border"] + (115,), width=1)
+    im.alpha_composite(layer)
+
+
+def icon(im, name, x, y, size=36):
+    sprite = ICONS[name].resize((size, size), Image.Resampling.LANCZOS)
+    im.alpha_composite(sprite, (int(x), int(y)))
+
+
+def text(d, xy, s, sz=24, color=C["primary"], bold=False, mono=False, display=False, right_x=None, center_w=None):
+    f = font(sz, bold, mono, display)
+    bbox = d.textbbox((0, 0), s, font=f)
+    tw = bbox[2] - bbox[0]
+    x, y = xy
+    if right_x is not None:
+        x = right_x - tw
+    elif center_w is not None:
+        x = x + (center_w - tw) / 2
+    d.text((x, y), s, font=f, fill=color)
+
+
+def header_and_footer(im, active_tab, prompts, modal_active=False):
+    d = ImageDraw.Draw(im)
+    text(d, (96, 58), "DEMON'S SOULS", 28, C["primary"], True, display=True)
+    text(d, (96, 92), "Xbox Series X|S Recompilation", 18, C["muted"])
+
+    # Center floating Liquid Glass navigation capsule (3 tabs)
+    nav = (548, 54, 1372, 122)
+    glass_slab(im, nav, r=34, tint_alpha=184, elevated=True)
+    icon(im, "lb", nav[0] + 18, nav[1] + 16, 36)
+    icon(im, "rb", nav[2] - 54, nav[1] + 16, 36)
+
+    tabs = ["Play", "Settings", "System & Guide"]
+    d = ImageDraw.Draw(im)
+    for i, label in enumerate(tabs):
+        lx = nav[0] + 66 + i * 234
+        pill = (lx, nav[1] + 8, lx + 228, nav[3] - 8)
+        is_act = (not modal_active) and (i == active_tab)
+        if is_act:
+            glass_row(im, pill, r=26, focused=True)
+            d = ImageDraw.Draw(im)
+        text(d, (lx, pill[1] + 11), label, 21, C["primary"] if is_act else C["muted"], is_act, display=True, center_w=228)
+
+    # Right hardware capsule
+    hw = (1464, 60, 1824, 116)
+    glass_slab(im, hw, r=28, tint_alpha=184, elevated=True)
+    d = ImageDraw.Draw(im)
+    text(d, (hw[0], hw[1] + 15), "Xbox Series X  •  D3D12", 20, C["primary"], True, center_w=hw[2] - hw[0])
+
+    # Bottom floating Liquid Glass controller dock
+    dock = (96, 962, 1824, 1026)
+    glass_slab(im, dock, r=32, tint_alpha=200, elevated=True)
+    d = ImageDraw.Draw(im)
+    x = dock[0] + 34
+    y = dock[1] + 14
+    for glyph, label in prompts:
+        icon(im, glyph, x, y, 36)
+        x += 44
+        if glyph == "lb":
+            icon(im, "rb", x - 4, y, 36)
+            x += 40
+        d = ImageDraw.Draw(im)
+        text(d, (x, y + 6), label, 20, C["primary"], True)
+        tw = d.textbbox((0, 0), label, font=font(20, True))[2]
+        x += tw + 36
+
+
+def save_rgb(im, name):
+    im.convert("RGB").save(OUT / name, format="PNG", optimize=True)
+
+
+# --------------------------------------------------------- 1. Play Deck (home-1920x1080.png)
+im = make_canvas()
+header_and_footer(im, 0, [("lb", "Switch Tab"), ("dpad", "Actions"), ("a", "Launch"), ("y", "Browse USB"), ("x", "Rescan Drives"), ("menu", "Settings")])
+
+glass_slab(im, (96, 152, 1144, 936), r=22, tint_alpha=184, gold_rim=True)
+wm = WORDMARK.copy()
+wm.thumbnail((420, 152), Image.Resampling.LANCZOS)
+im.alpha_composite(wm, (144, 188))
+
+# Status pill
+layer = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+ld = ImageDraw.Draw(layer)
+ld.rounded_rectangle((144, 368, 520, 414), radius=23, fill=C["elev"] + (228,), outline=C["green"] + (242,), width=2)
+ld.ellipse((162, 383, 178, 399), fill=C["green"] + (255,))
+im.alpha_composite(layer)
+
+d = ImageDraw.Draw(im)
+text(d, (190, 378), "READY TO PLAY", 21, C["green"], True, display=True)
+text(d, (144, 436), "Verified PS3 PPC64 ELF  •  7F 45 4C 46", 25, C["green"], True)
+text(d, (144, 480), r"Path      E:\DemonSouls\PS3_GAME\USRDIR\EBOOT.elf", 21, C["primary"], mono=True)
+text(d, (144, 522), "Edition   BLUS30443", 24, C["primary"])
+
+glass_row(im, (144, 628, 764, 696), r=16, focused=True, primary_cta=True)
+cta_badge = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+cbd = ImageDraw.Draw(cta_badge)
+cbd.ellipse((168, 643, 206, 681), fill=C["bg"] + (235,))
+text(cbd, (168, 649), "A", 21, C["gold"], True, center_w=38)
+im.alpha_composite(cta_badge)
+glass_row(im, (144, 714, 764, 774), r=14, focused=False)
+icon(im, "y", 168, 727, 34)
+glass_row(im, (144, 790, 764, 850), r=14, focused=False)
+icon(im, "menu", 168, 803, 34)
+
+d = ImageDraw.Draw(im)
+text(d, (220, 646), "Launch Demon's Souls", 26, C["bg"], True, display=True)
+text(d, (216, 730), "Browse USB & Change Game Folder", 23, C["primary"])
+text(d, (216, 806), "Graphics, 60 FPS, HD Textures & Controls", 23, C["primary"])
+text(d, (144, 878), "Tip: Hold SELECT + L3 in-game for Mod Menu, or L3 + R3 to toggle Direct Boot.", 19, C["muted"])
+
+# Right Top Storage Card
+glass_slab(im, (1176, 152, 1824, 560), r=22, tint_alpha=194)
+icon(im, "x", 1654, 176, 30)
+d = ImageDraw.Draw(im)
+text(d, (1206, 176), "Storage Discovery", 27, C["primary"], True, display=True)
+text(d, (1692, 179), "Rescan", 20, C["gold"], True)
+roots = [("USB Auto-Discovery (E:\\)", "READY", C["green"]), ("D:\\DevelopmentFiles", "READY", C["green"]), ("LocalState App Storage", "READY", C["green"]), ("D:\\ Volume Root", "ABSENT", C["muted"])]
+for idx, (rname, rstat, rcol) in enumerate(roots):
+    ry = 236 + idx * 66
+    glass_row(im, (1202, ry, 1798, ry + 54), r=12, focused=False)
+    d = ImageDraw.Draw(im)
+    text(d, (1222, ry + 14), rname, 21, C["primary"] if rstat == "READY" else C["muted"], rstat == "READY")
+    text(d, (0, ry + 15), rstat, 19, rcol, True, right_x=1778)
+
+# Right Bottom Active Engine Profile Card
+glass_slab(im, (1176, 584, 1824, 936), r=22, tint_alpha=194)
+d = ImageDraw.Draw(im)
+text(d, (1206, 608), "Active Engine Profile", 27, C["primary"], True, display=True)
+specs = [("Internal Resolution", "1440p (2.0x)"), ("Frame Rate Target", "60 FPS (Adaptive)"), ("Shadow Quality", "ON (2048px PCF)"), ("Multi-Core Render Thread", "ON (Pipelined)"), ("HD Texture Packs", "ON (LocalState\\textures)")]
+for idx, (k, v) in enumerate(specs):
+    sy = 668 + idx * 48
+    text(d, (1206, sy), k, 21, C["muted"])
+    text(d, (0, sy), v, 21, C["gold"], True, right_x=1794)
+
+save_rgb(im, "home-1920x1080.png")
+
+
+# --------------------------------------------------------- 2. Unified Settings (options-settings-1920x1080.png)
+im = make_canvas()
+header_and_footer(im, 1, [("lb", "Switch Tab"), ("dpad", "Select Row / Adjust Value"), ("a", "Cycle Option"), ("b", "Categories"), ("y", "Browse USB")])
+
+glass_slab(im, (96, 152, 472, 936), r=22, tint_alpha=198)
+glass_slab(im, (498, 152, 1304, 936), r=22, tint_alpha=198, gold_rim=True)
+glass_slab(im, (1330, 152, 1824, 936), r=22, tint_alpha=198)
+
+cats = ["Graphics & Performance", "Enhancements & Mods", "Controller & Audio", "Storage & Startup"]
+for i, cname in enumerate(cats):
+    cy = 236 + i * 82
+    glass_row(im, (118, cy, 450, cy + 68), r=14, focused=(i == 0))
+    d = ImageDraw.Draw(im)
+    text(d, (138, cy + 20), cname, 21, C["primary"] if i == 0 else C["muted"], i == 0)
+
+d = ImageDraw.Draw(im)
+text(d, (124, 178), "Categories", 27, C["primary"], True, display=True)
+text(d, (124, 836), "Every setting here is live-wired.", 19, C["muted"])
+text(d, (124, 864), "Zero dead placeholder rows.", 19, C["muted"])
+
+text(d, (528, 178), "Graphics & Performance", 28, C["gold"], True, display=True)
+g_rows = [
+    ("Internal Resolution", "<  1440p (2.0x)  >"),
+    ("Frame Rate Target", "<  60 FPS (Adaptive)  >"),
+    ("Vertical Sync", "<  ON  >"),
+    ("Shadow Quality", "<  ON (2048px PCF)  >"),
+    ("Anisotropic Filtering", "<  16x  >"),
+    ("Anti-Aliasing", "<  FXAA  >"),
+    ("Multi-Core Render Thread", "<  ON (Pipelined)  >"),
+    ("ZPASS Occlusion Culling", "<  ON (Hardware ZPASS)  >"),
+]
+for i, (rlab, rval) in enumerate(g_rows):
+    ry = 236 + i * 82
+    glass_row(im, (522, ry, 1280, ry + 68), r=14, focused=(i == 0))
+    d = ImageDraw.Draw(im)
+    text(d, (544, ry + 19), rlab, 23, C["primary"], i == 0)
+    text(d, (0, ry + 20), rval, 21, C["gold"] if i == 0 else C["primary"], True, right_x=1256)
+
+# Inspector
+d = ImageDraw.Draw(im)
+text(d, (1358, 178), "Inspector", 27, C["primary"], True, display=True)
+text(d, (1358, 242), "Internal Resolution", 26, C["gold"], True)
+glass_row(im, (1358, 288, 1796, 340), r=12, focused=False)
+d = ImageDraw.Draw(im)
+text(d, (1376, 300), "1440p (2.0x)", 22, C["primary"], True)
+note_lines = [
+    "Internal D3D12 render scale.",
+    "Auto keeps native 720p (1.0x).",
+    "1080p (1.5x), 1440p (2.0x) and",
+    "4K (3.0x) upscale 3D rendering",
+    "cleanly while preserving UI &",
+    "shadow map targets.",
+]
+for idx, ln in enumerate(note_lines):
+    text(d, (1358, 368 + idx * 32), ln, 21, C["primary"])
+
+d.line((1358, 716, 1796, 716), fill=C["border"], width=1)
+text(d, (1358, 740), "HDMI Output: 3840 x 2160 @ 120 Hz", 20, C["muted"], True)
+text(d, (1358, 778), "Auto-Saved to LocalState\\des.ini", 19, C["green"])
+text(d, (1358, 822), "Save Data Location:", 18, C["muted"], True)
+text(d, (1358, 852), r"LocalState\hdd0\home\00000001\savedata", 17, C["muted"], mono=True)
+
+save_rgb(im, "options-settings-1920x1080.png")
+
+
+# --------------------------------------------------------- 3. Inline USB Folder Browser Modal (usb-browser-1920x1080.png)
+im = make_canvas()
+header_and_footer(im, 0, [("dpad", "Navigate Folders"), ("a", "Open Folder"), ("y", "Use This Folder"), ("b", "Up / Close"), ("x", "Rescan Drives")], modal_active=True)
+
+shade = Image.new("RGBA", (1920, 1080), (14, 16, 20, 128))
+im.alpha_composite(shade)
+
+modal = (136, 156, 1784, 932)
+glass_slab(im, modal, r=26, tint_alpha=216, elevated=True, gold_rim=True)
+
+badge = (modal[2] - 460, modal[1] + 28, modal[2] - 36, modal[1] + 80)
+layer = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+ld = ImageDraw.Draw(layer)
+ld.rounded_rectangle(badge, radius=26, fill=C["elev"] + (232,), outline=C["green"] + (245,), width=2)
+im.alpha_composite(layer)
+
+d = ImageDraw.Draw(im)
+text(d, (modal[0] + 36, modal[1] + 26), "USB & Storage Folder Browser", 31, C["primary"], True, display=True)
+text(d, (modal[0] + 36, modal[1] + 74), r"E:\Games\DemonsSouls_BLUS30443", 22, C["muted"], mono=True)
+text(d, (modal[0] + 36, modal[1] + 108), r"Detected: E:\Games\DemonsSouls_BLUS30443\PS3_GAME\USRDIR\EBOOT.elf", 19, C["green"], mono=True)
+text(d, (badge[0], badge[1] + 13), "VALID ELF  •  7F 45 4C 46", 20, C["green"], True, center_w=badge[2] - badge[0])
+
+folders = ["PS3_GAME", "USRDIR", "textures  (HD DDS Texture Pack)", "mods  (File Overrides)", "savedata_backup"]
+for i, fname in enumerate(folders):
+    ry = modal[1] + 154 + i * 68
+    row = (modal[0] + 32, ry, modal[2] - 36, ry + 58)
+    glass_row(im, row, r=14, focused=(i == 0))
+    icon(im, "a", row[2] - 190, ry + 12, 34)
+    d = ImageDraw.Draw(im)
+    text(d, (row[0] + 24, ry + 14), fname, 24, C["primary"], i == 0)
+    text(d, (row[2] - 146, ry + 17), "OPEN", 20, C["gold"] if i == 0 else C["muted"], True)
+
+text(d, (modal[0] + 36, modal[3] - 42), "Press Y at any level to set the current folder as your Demon's Souls game directory.", 20, C["muted"])
+save_rgb(im, "usb-browser-1920x1080.png")
+
+
+# --------------------------------------------------------- 4. System & Guide — Controller Map (install-guide-1920x1080.png)
+im = make_canvas()
+header_and_footer(im, 2, [("lb", "Switch Tab"), ("dpad", "Navigate / Scroll"), ("a", "Select / Toggle"), ("y", "Browse USB"), ("b", "Back to Play")])
+
+glass_slab(im, (96, 152, 472, 936), r=22, tint_alpha=198)
+glass_slab(im, (498, 152, 1824, 936), r=22, tint_alpha=198, gold_rim=True)
+
+sections = ["Diagnostics & Logs", "1. Game Files", "2. Decrypt EBOOT", "3. USB Permissions", "4. Xbox Dev Mode", "5. Controller Map"]
+for i, sname in enumerate(sections):
+    sy = 236 + i * 78
+    glass_row(im, (118, sy, 450, sy + 64), r=14, focused=(i == 5))
+    d = ImageDraw.Draw(im)
+    text(d, (138, sy + 18), sname, 22, C["primary"] if i == 5 else C["muted"], i == 5)
+
+d = ImageDraw.Draw(im)
+text(d, (122, 178), "System & Guide", 26, C["primary"], True, display=True)
+text(d, (534, 178), "5. Controller Map  —  DualShock 3 to Xbox Series X|S", 29, C["gold"], True, display=True)
+text(d, (534, 232), "Every PlayStation 3 button maps cleanly to Xbox Series X|S prompts.", 23, C["primary"])
+text(d, (552, 286), "PlayStation 3 Input", 20, C["muted"], True)
+text(d, (1114, 286), "Xbox Series X|S Control", 20, C["muted"], True)
+
+mrows = [("Cross (X)", "a", "A"), ("Circle", "b", "B"), ("Square", "x", "X"), ("Triangle", "y", "Y"), ("L1", "lb", "LB"), ("R1", "rb", "RB"), ("L2 / R2", None, "LT / RT"), ("D-Pad", "dpad", "D-Pad"), ("Start", "menu", "Menu"), ("Select", "view", "View")]
+for i, (src, sp, dst) in enumerate(mrows):
+    ry = 326 + i * 54
+    glass_row(im, (534, ry, 1786, ry + 46), r=10, focused=False)
+    if sp:
+        icon(im, sp, 1118, ry + 5, 36)
+    d = ImageDraw.Draw(im)
+    text(d, (556, ry + 9), src, 22, C["primary"])
+    text(d, (1166, ry + 9), dst, 22, C["gold"], True)
+
+save_rgb(im, "install-guide-1920x1080.png")
+
+
+# --------------------------------------------------------- 5. System & Guide — Diagnostics & Logs (debug-system-logs-1920x1080.png)
+im = make_canvas()
+header_and_footer(im, 2, [("lb", "Switch Tab"), ("dpad", "Navigate / Scroll"), ("a", "Select / Toggle"), ("y", "Export Logs"), ("b", "Sections")])
+
+glass_slab(im, (96, 152, 472, 936), r=22, tint_alpha=198)
+glass_slab(im, (498, 152, 1110, 936), r=22, tint_alpha=198, gold_rim=True)
+glass_slab(im, (1136, 152, 1824, 936), r=22, tint_alpha=204)
+
+for i, sname in enumerate(sections):
+    sy = 236 + i * 78
+    glass_row(im, (118, sy, 450, sy + 64), r=14, focused=(i == 0))
+    d = ImageDraw.Draw(im)
+    text(d, (138, sy + 18), sname, 22, C["primary"] if i == 0 else C["muted"], i == 0)
+
+d = ImageDraw.Draw(im)
+text(d, (122, 178), "System & Guide", 26, C["primary"], True, display=True)
+text(d, (526, 178), "Hardware Telemetry", 28, C["primary"], True, display=True)
+
+sys_rows = [
+    "Console        Xbox Series X",
+    "D3D12 adapter  AMD Custom GPU (SraKmd_arden)",
+    "Output         3840 x 2160 @ 120 Hz",
+    "RAM budget     5120 MiB",
+    "Safe-mode crash counter  0",
+    r"Boot log       LocalState\ds_boot.log",
+]
+for i, sr in enumerate(sys_rows):
+    text(d, (526, 236 + i * 42), sr, 20, C["primary"] if i < 5 else C["muted"], mono=(i == 5))
+
+text(d, (526, 554), "Diagnostic Controls", 26, C["gold"], True, display=True)
+d_actions = [("Verbose Runtime Logging", "OFF"), ("Safe Mode on Next Boot", "OFF"), ("Export Boot Log Snapshot", "Save ds_boot_export.log"), ("Run Hardware Dry-Run", "Test Without PPU")]
+for i, (alab, aval) in enumerate(d_actions):
+    ay = 602 + i * 74
+    glass_row(im, (522, ay, 1086, ay + 62), r=12, focused=(i == 0))
+    d = ImageDraw.Draw(im)
+    text(d, (542, ay + 17), alab, 21, C["primary"], i == 0)
+    text(d, (0, ay + 19), aval, 18, C["gold"] if i == 0 else C["muted"], True, right_x=1066)
+
+text(d, (1164, 178), "Live Boot Log (ds_boot.log)", 26, C["primary"], True, display=True)
+logs = [
+    "=== BOOT SESSION START ===",
+    "ds_boot: Initialize (no CoreWindow yet)",
+    "ds_boot: hardware tier = Xbox Series X",
+    "ds_boot: PLM handlers registered",
+    "ds_boot: TrySetDisableLayoutScaling(true) = 1",
+    "ds_boot: D3D12 backend up at 3840x2160",
+    "[overlay] Frame 1 Present S_OK; loading FromApp fonts",
+    "[overlay] packaged font collections: 0x00000000",
+    "ds_boot: UI overlay up on SraKmd_arden",
+    "ds_boot: scan -- READY, 3 root(s), 1 game image",
+    "ds_boot: EBOOT magic 7F 45 4C 46 (PS3 PPC64 ELF)",
+    "ds_boot: des.ini: DES_RES=1440p DES_60FPS=1",
+    "ds_boot: des.ini: DES_RENDER_THREAD=1 DES_OCCLUSION=1",
+    "ds_boot: boot guard healthy; safe mode disarmed",
+]
+for i, ln in enumerate(logs):
+    col = C["gold"] if "SAFE" in ln else C["muted"]
+    text(d, (1164, 238 + i * 36), ln, 17, col, mono=True)
+
+save_rgb(im, "debug-system-logs-1920x1080.png")
+
+
+# --------------------------------------------------------- Contact Sheet (contact-sheet.png)
+files = [
+    ("1. PLAY DECK (LIQUID GLASS HERO)", "home-1920x1080.png"),
+    ("2. UNIFIED LIVE SETTINGS & INSPECTOR", "options-settings-1920x1080.png"),
+    ("3. INLINE USB FOLDER BROWSER MODAL", "usb-browser-1920x1080.png"),
+    ("4. SYSTEM & GUIDE — DIAGNOSTICS & LOGS", "debug-system-logs-1920x1080.png"),
+    ("5. SYSTEM & GUIDE — CONTROLLER MAP", "install-guide-1920x1080.png"),
+]
+thumb_w, thumb_h = 620, 349
+gap = 26
+margin = 28
+title_h = 54
+cell_h = title_h + thumb_h + 22
+sheet = Image.new("RGB", (margin * 2 + thumb_w * 3 + gap * 2, margin * 2 + cell_h * 2 + gap), C["bg"])
+sd = ImageDraw.Draw(sheet)
+for i, (title, name) in enumerate(files):
+    row, col = divmod(i, 3)
+    x = margin + col * (thumb_w + gap)
+    y = margin + row * (cell_h + gap)
+    sd.text((x, y + 7), title, font=font(22, True, display=True), fill=C["gold"])
+    shot = Image.open(OUT / name).convert("RGB").resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
+    sheet.paste(shot, (x, y + title_h))
+sheet.save(OUT / "contact-sheet.png", optimize=True)
+print("Generated 5 Liquid Glass 1080p previews + contact-sheet.png")

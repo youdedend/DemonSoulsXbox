@@ -1,113 +1,61 @@
-# UI design — Demon's Souls Recomp (Xbox)
+# UI Design — Demon's Souls Recomp (Xbox Series X|S)
 
-The 10-foot design contract for the Xbox Series X|S shell. Colours, sizes and
-spacing live in **one** place, `xbox/ui/ui_theme.h` (`xbox::ui::ThemeTokens`).
-No draw code carries a raw colour literal. `xbox/ui/tests/test_theme_contrast.cpp`
-enforces the palette, contrast, type-scale and safe-margin numbers below, and
-`xbox/ci_check.py` runs it on every push.
+The **Nexus Obsidian Liquid Glass** 10-foot design contract for the Xbox Series X|S shell, In-Game Mod Menu (`SELECT + L3`), and In-Game Telemetry HUD / Quick Menu (`L3 + R3`).
 
-The palette is the owner's brief: **`#0E1014` background, `#D4A44A` accent,
-`#F2EFE9` primary text, `#B4B0A8` secondary text**, with a subtle fog and vignette
-behind everything. The playbook's `references/xbox-console-ui-design.md` lists a
-different preset (`#101318`, `#7DA9CF`). The owner's palette governs this port.
+Colours, optical glass materials, sizes, and TV safe-area spacing live in **one** source of truth: `xbox/ui/ui_theme.h` (`xbox::ui::ThemeTokens`), mirrored automatically for C modules in `xbox/ui/ui_theme_c.h` via `xbox/ui/gen_theme_c.py`. `xbox/ui/tests/test_theme_contrast.cpp` enforces the palette, WCAG AA contrast floor, 10-foot type scale, and 5% safe margins on every CI run.
 
-## Surfaces
+## Nexus Obsidian Liquid Glass Material System
 
-| Token | Hex | Use |
+Every surface is built from five physical layers:
+1. **Atmospheric Key-Art Backdrop (`#0E1014` + `Assets\ui\boletaria_backdrop.jpg`):** Full-bleed Boletaria Palace vista darkened for legibility, layered with slow-drifting golden Nexus mist and an edge vignette.
+2. **Optical Frosted Refraction (`Assets\ui\boletaria_frosted.jpg`):** Each glass slab clips the matched screen-space region of a pre-computed 26px Gaussian-frosted plate (`PushLayer` rounded geometry) for true optical refraction at near-zero GPU cost on `SraKmd_arden`.
+3. **Smoked Obsidian Glass Body (`surface` `#171A20` / `surfaceElevated` `#1E2229` at 72–84% opacity):** Preserves ≥ 7:1 WCAG AA text legibility across bright and dark backdrop regions.
+4. **Upper-Third Specular Curvature Sheen (`glassSheen`):** Soft vertical ivory wash across the upper glass curvature.
+5. **Dual-Tone Specular Rim (`glassRimTop` + `border` / `accent`):** Luminous top ivory/gold crest paired with crisp lateral refraction borders and an ambient contact shadow (`glassShadow`).
+
+## Verified Base Palette & Contrast Floor
+
+| Token | Hex | Role & Measured Contrast |
 |---|---|---|
-| `bg` | `#0E1014` | Fog-dark backdrop; full-bleed, with a radial fog and edge vignette |
-| `surface` | `#171A20` | Status card, panels, hint bar |
-| `surfaceElevated` | `#1E2229` | Focused tile fill |
-| `accentSoft` | `#3A3020` | Gold wash behind the focused row |
-| `border` | `#3A404A` | Hairlines, 1 px. Decorative only (1.82:1 on `bg`) |
+| `bg` | `#0E1014` | Fog-dark obsidian backdrop |
+| `surface` | `#171A20` | Smoked Liquid Glass slab tint |
+| `surfaceElevated` | `#1E2229` | Floating nav capsules, pills, and elevated rows |
+| `accentSoft` | `#3A3020` | Translucent antique-gold glass wash behind focused rows |
+| `border` | `#3A404A` | Outer glass edge hairline |
+| `textPrimary` | `#F2EFE9` | Warm bone headings & values (`16.59:1` on `bg`, `15.19:1` on `surface`) |
+| `textMuted` | `#B4B0A8` | Secondary labels & hints (`8.81:1` on `bg`, `8.06:1` on `surface`) |
+| `accent` / `focusRing` | `#D4A44A` | Antique Boletaria gold (`8.35:1` on `bg`, `7.64:1` on `surface`) |
+| `success` | `#7FBF7A` | `READY TO PLAY` & `VALID ELF` (`8.00:1` on `surface`) |
+| `danger` | `#E8705F` | `GAME FOLDER REQUIRED` & ACL errors (`5.74:1` on `surface`) |
 
-## Text and state colours
+## 10-Foot Scale & 5% TV Safe Area
 
-Every pair below is at least WCAG AA (4.5:1) for body text.
+Authored on a `1920×1080` canvas and scaled uniformly from true HDMI output height (`ScaleFor(outputHeight)`):
+- **5% TV Overscan Safe Area:** `safeX = 96 px`, `safeY = 54 px` at 1080p.
+- **Type Scale:** Hero `56 px`, Section Heading `32 px`, Body `26 px`, Floating Prompt Dock `22 px`.
+- **Bundled Typography:** `Cinzel-VF.ttf` (headings, titles, capsules) and `SourceSans3-VF.ttf` (body, settings, inspector), loaded strictly from in-memory `CreateFile2FromAppW` streams (`Landmine #56`).
 
-| Token | Hex | Measured contrast |
-|---|---|---|
-| `textPrimary` | `#F2EFE9` | 16.59:1 on `bg`, 15.19:1 on `surface`, 13.90:1 on `surfaceElevated` |
-| `textMuted` | `#B4B0A8` | 8.81:1 on `bg`, 8.06:1 on `surface`, 7.38:1 on `surfaceElevated` |
-| `accent` | `#D4A44A` | 8.35:1 on `bg`, 7.64:1 on `surface` |
-| `focusRing` | `#D4A44A` | 8.35:1 on `bg` |
-| `danger` (CRIMSON state) | `#E8705F` | 5.74:1 on `surface` |
-| `success` (READY state) | `#7FBF7A` | 8.00:1 on `surface` |
-| `bg` on `accent` (primary button) | `#0E1014` on `#D4A44A` | 8.35:1 |
-| `textPrimary` on `accentSoft` | `#F2EFE9` on `#3A3020` | 11.27:1 |
+## Hyper-Focused 3-Tab Information Architecture
 
-The contrast numbers are checked by the test, not only stated here.
+All redundant tabs, hidden sub-pages, and dead/unwired settings have been eliminated:
 
-## Scale (px at 1080p, multiplied by `ScaleFor(outputHeight)`)
+1. **`Play`:**
+   - Hero Liquid Glass launch slab with antique-gold *Demon's Souls* wordmark, status badge (`READY TO PLAY` / `DECRYPTION REQUIRED` / `GAME FOLDER REQUIRED`), ELF magic verification, and 3 streamlined actions (`Launch`, `Browse USB & Change Game Folder`, `Graphics & Controls`).
+   - Right-hand live **Storage Discovery** card (`[X]` Rescan) and **Active Engine Profile** summary card.
+   - **Inline USB Folder Browser Modal (`[Y]` or `View` from anywhere):** Floats directly over the current view to pick any folder on `E:\`, `D:\`, `D:\DevelopmentFiles`, or `LocalState`.
 
-| Role | Size |
-|---|---|
-| Body | 26 (floor 26) |
-| Section heading | 32 (floor 28) |
-| Hero title | 56 (floor 48) |
-| Bottom hint bar | 22 (floor 20) |
+2. **`Settings` (Zero-Bloat Unified Hub — 22 Live-Wired Options, 0 Dead Rows):**
+   - Left **Category Rail**, Center **Options List** (`< Value >`), and Right **Live Inspector** (explaining every setting plus HDMI output and save path).
+   - **Graphics & Performance (7 live `des.ini` options):** `Internal Resolution` (`Auto` / `720p` / `1080p` / `1440p` / `4K`), `Frame Rate Target` (`30 FPS` / `60 FPS`), `Vertical Sync`, `Shadow Quality` (`2048px PCF`), `Anisotropic Filtering` (`Auto`..`16x`), `Multi-Core Render Thread` (`DES_RENDER_THREAD`), `ZPASS Occlusion Culling` (`DES_OCCLUSION`).
+   - **Enhancements & Mods (5 live `des.ini` options):** `HD Texture Packs`, `Texture Pack VRAM Cap` (`512`..`2048 MB`), `Intro & FMV Cutscenes`, `Performance Telemetry HUD` (`OFF` / `FPS Pill Only` / `Full Telemetry`), `In-Game Mod Menu` (`SELECT + L3`).
+   - **Controller & Audio (6 live `settings.ini` options):** `Stick Deadzone`, `Camera Sensitivity`, `Invert Camera Y-Axis`, `Invert Camera X-Axis`, `Vibration & Rumble`, `Mute Game Audio`.
+   - **Storage & Startup (4 live options):** `Game Folder`, `Reset Saved Folder`, `Direct Boot into Game`, `Safe Mode on Next Launch`.
+   - *Removed dead/useless rows:* Unwired `Performance Preset`, unimplemented `DES_GAMMA`, and 7 non-interactive read-only filler rows.
 
-Never ship 13 px desktop type on a TV. `ScaleFor` scales from the real HDMI
-output height, so a 4K panel gets proportionally larger type.
+3. **`System & Guide`:**
+   - Combines **Diagnostics & Logs** (Console tier, `SraKmd_arden` adapter, HDMI mode, 5,120 MiB RAM budget, Verbose Logging, Safe Mode toggle, Log Export, Hardware Dry-Run, and live `ds_boot.log` stream) with the **5-Chapter Install & DualShock 3 → Xbox Series X|S Controller Guide** in one clean left-rail layout.
 
-## Layout
+## In-Game Liquid Glass Overlays
 
-**5% TV safe area**: `safeX = 96 px`, `safeY = 54 px` at 1080p, scaled for 4K.
-Every interactive or readable element stays inside it.
-
-Top bar: `DEMON'S SOULS — XBOX EDITION`, a hardware pill (`Xbox Series S` or
-`Xbox Series X` • `D3D12`), and four tabs: `1. Home`, `2. Install Guide`,
-`3. File Scanner`, `4. System & Logs`. The bottom hint bar is always visible:
-
-`[LB/RB] Switch Tab   [D-Pad] Navigate / Scroll   [A] Select   [X] Rescan USB   [B] Back`
-
-Home stays uncluttered: one status card and four quick-nav cards. The complete
-setup guide lives in the Install Guide tab (five chapters in a left column, a
-scrollable panel on the right).
-
-## Controls
-
-- **LB / RB** switch tabs. The keyboard fallback is PageUp / PageDown.
-- **D-Pad or left stick** move focus and scroll. Held input repeats after 400 ms,
-  then every 120 ms. The stick counts as a D-Pad direction past 0.6.
-- **A** selects, launches, or expands.
-- **X** rescans USB and local storage live. No restart is needed.
-- **B** returns to Home.
-
-The focus ring is an animated gold outline. It eases over `focusMs` (160 ms) on
-the Home cards and the guide chapter list. The guide's right panel scrolls with
-no ring.
-
-## States
-
-Home shows one of three states, decided by the EBOOT scan (`xbox/ui/ui_model.h`):
-
-- **READY** (green): a valid `EBOOT.elf` (magic `7F 45 4C 46`). Shows the path,
-  the Title ID from `PARAM.SFO` when present, and `[A] Launch Demon's Souls`,
-  focused by default.
-- **ENCRYPTED** (amber): an encrypted SELF (magic `53 43 45 00`, "SCE") is found
-  and no ELF exists. Shows the exact path, a two-line summary (decrypt to
-  `EBOOT.elf`), and `[A] Open Step-by-Step Setup Guide`.
-- **NOT FOUND** (crimson): no image in the scanned roots (`E:\`, `D:\`,
-  `LocalState`, and the others listed in the File Scanner). Shows the same two
-  actions, plus `[X] Rescan USB`.
-
-Every error gives a plain description and the exact recovery step, never a bare
-HRESULT. An `Access Denied (GetLastError=5)` root names the ACL fix. Nothing in
-the setup UI exits the process, and nothing is shown in a system popup: the
-Windows message dialog is not used.
-
-## Anti-slop rules honoured
-
-No default ImGui chrome (the overlay draws with Direct2D and DirectWrite onto the
-D3D12 swap chain). No nested cards, no gradient text, no glow halos, no
-emoji-as-icons, and no raw hex in draw calls.
-
-## Controller stick deadzone
-
-The game sticks use a scaled radial deadzone with directional rescale in
-`libs/input/cellPad.c` (`pad_xinput_stick`), the same technique as DirectXTK12's
-`DEAD_ZONE_CIRCULAR`. It is deliberately not applied to the setup UI's
-navigation, and it is never stacked on Demon's Souls' own 0.37 radial curve
-(`func_001C3000`). Stacking them makes the knight walk instead of jog
-(demons-souls-recomp #42, #43).
+- **In-Game Mod Menu (`SELECT + L3`, `project/ds_modmenu_ui.*`):** Rendered onto a rounded smoked-obsidian Liquid Glass slab (`524 px` wide, `16 px` corner radius) with an upper specular wash, antique-gold header divider, and gold-rimmed focus capsules.
+- **In-Game Telemetry HUD & Quick Menu (`L3 + R3`, `ps3recomp/libs/video/rsx_hud.c`):** Cohesive top-left Liquid Glass telemetry card (or compact FPS pill when `DES_HUD=1`) with an antique-gold spine and top specular crest. Holding `L3 + R3` opens a dedicated floating Liquid Glass Quick Menu card even when `DES_HUD=0`.

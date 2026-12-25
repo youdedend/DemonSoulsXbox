@@ -1809,7 +1809,7 @@ void XboxShell::Run() {
             }
             if (m_launched) continue;
 
-            if (m_ui.tab() == xbox::ui::Tab::Logs && now - lastLogMs >= 1000) {
+            if (m_ui.tab() == xbox::ui::Tab::System && now - lastLogMs >= 1000) {
                 m_ui.SetLogTail(bootlog_tail(40));
                 lastLogMs = now;
             }

@@ -63,13 +63,13 @@ inline int page_cycle(int page, int pages, int dir) { return pages <= 1 ? 1 : ((
 
 /* Panel metrics, in texels (the picture is shown at height / 720 of the screen: 1 texel = 1 pixel at 720p). */
 struct Metrics {
-    int W = 500;
-    int header_h = 58, stripe_h = 4;
-    int row_h = 32, visible = 8;       /* visible rows (8 to 10 per the design) */
-    int list_pad = 10;                 /* space above / below the rows: the 'more' arrows sit in it */
-    int footer_h = 58;                 /* separator + one help line + the control hints */
-    int pad = 16;                      /* left / right text margin */
-    int bar_w = 4, bar_gap = 8;        /* scrollbar */
+    int W = 524;
+    int header_h = 62, stripe_h = 2;
+    int row_h = 34, visible = 8;       /* visible rows (8 to 10 per the design) */
+    int list_pad = 12;                 /* space above / below the rows: the 'more' arrows sit in it */
+    int footer_h = 60;                 /* separator + one help line + the control hints */
+    int pad = 18;                      /* left / right text margin */
+    int bar_w = 4, bar_gap = 10;       /* scrollbar */
 };
 struct Layout {
     int W = 0, H = 0;
@@ -82,7 +82,7 @@ struct Layout {
     int bar_x = 0, bar_y = 0, bar_h = 0, thumb_y = 0, thumb_h = 0;   /* absolute texels */
     int row_x0 = 0, row_x1 = 0;        /* the row bars' extent */
     int row_top(int k) const { return rows_y + k * row_h_; }          /* k = visible row index */
-    int row_h_ = 32;
+    int row_h_ = 34;
 };
 inline Layout make_layout(const Metrics& m, int nrows, int cursor, int first)
 {
@@ -98,9 +98,9 @@ inline Layout make_layout(const Metrics& m, int nrows, int cursor, int first)
     L.more_up = L.first > 0;
     L.more_down = L.first + m.visible < nrows;
     L.has_bar = nrows > m.visible;
-    L.row_x0 = 8;
-    L.row_x1 = m.W - 8 - (m.bar_w + m.bar_gap);
-    L.bar_x = m.W - 8 - m.bar_w;
+    L.row_x0 = 12;
+    L.row_x1 = m.W - 12 - (m.bar_w + m.bar_gap);
+    L.bar_x = m.W - 10 - m.bar_w;
     L.bar_y = L.rows_y; L.bar_h = m.visible * m.row_h;
     int ty = 0, th = L.bar_h;
     scrollbar_thumb(nrows, m.visible, L.first, L.bar_h, 18, &ty, &th);
@@ -108,32 +108,32 @@ inline Layout make_layout(const Metrics& m, int nrows, int cursor, int first)
     return L;
 }
 
-/* ---- 2. theme ---------------------------------------------------------------------------------------------- */
+/* ---- 2. Nexus Obsidian Liquid Glass theme ------------------------------------------------------------------ */
 struct Rgba { uint8_t r, g, b, a; };
 struct Theme {
-    Rgba panel      = { 12, 10, 10, 224 };    /* the list background: dark, translucent */
-    Rgba header     = { 20, 13, 11, 244 };
-    Rgba accent_a   = { 168, 32, 26, 255 };   /* the stripe under the header: blood red ... */
-    Rgba accent_b   = { 226, 164, 52, 255 };  /* ... to amber */
-    Rgba title      = { 236, 196, 116, 255 };
-    Rgba sel_bg     = { 224, 176, 82, 246 };  /* selected row */
-    Rgba sel_edge   = { 150, 26, 22, 255 };   /* red edge on the selected row */
-    Rgba sel_text   = { 26, 17, 10, 255 };
-    Rgba text       = { 228, 221, 208, 255 };
-    Rgba dim        = { 150, 142, 130, 255 };
-    Rgba disabled   = { 92, 86, 80, 255 };
-    Rgba on         = { 236, 190, 100, 255 }; /* an ON value on an unselected row */
-    Rgba sep        = { 76, 64, 54, 255 };
-    Rgba bar_track  = { 58, 50, 44, 255 };
-    Rgba badge_bg   = { 156, 26, 22, 255 };   /* the ALTERED SAVE marker */
-    Rgba badge_text = { 255, 232, 220, 255 };
-    Rgba pager_bg   = { 52, 40, 32, 255 };
-    Rgba help       = { 206, 198, 184, 255 };
-    Rgba hint       = { 128, 120, 108, 255 };
-    Rgba good       = { 150, 218, 120, 255 };  /* a banner: something worked ... */
-    Rgba bad        = { 255, 112, 92, 255 };   /* ... or did not */
+    Rgba panel      = { 16, 19, 25, 212 };    /* smoked translucent Liquid Glass slab */
+    Rgba header     = { 24, 28, 36, 228 };    /* elevated upper glass crest */
+    Rgba accent_a   = { 212, 164, 74, 235 };  /* antique Boletaria gold specular divider ... */
+    Rgba accent_b   = { 96, 112, 136, 110 };  /* ... fading into cool glass refraction */
+    Rgba title      = { 242, 239, 233, 255 }; /* warm bone title */
+    Rgba sel_bg     = { 58, 48, 32, 224 };    /* translucent antique-gold glass wash */
+    Rgba sel_edge   = { 212, 164, 74, 255 };  /* luminous gold focus rim */
+    Rgba sel_text   = { 248, 245, 238, 255 }; /* crisp bone text on focused glass capsule */
+    Rgba text       = { 236, 233, 226, 255 };
+    Rgba dim        = { 176, 172, 164, 255 };
+    Rgba disabled   = { 104, 102, 98, 255 };
+    Rgba on         = { 212, 164, 74, 255 };  /* antique gold active value */
+    Rgba sep        = { 68, 76, 88, 170 };    /* hairline glass divider */
+    Rgba bar_track  = { 44, 50, 60, 190 };
+    Rgba badge_bg   = { 164, 46, 40, 230 };   /* ALTERED SAVE crimson glass pill */
+    Rgba badge_text = { 252, 238, 234, 255 };
+    Rgba pager_bg   = { 36, 42, 52, 220 };
+    Rgba help       = { 222, 218, 210, 255 };
+    Rgba hint       = { 160, 156, 148, 255 };
+    Rgba good       = { 127, 191, 122, 255 }; /* READY green */
+    Rgba bad        = { 232, 112, 95, 255 };  /* danger crimson */
     /* text sizes (em, in texels) */
-    int px_title = 30, px_row = 21, px_help = 17, px_hint = 14, px_badge = 14, px_pager = 19;
+    int px_title = 28, px_row = 20, px_help = 16, px_hint = 14, px_badge = 13, px_pager = 18;
 };
 
 /* ---- the view model --------------------------------------------------------------------------------------- */
