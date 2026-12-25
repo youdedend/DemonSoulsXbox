@@ -265,4 +265,6 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
 int rsx_fp_const_layout(const u8* ucode, u32 max_bytes, u32* offs, int max_out);
 void rsx_fp_read_consts_at(const u8* ucode, const u32* offs, int n, float* out);
 u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes);
+/* rsx_fp_code_hash and rsx_fp_program_size in one walk (see rsx_fp_decompiler.c). *out_size = the span. */
+u32 rsx_fp_code_hash_sized(const u8* ucode, u32 max_bytes, u32* out_size);
 #endif /* PS3RECOMP_RSX_FP_DECOMPILER_H */

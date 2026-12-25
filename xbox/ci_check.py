@@ -931,6 +931,51 @@ else:
     except OSError:
         pass
 
+print()
+print("== FP code hash fold: one walk yields the hash and span, == two-walk reference ==")
+_fold_test = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests",
+                          "test_fp_hash_fold.c")
+_fold_src = os.path.join(ROOT, "ps3recomp", "libs", "video",
+                         "rsx_fp_decompiler.c")
+_fold_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _fold_cc is None:
+    print("  skip no host C compiler; FP hash fold test not run")
+else:
+    _fold_exe = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests",
+                             ".fp_hash_fold_test_bin")
+    # The fold TU predates -Werror (pre-existing warnings); only the test is strict.
+    _fold_build = subprocess.run([
+        _fold_cc, "-std=gnu17", "-Wall", "-Wextra", "-Werror",
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        "-c", _fold_test, "-o", _fold_exe + ".test.o",
+    ], capture_output=True, text=True)
+    if _fold_build.returncode == 0:
+        _fold_build = subprocess.run([
+            _fold_cc, "-std=gnu17", "-Wall", "-Wextra",
+            "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+            "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+            _fold_exe + ".test.o", _fold_src, "-o", _fold_exe,
+        ], capture_output=True, text=True)
+    try:
+        os.remove(_fold_exe + ".test.o")
+    except OSError:
+        pass
+    if _fold_build.returncode != 0:
+        check(False, "FP hash fold test did not compile: "
+              + _fold_build.stderr.strip()[:500])
+    else:
+        _fold_run = subprocess.run([_fold_exe], capture_output=True, text=True,
+                                   timeout=120)
+        for _ln in _fold_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_fold_run.returncode == 0,
+              "FP hash fold: fused walk == size walk + hash walk (exact, all modes)")
+    try:
+        os.remove(_fold_exe)
+    except OSError:
+        pass
+
 _sha = read(os.path.join(ROOT, ".xbox_playbook_sha")).strip()
 check(re.fullmatch(r"[0-9a-f]{40}", _sha) is not None,
       ".xbox_playbook_sha records the synced playbook commit")

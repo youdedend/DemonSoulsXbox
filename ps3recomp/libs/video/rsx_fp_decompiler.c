@@ -1830,6 +1830,59 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
     return h;
 }
 
+/* rsx_fp_code_hash() and rsx_fp_program_size() in one call. The two walks are interleaved in
+ * one loop, so the program's words are read once per walk in the same pass, with one call
+ * instead of two. Results are exactly those of the two functions: the walks only part company at
+ * a branch word with a CONST source (the hash skips its constant slot, the span does not), and each
+ * keeps its own offset. *out_size is 0 when there is no end word within max_bytes. */
+u32 rsx_fp_code_hash_sized(const u8* ucode, u32 max_bytes, u32* out_size)
+{
+    u32 h = 2166136261u;
+    u32 span = 0, hoff = 0, soff = 0;
+    int hdone = 0, sdone = 0;
+    if (!ucode) { if (out_size) *out_size = 0; return h; }
+    while (!hdone || !sdone) {
+        if (!hdone) {
+            if (hoff + 16 > max_bytes) {
+                hdone = 1;
+            } else {
+                u32 w0 = rsx_fp_read_word(ucode + hoff + 0);
+                u32 w1 = rsx_fp_read_word(ucode + hoff + 4);
+                u32 w2 = rsx_fp_read_word(ucode + hoff + 8);
+                u32 w3 = rsx_fp_read_word(ucode + hoff + 12);
+                for (u32 i = 0; i < 16; i++) { h ^= ucode[hoff + i]; h *= 16777619u; }
+                hoff += 16;
+                int is_branch = (w2 & FP_BRANCH) != 0;
+                int has_k = !is_branch &&
+                    ((((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+                     (((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
+                     (((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST));
+                if (has_k) hoff += 16;
+                if (w0 & FP_END) hdone = 1;
+            }
+        }
+        if (!sdone) {
+            if (soff + 16 > max_bytes) {
+                sdone = 1;          /* no end word: span stays 0 */
+            } else {
+                u32 w0 = rsx_fp_read_word(ucode + soff + 0);
+                u32 w1 = rsx_fp_read_word(ucode + soff + 4);
+                u32 w2 = rsx_fp_read_word(ucode + soff + 8);
+                u32 w3 = rsx_fp_read_word(ucode + soff + 12);
+                soff += 16;
+                if (((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
+                    ((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
+                    ((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) {
+                    if (soff + 16 <= max_bytes) soff += 16;
+                }
+                if (w0 & FP_END) { span = soff; sdone = 1; }
+            }
+        }
+    }
+    if (out_size) *out_size = span;
+    return h;
+}
+
 /* Scale texel-space coordinates to the 0..1 range HLSL sampling expects.
  *
  * An RSX texture whose format carries RSX_TEX_FMT_UNNORM (0x40) is addressed in

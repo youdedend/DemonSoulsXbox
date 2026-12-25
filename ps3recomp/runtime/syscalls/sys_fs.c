@@ -3,6 +3,7 @@
  */
 
 #include "sys_fs.h"
+#include "des_verbose_log.h"   /* DES_VLOG: per-event logs, opt-in */
 #include "../../libs/filesystem/edat.h"
 #include "../memory/vm.h"
 #include <string.h>
@@ -587,7 +588,7 @@ int64_t sys_fs_read(ppu_context* ctx)
                       s_ft = e ? (atoi(e) > 0 ? atoi(e) : 200) : 0; }
       if (s_ft) { static unsigned long fn;
           if ((++fn % (unsigned long)s_ft) == 0)
-              fprintf(stderr, "[fs] n=%lu fd=%d off=%ld size=%llu -> %llu\n",
+              DES_VLOG( "[fs] n=%lu fd=%d off=%ld size=%llu -> %llu\n",
                       fn, fd, pos_before, (unsigned long long)size,
                       (unsigned long long)nread); } }
 

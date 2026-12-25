@@ -10,6 +10,7 @@
  */
 
 #include "cellSpurs.h"
+#include "des_verbose_log.h"   /* DES_VLOG: per-event logs, opt-in */
 #include "ps3emu/ppu_wait_prof.h"
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ps3_log.h"
@@ -332,7 +333,7 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
             uint32_t taskset_ea = (uint32_t)vm_read64(ea + EF_ADDR);
             u32 taskId = vm_read8(ea + EF_WAITING_TASK_ID + s);
             if (ps3_log_verbose())
-                fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X satisfies SPU task "
+                DES_VLOG( "[cellSpurs] EventFlagSet 0x%08X satisfies SPU task "
                         "slot %d (taskset=0x%08X task=%u)\n", ea, s, taskset_ea, taskId);
             spu_taskset_signal_task(taskset_ea, taskId);
         }
@@ -389,7 +390,7 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
             }
             static int _n = 0;
             if (woke && PS3_LOG_FIRST(_n, 12))
-                fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X woke %d parked "
+                DES_VLOG( "[cellSpurs] EventFlagSet 0x%08X woke %d parked "
                                 "task(s) on taskset 0x%08X (no wait slot)\n",
                         ea, woke, taskset_ea);
         }
@@ -583,7 +584,7 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix)
     if (start_rc) __atomic_store_n(&si->ea, 0, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&si->lock);
     if (start_rc) return start_rc;
-    printf("[cellSpurs] Initialize \"%s\" ea=0x%08X nSpus=%u (real BE instance + kernel poll)\n",
+    DES_VLOGP("[cellSpurs] Initialize \"%s\" ea=0x%08X nSpus=%u (real BE instance + kernel poll)\n",
            si->prefix, spurs_ea, si->nspus);
     return CELL_OK;
 }
@@ -647,7 +648,7 @@ s32 cellSpursAttributeInitialize(CellSpursAttribute* attr, s32 nSpus,
     for (int i = 0; i < CELL_SPURS_MAX_SPU; i++)
         attr->spuPriority[i] = spuPriority;
 
-    printf("[cellSpurs] AttributeInitialize(nSpus=%d)\n", nSpus);
+    DES_VLOGP("[cellSpurs] AttributeInitialize(nSpus=%d)\n", nSpus);
     return CELL_OK;
 }
 
@@ -857,7 +858,7 @@ s32 cellSpursAttachLv2EventQueue(CellSpurs* spurs, u32 queue, u8* port,
         return CELL_SPURS_CORE_ERROR_BUSY;
     }
     s_spurs_port_queue[p] = queue;
-    printf("[cellSpurs] AttachLv2EventQueue(queue=%u) port=%u%s\n", queue, p,
+    DES_VLOGP("[cellSpurs] AttachLv2EventQueue(queue=%u) port=%u%s\n", queue, p,
            isDynamic ? " (dynamic)" : "");
     ReleaseSRWLockExclusive(&s_spurs_queue_lock);
     return CELL_OK;
@@ -869,7 +870,7 @@ s32 cellSpursDetachLv2EventQueue(CellSpurs* spurs, u8 port)
     AcquireSRWLockExclusive(&s_spurs_queue_lock);
     if (port < 64) s_spurs_port_queue[port] = 0;
     ReleaseSRWLockExclusive(&s_spurs_queue_lock);
-    printf("[cellSpurs] DetachLv2EventQueue(port=%u)\n", port);
+    DES_VLOGP("[cellSpurs] DetachLv2EventQueue(port=%u)\n", port);
     return CELL_OK;
 }
 
@@ -929,7 +930,7 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
     g_ydkj_real_taskset_ea = taskset_ea;
 
     g_ydkj_real_spurs_ea = spurs_ea;   /* capture for the taskset-policy handoff (LS[0x1C0]) */
-    printf("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
+    DES_VLOGP("[cellSpurs] CreateTaskset() ea=0x%08X spurs=0x%08X (real BE layout)\n", taskset_ea, spurs_ea);
     return CELL_OK;
 }
 
@@ -960,7 +961,7 @@ s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
-    printf("[cellSpurs] DestroyTaskset()\n");
+    DES_VLOGP("[cellSpurs] DestroyTaskset()\n");
     return CELL_OK;
 }
 
@@ -976,7 +977,7 @@ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
-    printf("[cellSpurs] ShutdownTaskset() ea=0x%08X\n", taskset_ea);
+    DES_VLOGP("[cellSpurs] ShutdownTaskset() ea=0x%08X\n", taskset_ea);
     spu_taskset_shutdown(taskset_ea);
     return CELL_OK;
 }
@@ -999,7 +1000,7 @@ s32 cellSpursJoinTaskset(CellSpursTaskset* taskset)
         printf("[cellSpurs] JoinTaskset() ea=0x%08X -- %ld task(s) still running at the join limit "
                "(PS3RECOMP_JOIN_WAIT_MS) after %.1f ms\n", taskset_ea, left, join_ms);
     else
-        printf("[cellSpurs] JoinTaskset() ea=0x%08X completed in %.1f ms\n", taskset_ea, join_ms);
+        DES_VLOGP("[cellSpurs] JoinTaskset() ea=0x%08X completed in %.1f ms\n", taskset_ea, join_ms);
     /* [STALL]: a join that holds the guest thread 20 ms or more. */
     if (join_ms >= 20.0)
         printf("[STALL] SPURS join ea=0x%08X %.1f ms left=%ld\n", taskset_ea, join_ms, left);
@@ -1131,7 +1132,7 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
             g_ydkj_real_taskset_ea = taskset_ea;
             g_ydkj_real_taskid     = i;
 
-            if (ps3_log_hot(&s_log_hot[0])) printf("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"
+            if (ps3_log_hot(&s_log_hot[0])) DES_VLOGP("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"
                    " ctx=0x%08X lsp=%08X %08X %08X %08X)\n",
                    s_tasks[i].id, elf, task_arg[0], task_arg[1], task_arg[2], task_arg[3],
                    context_ea, task_lsp[0], task_lsp[1], task_lsp[2], task_lsp[3]);
@@ -1270,7 +1271,7 @@ s32 _cellSpursTaskAttributeInitialize(CellSpursTaskAttribute* attr, u32 revision
           attr->argument_ea  = (u32)sizeContext;   /* r8 */
           attr->lsPattern_ea = 0;                  /* r9 was a leftover */
           if (ps3_log_capped(&s_log_hot[1]))   /* fix 130 */
-              printf("[cellSpurs] TaskAttr R8-form: argument_ea=0x%08X (was 0x%08X)\n",
+              DES_VLOGP("[cellSpurs] TaskAttr R8-form: argument_ea=0x%08X (was 0x%08X)\n",
                      attr->argument_ea, (u32)(uintptr_t)argument);
       } }
     /* SPURS_TASKATTR_DESC: a THIRD caller shape, found in Saints Row 2. Its
@@ -1300,11 +1301,11 @@ s32 _cellSpursTaskAttributeInitialize(CellSpursTaskAttribute* attr, u32 revision
           attr->sizeContext  = vm_read32(d + 4);
           attr->lsPattern_ea = vm_read32(d + 8);
           attr->argument_ea  = (u32)sizeContext;     /* r8 */
-          printf("[cellSpurs] TaskAttr DESC-form: desc=0x%08X -> ctx=0x%08X size=%u lsp=0x%08X arg=0x%08X\n",
+          DES_VLOGP("[cellSpurs] TaskAttr DESC-form: desc=0x%08X -> ctx=0x%08X size=%u lsp=0x%08X arg=0x%08X\n",
                  d, (u32)attr->eaContext, attr->sizeContext,
                  attr->lsPattern_ea, attr->argument_ea);
       } }
-    if (ps3_log_hot(&s_log_hot[2])) printf("[cellSpurs] _TaskAttributeInitialize(eaElf=0x%08X ctx=0x%08X szctx=%u lsp=0x%08X arg=0x%08X)\n",
+    if (ps3_log_hot(&s_log_hot[2])) DES_VLOGP("[cellSpurs] _TaskAttributeInitialize(eaElf=0x%08X ctx=0x%08X szctx=%u lsp=0x%08X arg=0x%08X)\n",
            (u32)eaElf, (u32)eaContext, sizeContext,
            attr->lsPattern_ea, attr->argument_ea);
     return CELL_OK;
@@ -1325,7 +1326,7 @@ s32 cellSpursCreateTaskWithAttribute(CellSpursTaskset* taskset,
      * ERROR_STAT). Learn the real field offsets from the bytes. */
     { uint32_t aea = (uint32_t)(uintptr_t)attr;
       static int _n = 0; if (PS3_LOG_FIRST(_n, 6)) {
-        fprintf(stderr, "[cellSpurs] CreateTaskWithAttr attr=0x%08X raw:", aea);
+        DES_VLOG( "[cellSpurs] CreateTaskWithAttr attr=0x%08X raw:", aea);
         for (int o = 0; o < 0x40; o += 4) fprintf(stderr, " %08X", vm_read32(aea + o));
         fprintf(stderr, "\n"); } }
     /* taskset/taskId forwarded raw (callee translates); elf/context are guest
@@ -1352,7 +1353,7 @@ s32 _cellSpursTasksetAttributeInitialize(CellSpursTasksetAttribute* attr,
     memset(attr, 0, sizeof(CellSpursTasksetAttribute));
     attr->revision = revision ? revision : 1;
     attr->tasksetSize = CSTS_STRUCT_END;
-    printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
+    DES_VLOGP("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
     return CELL_OK;
 }
 
@@ -1362,7 +1363,7 @@ s32 cellSpursJoinTask(CellSpursTaskset* taskset, CellSpursTaskId taskId,
     (void)taskset;
     s32* exitCode_h = GUEST_PTR(exitCode, s32*);
 
-    printf("[cellSpurs] JoinTask(id=%u)\n", taskId);
+    DES_VLOGP("[cellSpurs] JoinTask(id=%u)\n", taskId);
 
     /* Find the task and mark as completed */
     for (u32 i = 0; i < CELL_SPURS_MAX_TASK; i++) {
@@ -1385,7 +1386,7 @@ s32 cellSpursSendSignal(CellSpursTaskset* taskset, CellSpursTaskId taskId)
      * waiter (spu_taskset_wait_signal) keys on the guest EA + taskId. */
     uint32_t taskset_ea = (uint32_t)(uintptr_t)taskset;
 
-    printf("[cellSpurs] SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
+    DES_VLOGP("[cellSpurs] SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
 
     /* Deliver the signal for real: set the task's bit in the guest taskset's
      * SIGNALLED bitset and wake its blocked host thread. (Was a documented
@@ -1517,7 +1518,7 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
 
             /* wid out-param is guest BE */
             vm_write32((u32)(uintptr_t)wid, i);
-            printf("[cellSpurs] AddWorkload(wid=%u, pm=%p, size=%u)\n",
+            DES_VLOGP("[cellSpurs] AddWorkload(wid=%u, pm=%p, size=%u)\n",
                    i, pm, sizePm);
             spurs_api_unlock(si);
             return CELL_OK;
@@ -1590,21 +1591,21 @@ s32 cellSpursAddWorkloadWithAttribute(CellSpurs* spurs,
          * (if the decode above prints nonsense, these bytes are the arbiter). */
         static int _n = 0;
         if (_n < 3) {
-            printf("[cellSpurs] AddWorkloadWA attr=0x%08X raw:", attr_ea);
+            DES_VLOGP("[cellSpurs] AddWorkloadWA attr=0x%08X raw:", attr_ea);
             for (int o = 0; o < 0x40; o += 4) {
                 if ((o & 15) == 0) printf("\n    +%02X:", o);
                 printf(" %08X", vm_read32(attr_ea + o));
             }
             printf("\n");
         } else if (_n == 3) {
-            printf("[cellSpurs] AddWorkloadWA raw dumps suppressed from here\n");
+            DES_VLOGP("[cellSpurs] AddWorkloadWA raw dumps suppressed from here\n");
         }
-        printf("[cellSpurs] AddWorkloadWA: pm=0x%08X size=%u data=0x%016llX minC=%u maxC=%u name=%s/%s\n",
+        DES_VLOGP("[cellSpurs] AddWorkloadWA: pm=0x%08X size=%u data=0x%016llX minC=%u maxC=%u name=%s/%s\n",
                pm_ea, pm_sz, (unsigned long long)data, minc, maxc,
                nmcls ? (const char*)(vm_base + nmcls) : "-",
                nmins ? (const char*)(vm_base + nmins) : "-");
         if (_n == 0 && pm_ea && pm_ea < 0x10000000u) {
-            printf("[cellSpurs] PM@0x%08X first 96B:", pm_ea);
+            DES_VLOGP("[cellSpurs] PM@0x%08X first 96B:", pm_ea);
             for (int o = 0; o < 96; o += 4) {
                 if ((o & 15) == 0) printf("\n    +%02X:", o);
                 printf(" %08X", vm_read32(pm_ea + o));
@@ -1670,7 +1671,7 @@ s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVers
     vm_write32((u32)attr_ea + WKATTR_NAME_INST,  0);
     vm_write32((u32)attr_ea + WKATTR_HOOK,     0);
     vm_write32((u32)attr_ea + WKATTR_HOOK_ARG, 0);
-    printf("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u)\n",
+    DES_VLOGP("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u)\n",
            (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention);
     return CELL_OK;
 }
@@ -1680,7 +1681,7 @@ s32 cellSpursWorkloadAttributeSetName(u64 attr_ea, u64 nameClass_ea, u64 nameIns
     if (!attr_ea) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
     vm_write32((u32)attr_ea + WKATTR_NAME_CLASS, (u32)nameClass_ea);
     vm_write32((u32)attr_ea + WKATTR_NAME_INST,  (u32)nameInstance_ea);
-    printf("[cellSpurs] WorkloadAttributeSetName(attr=0x%08X, \"%s\", \"%s\")\n",
+    DES_VLOGP("[cellSpurs] WorkloadAttributeSetName(attr=0x%08X, \"%s\", \"%s\")\n",
            (u32)attr_ea,
            nameClass_ea ? (const char*)(vm_base + (u32)nameClass_ea) : "-",
            nameInstance_ea ? (const char*)(vm_base + (u32)nameInstance_ea) : "-");
@@ -1706,7 +1707,7 @@ s32 cellSpursRemoveWorkload(CellSpurs* spurs, CellSpursWorkloadId wid)
     vm_write32(si->ea + SPURS_WKL_ENABLED,
                vm_read32(si->ea + SPURS_WKL_ENABLED) & ~(0x80000000u >> wid));
     spurs_scheduler_forget(wid);
-    printf("[cellSpurs] RemoveWorkload(wid=%u)\n", wid);
+    DES_VLOGP("[cellSpurs] RemoveWorkload(wid=%u)\n", wid);
     spurs_api_unlock(si);
     return CELL_OK;
 }
@@ -1764,7 +1765,7 @@ static WklPm* spurs_resolve_pm(u32 wid)
     r->fn = spu_workload_find_img(fp, &r->image_id);
     r->resolved = r->fn ? 1 : -1;
     if (r->fn)
-        printf("[cellSpurs] wid=%u PM resolved (fp=0x%016llX image=%d)\n",
+        DES_VLOGP("[cellSpurs] wid=%u PM resolved (fp=0x%016llX image=%d)\n",
                wid, (unsigned long long)fp, r->image_id);
     else {
         printf("[cellSpurs] wid=%u PM NOT LIFTED (fp=0x%016llX size=%u) -- workload will not run\n",
@@ -1781,7 +1782,7 @@ static WklPm* spurs_resolve_pm(u32 wid)
             if (f) {
                 fwrite(vm_base + (uint32_t)(uintptr_t)w->pm, 1, w->sizePm, f);
                 fclose(f);
-                printf("[cellSpurs] wid=%u PM dumped to %s\n", wid, path);
+                DES_VLOGP("[cellSpurs] wid=%u PM dumped to %s\n", wid, path);
             }
         }
     }
@@ -1995,9 +1996,9 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
     vm_write8(si->ea + SPURS_WKL_READY1 + wid, (u8)value);
     {   static int _n = 0;
         if (_n < 32)
-            printf("[cellSpurs] ReadyCountStore(wid=%u, value=%u)\n", wid, value);
+            DES_VLOGP("[cellSpurs] ReadyCountStore(wid=%u, value=%u)\n", wid, value);
         else if (_n == 32)
-            printf("[cellSpurs] ReadyCountStore further logs suppressed\n");
+            DES_VLOGP("[cellSpurs] ReadyCountStore further logs suppressed\n");
         _n++;
     }
     spurs_api_unlock(si);
@@ -2084,7 +2085,7 @@ s32 cellSpursEventFlagInitialize(CellSpursTaskset* taskset,
         return CELL_SPURS_TASK_ERROR_NOMEM;
     }
 
-    printf("[cellSpurs] EventFlagInitialize(clearMode=%u, direction=%u) flagEA=0x%08X taskset=0x%08X\n",
+    DES_VLOGP("[cellSpurs] EventFlagInitialize(clearMode=%u, direction=%u) flagEA=0x%08X taskset=0x%08X\n",
            clearMode, direction, eventFlag_ea, taskset_ea);
     return CELL_OK;
 }
@@ -2093,7 +2094,7 @@ s32 cellSpursEventFlagAttachLv2EventQueue(CellSpursEventFlag* eventFlag)
 {
     eventFlag = GUEST_PTR(eventFlag, CellSpursEventFlag*);
     if (!eventFlag) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    printf("[cellSpurs] EventFlagAttachLv2EventQueue()\n");
+    DES_VLOGP("[cellSpurs] EventFlagAttachLv2EventQueue()\n");
     return CELL_OK;
 }
 
@@ -2101,7 +2102,7 @@ s32 cellSpursEventFlagDetachLv2EventQueue(CellSpursEventFlag* eventFlag)
 {
     eventFlag = GUEST_PTR(eventFlag, CellSpursEventFlag*);
     if (!eventFlag) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    printf("[cellSpurs] EventFlagDetachLv2EventQueue()\n");
+    DES_VLOGP("[cellSpurs] EventFlagDetachLv2EventQueue()\n");
     return CELL_OK;
 }
 
@@ -2116,7 +2117,7 @@ s32 cellSpursEventFlagSet(CellSpursEventFlag* eventFlag, u16 bits)
         return CELL_SPURS_TASK_ERROR_STAT;
 
     { static unsigned _n=0; if (_n++ < 40 || (_n%1000)==0)   /* unsigned: periodic, wrapping is defined */
-        fprintf(stderr, "[cellSpurs] EventFlagSet#%u flagEA=0x%08X bits=0x%04X "
+        DES_VLOG( "[cellSpurs] EventFlagSet#%u flagEA=0x%08X bits=0x%04X "
                 "events=0x%04X used=0x%04X pend=0x%04X mode=0x%04X\n",
                 _n, ea, (unsigned)bits,
                 vm_read16(ea + EF_EVENTS), vm_read16(ea + EF_SPU_USED_SLOTS),
@@ -2204,7 +2205,7 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
             if (++waits % 500 == 0) {
                 static int _n = 0;
                 if (_n < 24) { _n++;
-                    fprintf(stderr, "[cellSpurs] EventFlagWait BLOCKED tid=%lu %us on pattern 0x%04X "
+                    DES_VLOG( "[cellSpurs] EventFlagWait BLOCKED tid=%lu %us on pattern 0x%04X "
                                     "(mode=%s, bits=0x%04X) flagEA=0x%08X -- waiting for an SPU "
                                     "workload to cellSpursEventFlagSet it\n",
                             (unsigned long)GetCurrentThreadId(), waits / 500, pattern,
@@ -2213,9 +2214,9 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
                     /* LFQ_DBG: the 128 bytes after the flag -- where an Edge zlib
                      * inflate queue keeps its elements-left counter. */
                     if (getenv("LFQ_DBG")) {
-                        fprintf(stderr, "[cellSpurs]   flag+0x80:");
+                        DES_VLOG( "[cellSpurs]   flag+0x80:");
                         for (u32 o = 0; o < 0x20; o += 4) fprintf(stderr, " %08X", vm_read32(ea + 0x80 + o));
-                        fprintf(stderr, "\n[cellSpurs]   flag+0x100:");
+                        DES_VLOG( "\n[cellSpurs]   flag+0x100:");
                         for (u32 o = 0; o < 0x80; o += 4) fprintf(stderr, " %08X", vm_read32(ea + 0x100 + o));
                         fprintf(stderr, "\n");
                     }
@@ -2237,7 +2238,7 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
     u16 received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
                                                        : (u16)(current & pattern);
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 40))
-        fprintf(stderr, "[cellSpurs] EventFlagWait WAKE tid=%lu flagEA=0x%08X "
+        DES_VLOG( "[cellSpurs] EventFlagWait WAKE tid=%lu flagEA=0x%08X "
                 "pattern=0x%04X got=0x%04X (waits=%u)\n",
                 (unsigned long)GetCurrentThreadId(), ea, pattern, current, waits); }
     if (vm_read8(ea + EF_CLEAR_MODE) == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO) {
@@ -2337,7 +2338,7 @@ s32 _cellSpursEventFlagInitialize(void* spurs, void* taskset,
                                     u32 clearMode, u32 direction)
 {
     (void)spurs; (void)taskset;
-    printf("[cellSpurs] _EventFlagInitialize(clearMode=%u, dir=%u)\n",
+    DES_VLOGP("[cellSpurs] _EventFlagInitialize(clearMode=%u, dir=%u)\n",
            clearMode, direction);
     if (!eventFlag) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     /* Forward raw guest pointers; cellSpursEventFlagInitialize translates them
@@ -2349,7 +2350,7 @@ s32 _cellSpursEventFlagInitialize(void* spurs, void* taskset,
 s32 _cellSpursSendSignal(void* taskset, u32 taskId)
 {
     uint32_t taskset_ea = (uint32_t)(uintptr_t)taskset;
-    if (ps3_log_hot(&s_log_hot[3])) printf("[cellSpurs] _SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
+    if (ps3_log_hot(&s_log_hot[3])) DES_VLOGP("[cellSpurs] _SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
     /* Real delivery now that SPU tasks execute (comment was stale). */
     if (taskset_ea) spu_taskset_signal_task(taskset_ea, taskId);
     return CELL_OK;
@@ -2395,7 +2396,7 @@ static struct {
 
 static void jc_dump_commands(const char* tag, u32 ea, int max_words)
 {
-    printf("[cellSpurs] %s chain@0x%08X commands:", tag, ea);
+    DES_VLOGP("[cellSpurs] %s chain@0x%08X commands:", tag, ea);
     for (int i = 0; i < max_words; i++) {
         u64 cmd = vm_read64(ea + (u32)i * 8);
         printf("\n    [%2d] 0x%016llX", i, (unsigned long long)cmd);
@@ -2433,7 +2434,7 @@ s32 _cellSpursJobChainAttributeInitialize(u32 jmRevision, u32 sdkRevision, u64 a
     vm_write32((u32)attr_ea + JCATTR_INIT_SPU,   0);
     vm_write32((u32)attr_ea + JCATTR_NAME,       0);
     if (ps3_log_capped(&s_log_hot[4]))   /* fix 130 */
-    printf("[cellSpurs] _JobChainAttributeInitialize(attr=0x%08X entry=0x%08X sizeDesc=%u maxGrab=%u maxCont=%u)\n",
+    DES_VLOGP("[cellSpurs] _JobChainAttributeInitialize(attr=0x%08X entry=0x%08X sizeDesc=%u maxGrab=%u maxCont=%u)\n",
            (u32)attr_ea, (u32)entry_ea, sizeJobDescriptor, maxGrabbedJob, maxContention);
     return CELL_OK;
 }
@@ -2442,7 +2443,7 @@ s32 cellSpursJobChainAttributeSetName(u64 attr_ea, u64 name_ea)
 {
     if (!attr_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     vm_write32((u32)attr_ea + JCATTR_NAME, (u32)name_ea);
-    printf("[cellSpurs] JobChainAttributeSetName(attr=0x%08X, \"%s\")\n",
+    DES_VLOGP("[cellSpurs] JobChainAttributeSetName(attr=0x%08X, \"%s\")\n",
            (u32)attr_ea, name_ea ? (const char*)(vm_base + (u32)name_ea) : "-");
     return CELL_OK;
 }
@@ -2475,7 +2476,7 @@ s32 cellSpursCreateJobChainWithAttribute(u64 spurs_ea, u64 jc_ea, u64 attr_ea)
     {   /* Layout ground truth (same rationale as AddWorkloadWA). */
         static int _n = 0;
         if (_n < 3) {
-            printf("[cellSpurs] CreateJobChainWA jc=0x%08X attr=0x%08X raw:", (u32)jc_ea, (u32)attr_ea);
+            DES_VLOGP("[cellSpurs] CreateJobChainWA jc=0x%08X attr=0x%08X raw:", (u32)jc_ea, (u32)attr_ea);
             for (int o = 0; o < 0x40; o += 4) {
                 if ((o & 15) == 0) printf("\n    +%02X:", o);
                 printf(" %08X", vm_read32((u32)attr_ea + o));
@@ -2483,12 +2484,12 @@ s32 cellSpursCreateJobChainWithAttribute(u64 spurs_ea, u64 jc_ea, u64 attr_ea)
             printf("\n");
             if (entry && entry < 0x10000000u) jc_dump_commands("CreateJobChainWA", entry, 16);
         } else if (_n == 3) {
-            printf("[cellSpurs] CreateJobChainWA raw dumps suppressed from here\n");
+            DES_VLOGP("[cellSpurs] CreateJobChainWA raw dumps suppressed from here\n");
         }
         _n++;
     }
     if (ps3_log_capped(&s_log_hot[5]))   /* fix 130 */
-    printf("[cellSpurs] CreateJobChainWithAttribute(jc=0x%08X entry=0x%08X sizeDesc=%u maxGrab=%u name=\"%s\")\n",
+    DES_VLOGP("[cellSpurs] CreateJobChainWithAttribute(jc=0x%08X entry=0x%08X sizeDesc=%u maxGrab=%u name=\"%s\")\n",
            (u32)jc_ea, entry, sd_mg >> 16, sd_mg & 0xFFFFu,
            name_ea ? (const char*)(vm_base + name_ea) : "-");
 
@@ -2520,7 +2521,7 @@ s32 cellSpursCreateJobChain(u64 spurs_ea, u64 jc_ea, u64 entry_ea,
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 3)) {
-        printf("[cellSpurs] CreateJobChain(jc=0x%08X entry=0x%08X sizeDesc=%u maxGrab=%u "
+        DES_VLOGP("[cellSpurs] CreateJobChain(jc=0x%08X entry=0x%08X sizeDesc=%u maxGrab=%u "
                "maxCont=%u autoReq=%u)\n",
                (u32)jc_ea, (u32)entry_ea, sizeJobDescriptor, maxGrabbedJob,
                maxContention, autoRequestSpuCount);
@@ -2565,7 +2566,7 @@ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
 
     { static int _n = 0;
       if (_n < 8) {
-          printf("[cellSpurs]   job[%d] @0x%08X eaBinary=0x%08X size=%u type=0x%02X hdr:",
+          DES_VLOGP("[cellSpurs]   job[%d] @0x%08X eaBinary=0x%08X size=%u type=0x%02X hdr:",
                  idx, job_ea, ea_bin, size_bin, job_type);
           for (int o = 0; o < JH_SIZE; o += 4) {
               if ((o & 15) == 0) printf("\n      +%02X:", o);
@@ -2662,7 +2663,7 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
      * peek meaningful. */
     vm_write32(ea, notify_count);
 
-    printf("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
+    DES_VLOGP("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
            "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset);
     return CELL_OK;
 }
@@ -2673,7 +2674,7 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
     u32 ea = (u32)guard_ea;
     int i = jg_find(ea);
     if (i < 0) {
-        printf("[cellSpurs] JobGuardNotify(0x%08X) -- unknown guard\n", ea);
+        DES_VLOGP("[cellSpurs] JobGuardNotify(0x%08X) -- unknown guard\n", ea);
         return CELL_SPURS_TASK_ERROR_INVAL;
     }
     /* Count notifications as CREDITS rather than decrementing to a floor of
@@ -2688,7 +2689,7 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
       vm_write32(ea, remaining); }
     { static int _n = 0;
       if (PS3_LOG_FIRST(_n, 8))
-          printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
+          DES_VLOGP("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
                  ea, s_jobguards[i].count); }
     return CELL_OK;
 }
@@ -2817,7 +2818,7 @@ static void jc_signal_done(u32 jc_ea, int job_index)
                                                 : (answers_a_count ? mbox : 0));
         static int n = 0;
         if (PS3_LOG_FIRST(n, 8))
-            printf("[cellSpurs] chain 0x%08X job %d done -> event queue %u "
+            DES_VLOGP("[cellSpurs] chain 0x%08X job %d done -> event queue %u "
                    "(data2=%llu rc=%d)\n",
                    jc_ea, job_index, s_spurs_event_queue[i],
                    (unsigned long long)d2, rc);
@@ -2861,7 +2862,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
         if (op == 7) {
             if (ext == (7 | (15 << 3))) {                     /* END */
                 if (ps3_log_capped(&s_log_hot[7]))   /* fix 130 */
-                    printf("[cellSpurs] chain 0x%08X: END after %d job(s)\n", jc_ea, jobs);
+                    DES_VLOGP("[cellSpurs] chain 0x%08X: END after %d job(s)\n", jc_ea, jobs);
                 if (jobs) jc_signal_done(jc_ea, jobs - 1);
                 return;
             }
@@ -2891,7 +2892,7 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
             const u32 base = (u32)vm_read64(jl + 8);
             { static int _n = 0;
               if (PS3_LOG_FIRST(_n, 8))
-                  printf("[cellSpurs] chain 0x%08X: JOBLIST @0x%08X n=%u size=%u base=0x%08X\n",
+                  DES_VLOGP("[cellSpurs] chain 0x%08X: JOBLIST @0x%08X n=%u size=%u base=0x%08X\n",
                          jc_ea, jl, n, sz, base); }
             if (base && sz && n < 0x10000u) {
                 for (u32 i = 0; i < n; i++) {
@@ -2955,7 +2956,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
         if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
         s_jobchains[i].run_count++;
         if (s_jobchains[i].run_count <= 3 && ps3_log_capped(&s_log_hot[6])) {   /* fix 130: chains are re-created all the time */
-            printf("[cellSpurs] %s(jc=0x%08X) run#%d entry=0x%08X\n",
+            DES_VLOGP("[cellSpurs] %s(jc=0x%08X) run#%d entry=0x%08X\n",
                    who, (u32)jc_ea, s_jobchains[i].run_count, s_jobchains[i].entry_ea);
             jc_dump_commands(who, s_jobchains[i].entry_ea, 16);
         }
@@ -2968,7 +2969,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
         }
         return CELL_OK;
     }
-    printf("[cellSpurs] %s(jc=0x%08X) -- UNKNOWN chain (no Create seen)\n", who, (u32)jc_ea);
+    DES_VLOGP("[cellSpurs] %s(jc=0x%08X) -- UNKNOWN chain (no Create seen)\n", who, (u32)jc_ea);
     return CELL_OK;
 }
 
@@ -2993,7 +2994,7 @@ s32 cellSpursRunJobChain(u64 jc_ea)
 s32 cellSpursShutdownJobChain(u64 jc_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] ShutdownJobChain(jc=0x%08X)\n", (u32)jc_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] ShutdownJobChain(jc=0x%08X)\n", (u32)jc_ea);
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
             s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
@@ -3008,7 +3009,7 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
 s32 cellSpursJoinJobChain(u64 jc_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] JoinJobChain(jc=0x%08X)\n", (u32)jc_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] JoinJobChain(jc=0x%08X)\n", (u32)jc_ea);
     /* Run/Kick walk the chain on a host thread, so Join has to wait for it.
      * Returning at once told the title its jobs were done while they were
      * still running. The Simpsons Arcade Game runs and joins a chain every
@@ -3033,7 +3034,7 @@ s32 cellSpursJoinJobChain(u64 jc_ea)
 s32 cellSpursJobChainGetError(u64 jc_ea, u64 cause_out_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] JobChainGetError(jc=0x%08X)\n", (u32)jc_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] JobChainGetError(jc=0x%08X)\n", (u32)jc_ea);
     if (cause_out_ea) vm_write32((u32)cause_out_ea, 0);
     return CELL_OK;
 }
@@ -3100,7 +3101,7 @@ s32 _cellSpursQueueInitialize(u64 spurs_ea, u64 taskset_ea, u64 queue_ea,
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))
-        printf("[cellSpurs] _QueueInitialize(taskset=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u)\n",
+        DES_VLOGP("[cellSpurs] _QueueInitialize(taskset=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u)\n",
                ts, q, (u32)buffer_ea, size, depth, direction);
     return CELL_OK;
 }
@@ -3108,7 +3109,7 @@ s32 _cellSpursQueueInitialize(u64 spurs_ea, u64 taskset_ea, u64 queue_ea,
 s32 cellSpursQueueClear(u64 queue_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] QueueClear(q=0x%08X)\n", (u32)queue_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] QueueClear(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
 
@@ -3137,7 +3138,7 @@ s32 cellSpursQueueSize(u64 queue_ea, u64 size_ea)
 
     static int _n = 0;
     if (_n < 8 || (n && _n < 64))
-        printf("[cellSpurs] QueueSize(q=0x%08X) -> %u (pop=%d push=%d mod=%d)\n", q, n, pop, push, mod);
+        DES_VLOGP("[cellSpurs] QueueSize(q=0x%08X) -> %u (pop=%d push=%d mod=%d)\n", q, n, pop, push, mod);
     _n++;
     return CELL_OK;
 }
@@ -3165,10 +3166,10 @@ s32 cellSpursQueuePushBody(u64 queue_ea, u64 data_ea, u32 isBlocking)
     static int _n = 0;
     if (!s_exp) {
         if (_n < 8)
-            printf("[cellSpurs] QueuePushBody(q=0x%08X data=0x%08X blocking=%u)\n",
+            DES_VLOGP("[cellSpurs] QueuePushBody(q=0x%08X data=0x%08X blocking=%u)\n",
                    (u32)queue_ea, (u32)data_ea, isBlocking);
         else if (_n == 8)
-            printf("[cellSpurs] QueuePushBody further logs suppressed\n");
+            DES_VLOGP("[cellSpurs] QueuePushBody further logs suppressed\n");
         _n++;
         return CELL_OK;
     }
@@ -3244,7 +3245,7 @@ s32 cellSpursQueuePushBody(u64 queue_ea, u64 data_ea, u32 isBlocking)
     }
 
     if (PS3_LOG_FIRST(_n, 16))
-        printf("[cellSpurs] QueuePush#%d q=0x%08X slot=%u (cur=%u->%u) buf=0x%08X+0x%X "
+        DES_VLOGP("[cellSpurs] QueuePush#%d q=0x%08X slot=%u (cur=%u->%u) buf=0x%08X+0x%X "
                "size=%u depth=%u waiters=%u woke=%d sync=%d/%d tail=%d->%d taskset=0x%08X\n",
                _n, q, slot, cur, nxt, buf, slot * sz, sz, dep, waiters, woke, sync, nsync, tail, ntail, tsp);
     return CELL_OK;
@@ -3257,7 +3258,7 @@ s32 cellSpursQueuePushBody(u64 queue_ea, u64 data_ea, u32 isBlocking)
 s32 cellSpursRequestIdleSpu(u64 spurs_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 4)) printf("[cellSpurs] RequestIdleSpu(spurs=0x%08X)\n", (u32)spurs_ea);
+    if (PS3_LOG_FIRST(_n, 4)) DES_VLOGP("[cellSpurs] RequestIdleSpu(spurs=0x%08X)\n", (u32)spurs_ea);
     return CELL_OK;
 }
 
@@ -3265,7 +3266,7 @@ s32 cellSpursGetInfo(u64 spurs_ea, u64 info_ea)
 {
     struct SpursInst* si = spurs_inst_find((u32)spurs_ea);
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 4)) printf("[cellSpurs] GetInfo(spurs=0x%08X info=0x%08X)\n", (u32)spurs_ea, (u32)info_ea);
+    if (PS3_LOG_FIRST(_n, 4)) DES_VLOGP("[cellSpurs] GetInfo(spurs=0x%08X info=0x%08X)\n", (u32)spurs_ea, (u32)info_ea);
     if (info_ea) {
         vm_write32((u32)info_ea, si ? si->nspus : 1);   /* nSpus */
         for (int o = 4; o < 0x28; o += 4) vm_write32((u32)info_ea + o, 0);
@@ -3277,7 +3278,7 @@ s32 cellSpursSetExceptionEventHandler(u64 spurs_ea, u64 handler_ea, u64 arg_ea)
 {
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 4))
-        printf("[cellSpurs] SetExceptionEventHandler(spurs=0x%08X handler=0x%08X)\n",
+        DES_VLOGP("[cellSpurs] SetExceptionEventHandler(spurs=0x%08X handler=0x%08X)\n",
                (u32)spurs_ea, (u32)handler_ea);
     return CELL_OK;
 }
@@ -3285,7 +3286,7 @@ s32 cellSpursSetExceptionEventHandler(u64 spurs_ea, u64 handler_ea, u64 arg_ea)
 s32 cellSpursGetWorkloadInfo(u64 spurs_ea, u32 wid, u64 info_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] GetWorkloadInfo(wid=%u info=0x%08X)\n", wid, (u32)info_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] GetWorkloadInfo(wid=%u info=0x%08X)\n", wid, (u32)info_ea);
 
     if (!spurs_ea || !info_ea)
         return CELL_SPURS_CORE_ERROR_NULL_POINTER;
@@ -3323,7 +3324,7 @@ s32 cellSpursGetWorkloadInfo(u64 spurs_ea, u32 wid, u64 info_ea)
 s32 cellSpursShutdownWorkload(u64 spurs_ea, u32 wid)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] ShutdownWorkload(wid=%u)\n", wid);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] ShutdownWorkload(wid=%u)\n", wid);
     return CELL_OK;
 }
 
@@ -3338,7 +3339,7 @@ s32 cellSpursWaitForWorkloadShutdown(u64 spurs_ea, u32 wid)
 static s32 cellSpursWaitForWorkloadShutdown_body(u64 spurs_ea, u32 wid)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] WaitForWorkloadShutdown(wid=%u)\n", wid);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] WaitForWorkloadShutdown(wid=%u)\n", wid);
     return CELL_OK;
 }
 
@@ -3430,7 +3431,7 @@ s32 cellSpursTaskGetReadOnlyAreaPattern(u64 pattern_ea, u64 elf_ea)
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))
-        printf("[cellSpurs] TaskGetReadOnlyAreaPattern(elf=0x%08X) -> %016llX %016llX\n",
+        DES_VLOGP("[cellSpurs] TaskGetReadOnlyAreaPattern(elf=0x%08X) -> %016llX %016llX\n",
                (u32)elf_ea, (unsigned long long)word[0], (unsigned long long)word[1]);
     return CELL_OK;
 }
@@ -3457,7 +3458,7 @@ s32 cellSpursTaskGetContextSaveAreaSize(u64 size_out_ea, u64 pattern_ea)
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))
-        printf("[cellSpurs] TaskGetContextSaveAreaSize(ls=%016llX %016llX, %u blocks) -> %u (0x%X)\n",
+        DES_VLOGP("[cellSpurs] TaskGetContextSaveAreaSize(ls=%016llX %016llX, %u blocks) -> %u (0x%X)\n",
                (unsigned long long)hi, (unsigned long long)lo, blocks, size, size);
     return CELL_OK;
 }
@@ -3482,7 +3483,7 @@ s32 cellSpursBarrierInitialize(u64 taskset_ea, u64 barrier_ea, u32 total)
     vm_write32((uint32_t)barrier_ea + 0x04, total);
     vm_write32((uint32_t)barrier_ea + 0x34, (uint32_t)taskset_ea);
 
-    printf("[cellSpurs] BarrierInitialize(taskset=0x%08X, barrier=0x%08X, total=%u)\n",
+    DES_VLOGP("[cellSpurs] BarrierInitialize(taskset=0x%08X, barrier=0x%08X, total=%u)\n",
            (u32)taskset_ea, (u32)barrier_ea, total);
     return CELL_OK;
 }
@@ -3538,7 +3539,7 @@ s32 cellSpursTasksetAttributeSetTasksetSize(CellSpursTasksetAttribute* attr, u32
 s32 cellSpursQueueAttachLv2EventQueue(u64 queue_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] QueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] QueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
 
@@ -3548,7 +3549,7 @@ s32 cellSpursQueueAttachLv2EventQueue(u64 queue_ea)
 s32 cellSpursQueueDetachLv2EventQueue(u64 queue_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] QueueDetachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] QueueDetachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
 
@@ -3610,7 +3611,7 @@ s32 _cellSpursLFQueueInitialize(u64 owner_ea, u64 queue_ea, u64 buffer_ea,
           memset(vm_base + (uint32_t)buffer_ea, 0, (size_t)size * depth);
           static int _m = 0;
           if (PS3_LOG_FIRST(_m, 8))
-              printf("[cellSpurs] _LFQueueInitialize(owner=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u) -> CellSyncLFQueue layout\n",
+              DES_VLOGP("[cellSpurs] _LFQueueInitialize(owner=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u) -> CellSyncLFQueue layout\n",
                      (u32)owner_ea, (u32)queue_ea, (u32)buffer_ea, size, depth, direction);
           return CELL_OK;
       } }
@@ -3637,7 +3638,7 @@ s32 _cellSpursLFQueueInitialize(u64 owner_ea, u64 queue_ea, u64 buffer_ea,
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))
-        printf("[cellSpurs] _LFQueueInitialize(owner=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u) -> BE line written\n",
+        DES_VLOGP("[cellSpurs] _LFQueueInitialize(owner=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u) -> BE line written\n",
                (u32)owner_ea, (u32)queue_ea, (u32)buffer_ea, size, depth, direction);
     return CELL_OK;
 }
@@ -3645,7 +3646,7 @@ s32 _cellSpursLFQueueInitialize(u64 owner_ea, u64 queue_ea, u64 buffer_ea,
 s32 cellSpursLFQueueAttachLv2EventQueue(u64 queue_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] LFQueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] LFQueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
 
@@ -3658,7 +3659,7 @@ s32 cellSpursLFQueueAttachLv2EventQueue(u64 queue_ea)
 s32 cellSpursLFQueueDetachLv2EventQueue(u64 queue_ea)
 {
     static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] LFQueueDetachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
+    if (PS3_LOG_FIRST(_n, 8)) DES_VLOGP("[cellSpurs] LFQueueDetachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
 
@@ -3857,6 +3858,6 @@ s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 buffer_ea, u32 isBlocking)
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))
-        printf("[cellSpurs] _LFQueuePushBody(q=0x%08X buf=0x%08X blocking=%u) -> slot %d\n", q, src, isBlocking, pos);
+        DES_VLOGP("[cellSpurs] _LFQueuePushBody(q=0x%08X buf=0x%08X blocking=%u) -> slot %d\n", q, src, isBlocking, pos);
     return CELL_OK;
 }

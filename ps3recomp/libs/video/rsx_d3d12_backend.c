@@ -1,4 +1,5 @@
 #include "rsx_fence_status.h"
+#include "des_verbose_log.h"   /* DES_VLOGP: draw_arrays trace, opt-in */
 /*
  * ps3recomp - D3D12 RSX Backend
  *
@@ -3793,7 +3794,28 @@ static unsigned vpfi_bucket(u32 h)
 {
     return (h ^ (h >> 12)) & 4095u;
 }
-static void vpfi_ensure(void)   /* caller holds s_vpfp_lock */
+/* Persistent FP code-hash memo entry (see vp_get_fp_pso). */
+#define FP_HM_N 1024u
+typedef struct { u32 off, size, hash; u8* code; } FpHashMemo;
+static void fp_hm_store(FpHashMemo* e, u32 off, const u8* src, u32 psz, u32 hash)
+{
+    if (psz == 0) { e->size = 0; return; }       /* no end word: not memoised */
+    if (e->size != psz || !e->code) {
+        u8* nc = (u8*)realloc(e->code, psz);
+        if (!nc) { e->size = 0; return; }
+        e->code = nc;
+    }
+    memcpy(e->code, src, psz);
+    e->off = off; e->size = psz; e->hash = hash;
+}
+
+/* LRU touch from a shared-lock reader: an interlocked store, so readers may run together. */
+static void vpfp_touch(int i)
+{
+    InterlockedExchange((volatile LONG*)&s_d3d.vp_fp[i].last, (LONG)(u32)s_d3d.frame_count);
+}
+
+static void vpfi_ensure(void)   /* caller holds s_vpfp_lock (exclusive) */
 {
     if (!s_vpfi_dirty && s_vpfi_n == s_d3d.vp_fp_n) return;
     for (int i = 0; i < s_d3d.vp_fp_n; i++) s_vpfi_bucket[i] = vpfi_bucket(s_d3d.vp_fp[i].ucode_hash);
@@ -3861,18 +3883,18 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                 want.tin[u].ctrl0 = dr->tex[u].ctrl0;
             }
         }
-        AcquireSRWLockExclusive(&s_vpfp_lock);
+        AcquireSRWLockShared(&s_vpfp_lock);   /* read-only: writers take the exclusive lock */
         want.mut = s_vpfp_mut;
         VPFPTopMemo* m = &s_vpfp_top;
         if (m->valid && m->mut == want.mut && m->idx >= 0 && m->idx < s_d3d.vp_fp_n &&
             memcmp(m, &want, offsetof(VPFPTopMemo, idx)) == 0 &&
             s_d3d.vp_fp[m->idx].pso == m->pso) {
-            s_d3d.vp_fp[m->idx].last = (u32)s_d3d.frame_count;   /* LRU touch */
+            vpfp_touch(m->idx);                               /* LRU touch */
             ID3D12PipelineState* hit = m->pso;
-            ReleaseSRWLockExclusive(&s_vpfp_lock);
+            ReleaseSRWLockShared(&s_vpfp_lock);
             return hit;
         }
-        ReleaseSRWLockExclusive(&s_vpfp_lock);
+        ReleaseSRWLockShared(&s_vpfp_lock);
     }
     ID3D12PipelineState* r = vp_get_fp_pso_slow(vs_idx, fp_addr, blend, nrt, rtfmt, ctrl, cmask,
                                                 cull, cube_mask, zs, force, dr);
@@ -4000,26 +4022,26 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
             const u8* up = vm_base + off;
             for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
         } else {
-            /* Per-frame memo of the code hash, keyed by the program's guest
-             * offset. The hash covers instruction words only, and a program's
-             * code does not change between two draws of one frame, so the
-             * FNV walk runs once per program per frame instead of per
-             * draw. Direct-mapped, 4096 entries (was 512: ~180 live programs
-             * collided and re-hashed ~100 KB per frame). FP_HASHMEMO=0 restores
-             * the per-draw hash. */
-            static struct { u32 off, stamp, hash; } hm[4096];
+            /* Persistent memo of the code hash, direct-mapped by guest offset (1024 entries,
+             * each with a private copy of the program's bytes). An entry is reused only while
+             * the guest bytes it hashed are byte-for-byte the same (memcmp against the copy), so
+             * a program rewritten in place (ring uploads) is never matched to its old hash. The
+             * span is the same one rsx_fp_program_size walks: equal bytes give an equal span.
+             * On a miss the hash and the span come from one walk (rsx_fp_code_hash_sized).
+             * FP_HASHMEMO=0 restores the per-draw hash. */
+            static FpHashMemo fhm[FP_HM_N];
             static int hm_on = -1;
             if (hm_on < 0) { const char* e = getenv("FP_HASHMEMO"); hm_on = (e && e[0] == '0') ? 0 : 1; }
-            const u32 stamp = (u32)s_d3d.frame_count + 1u;
-            const u32 hs = ((off >> 4) ^ (off >> 16)) & 4095u;
-            if (hm_on && hm[hs].stamp == stamp && hm[hs].off == off) {
-                uhash = hm[hs].hash;
+            const u32 hs = ((off >> 4) ^ (off >> 16)) & (FP_HM_N - 1u);
+            FpHashMemo* me = &fhm[hs];
+            if (hm_on && me->code && me->off == off && me->size &&
+                memcmp(vm_base + off, me->code, me->size) == 0) {
+                uhash = me->hash;
             } else {
-                u32 usz = rsx_fp_program_size(vm_base + off, D3D12_FP_MAX_BYTES);
-                if (usz == 0) usz = 64;
-                s_perf_pso_hashbytes += (int)usz;
-                uhash = rsx_fp_code_hash(vm_base + off, D3D12_FP_MAX_BYTES);
-                if (hm_on) { hm[hs].off = off; hm[hs].stamp = stamp; hm[hs].hash = uhash; }
+                u32 psz = 0;
+                uhash = rsx_fp_code_hash_sized(vm_base + off, D3D12_FP_MAX_BYTES, &psz);
+                s_perf_pso_hashbytes += (int)(psz ? psz : 64u);   /* bytes actually hashed */
+                if (hm_on) fp_hm_store(me, off, vm_base + off, psz, uhash);
             }
         }
     }
@@ -4041,25 +4063,47 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
     want.cube_mask = cube_mask; want.zs = zs; want.gamma = gamma_key;
     want.alpha = alpha_key; want.po = po_key; memcpy(want.shp, shp, sizeof(shp));
     want.force = (u8)force;
-    AcquireSRWLockExclusive(&s_vpfp_lock);
+    /* Read-only probe under the shared lock: the last-hit memo, then the bucket chain while the
+     * index is current. A stale index, or a miss, goes to the exclusive section below. */
+    AcquireSRWLockShared(&s_vpfp_lock);
     if (s_vpfp_last_idx >= 0 && s_vpfp_last_idx < s_d3d.vp_fp_n &&
         s_vpfp_last_mut == s_vpfp_mut && vpfp_key_eq(&s_vpfp_last_key, &want)) {
         /* Same key, same entry set: the probe below would return this entry. */
-        s_d3d.vp_fp[s_vpfp_last_idx].last = (u32)s_d3d.frame_count;   /* LRU touch */
+        vpfp_touch(s_vpfp_last_idx);
         hit_pso = s_d3d.vp_fp[s_vpfp_last_idx].pso; hit = 1;
-    } else {
-        vpfi_ensure();
+    } else if (!s_vpfi_dirty && s_vpfi_n == s_d3d.vp_fp_n) {
         for (vpidx_link _c = s_vpfi_head[vpfi_bucket(uhash)]; _c; _c = s_vpfi_next[_c - 1]) {
             const int i = (int)_c - 1;
             if (s_d3d.vp_fp[i].ucode_hash != uhash || !vpfp_key_eq(&s_d3d.vp_fp[i], &want))
                 continue;
-            s_d3d.vp_fp[i].last = (u32)s_d3d.frame_count;   /* LRU touch */
+            vpfp_touch(i);
             hit_pso = s_d3d.vp_fp[i].pso; hit = 1;
-            s_vpfp_last_idx = i; s_vpfp_last_mut = s_vpfp_mut; s_vpfp_last_key = want;
             break;
         }
     }
-    ReleaseSRWLockExclusive(&s_vpfp_lock);
+    ReleaseSRWLockShared(&s_vpfp_lock);
+    if (!hit) {
+        /* Miss, or a stale index: the index rebuild and the last-hit memo write need the
+         * exclusive lock. */
+        AcquireSRWLockExclusive(&s_vpfp_lock);
+        if (s_vpfp_last_idx >= 0 && s_vpfp_last_idx < s_d3d.vp_fp_n &&
+            s_vpfp_last_mut == s_vpfp_mut && vpfp_key_eq(&s_vpfp_last_key, &want)) {
+            vpfp_touch(s_vpfp_last_idx);
+            hit_pso = s_d3d.vp_fp[s_vpfp_last_idx].pso; hit = 1;
+        } else {
+            vpfi_ensure();
+            for (vpidx_link _c = s_vpfi_head[vpfi_bucket(uhash)]; _c; _c = s_vpfi_next[_c - 1]) {
+                const int i = (int)_c - 1;
+                if (s_d3d.vp_fp[i].ucode_hash != uhash || !vpfp_key_eq(&s_d3d.vp_fp[i], &want))
+                    continue;
+                vpfp_touch(i);
+                hit_pso = s_d3d.vp_fp[i].pso; hit = 1;
+                s_vpfp_last_idx = i; s_vpfp_last_mut = s_vpfp_mut; s_vpfp_last_key = want;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&s_vpfp_lock);
+    }
     if (hit) return hit_pso;
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
@@ -12128,7 +12172,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
      * without flooding. */
     static u64 s_total = 0;
     if (s_total < 20 || (s_total % 1000) == 0) {
-        printf("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
+        DES_VLOGP("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
                (unsigned long long)s_total, primitive, first, count);
     }
     s_total++;

@@ -1,4 +1,5 @@
 #include "../../include/ps3emu/boot_log.h"
+#include "des_verbose_log.h"   /* DES_VLOG: per-event logs, opt-in */
 /*
  * ps3recomp - SPU channel + indirect-branch runtime glue
  *
@@ -1011,7 +1012,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
       if (down) {
           static int _n = 0;
           if (PS3_LOG_FIRST(_n, 16))
-              fprintf(stderr, "[spu] task of shut-down taskset 0x%08X stopped (img=%d pc=0x%05X)\n",
+              DES_VLOG( "[spu] task of shut-down taskset 0x%08X stopped (img=%d pc=0x%05X)\n",
                       g_spu_cur_taskset, ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK);
           ctx->status = SPU_STATUS_STOPPED_BY_STOP;
           spu_halt(ctx);
@@ -1726,7 +1727,7 @@ static void spu_idle_backoff(void)
         const char* a = getenv("SPU_IDLE_SLEEP_AFTER");
         if (a && atoi(a) > 0) s_after = atoi(a);
         s_us = (e && atoi(e) > 0) ? atoi(e) : 0;
-        if (s_us) fprintf(stderr, "[spu] idle backoff: sleep %d us after %d empty polls\n", s_us, s_after);
+        if (s_us) DES_VLOG( "[spu] idle backoff: sleep %d us after %d empty polls\n", s_us, s_after);
     }
     if (!s_us) return;
     static SPU_TLS uint64_t t_last;
@@ -1753,7 +1754,7 @@ static void spu_idle_backoff(void)
         if (s_delay) s_delay(FALSE, &due); else Sleep(0);
 #endif
         if ((InterlockedIncrement64(&g_idle_sleeps) & 0xFFFFF) == 0)
-            fprintf(stderr, "[spu] idle backoff: %lld sleeps\n", (long long)g_idle_sleeps);
+            DES_VLOG( "[spu] idle backoff: %lld sleeps\n", (long long)g_idle_sleeps);
         t_idle_slept++;
     }
     t_last = __rdtsc();   /* after the sleep: the sleep itself is not a work gap */
@@ -3159,7 +3160,7 @@ static void spu_ef_deliver_owed(spu_context* ctx, uint32_t wobj)
         m[0x30 + 2*s + 1] = (uint8_t)bits;
     }
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
-        fprintf(stderr, "[spu] delivered owed bits=0x%04X to object 0x%08X \n",
+        DES_VLOG( "[spu] delivered owed bits=0x%04X to object 0x%08X \n",
                 (unsigned)bits, wobj); }
 }
 
@@ -3172,7 +3173,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
     static int s_si = -2;
     if (s_si == -2) { const char* e = getenv("SPU_SYSCALL_IMG"); s_si = e ? atoi(e) : -1; }
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 24) || ctx->image_id == s_si)
-        fprintf(stderr, "[spu] SPURS taskset syscall num=%u (raw=0x%X args=0x%08X) image=%d link/r0=0x%05X wobj@2FDC=0x%02X%02X%02X%02X\n",
+        DES_VLOG( "[spu] SPURS taskset syscall num=%u (raw=0x%X args=0x%08X) image=%d link/r0=0x%05X wobj@2FDC=0x%02X%02X%02X%02X\n",
                 num, raw, ctx->gpr[4]._u32[0], ctx->image_id, ctx->gpr[0]._u32[0] & SPU_LS_MASK,
                 ctx->ls[0x2FDC], ctx->ls[0x2FDD], ctx->ls[0x2FDE], ctx->ls[0x2FDF]); }
     /* The task-API argument is passed in LOCAL STORE at 0x2FD0, not in r4: the
@@ -3182,7 +3183,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
     { static int s_sa = -1; if (s_sa < 0) s_sa = getenv("YDKJ_SYSCALL_ARG") ? 1 : 0;
       if (s_sa) { static int _n = 0; if (PS3_LOG_FIRST(_n, 40)) {
         const uint8_t* a = &ctx->ls[0x2FD0];
-        fprintf(stderr, "[spu] syscall num=%u LS[0x2FD0]=%02X%02X%02X%02X %02X%02X%02X%02X"
+        DES_VLOG( "[spu] syscall num=%u LS[0x2FD0]=%02X%02X%02X%02X %02X%02X%02X%02X"
                         " %02X%02X%02X%02X %02X%02X%02X%02X img=%d\n",
                 num, a[0],a[1],a[2],a[3], a[4],a[5],a[6],a[7],
                 a[8],a[9],a[10],a[11], a[12],a[13],a[14],a[15], ctx->image_id);
@@ -3204,7 +3205,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
     if (num == 0 && ctx->image_id == 22 && !getenv("YDKJ_CRI_EXIT_HALT")) {
         if (s_exit_seen++ == 0) { ctx->gpr[3]._u32[0] = 0; return; }   /* bootstrap */
         { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
-            fprintf(stderr, "[spu] cri task EXIT #%d -- halting (was spinning)\n",
+            DES_VLOG( "[spu] cri task EXIT #%d -- halting (was spinning)\n",
                     s_exit_seen); }
         ctx->status = SPU_STATUS_STOPPED_BY_STOP;
         spu_halt(ctx);
@@ -3263,7 +3264,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
                   spurs_ef_set_from_spu(wobj + 0x100u, 1);
                   static int _n = 0;
                   if (PS3_LOG_FIRST(_n, 8))
-                      fprintf(stderr, "[spu] SPU-REPLY: set flag 0x%08X for object "
+                      DES_VLOG( "[spu] SPU-REPLY: set flag 0x%08X for object "
                                       "0x%08X (cycle complete)\n", wobj + 0x100u, wobj);
               }
           } }
@@ -3310,7 +3311,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
         if (g_spu_tasksets_down && g_spu_cur_taskset && spu_taskset_is_down(g_spu_cur_taskset)) {
             static int _n = 0;
             if (PS3_LOG_FIRST(_n, 16))
-                fprintf(stderr, "[spu] task of shut-down taskset 0x%08X stopped at syscall %u (img=%d)\n",
+                DES_VLOG( "[spu] task of shut-down taskset 0x%08X stopped at syscall %u (img=%d)\n",
                         g_spu_cur_taskset, num, ctx->image_id);
             ctx->status = SPU_STATUS_STOPPED_BY_STOP;
             spu_halt(ctx);
@@ -3761,7 +3762,7 @@ void spu_indirect_branch(spu_context* ctx)
                 ctx->stop_code = w & 0x3FFFu;
                 static int _n = 0;
                 if (PS3_LOG_FIRST(_n, 8))
-                    fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
+                    DES_VLOG( "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
                             ctx->image_id, ctx->stop_code, p0);
                 spu_halt(ctx);
                 return;
@@ -3775,7 +3776,7 @@ void spu_indirect_branch(spu_context* ctx)
         for (int i = 0; i < n_seen; i++) if (seen[i] == ctx->pc) { known = 1; break; }
         if (!known && n_seen < 16) {
             seen[n_seen++] = ctx->pc;
-            fprintf(stderr, "[spu] img=%d branched into unlifted LS 0x%05X "
+            DES_VLOG( "[spu] img=%d branched into unlifted LS 0x%05X "
                     "(lr=0x%05X) -- ending the job\n",
                     ctx->image_id, ctx->pc, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
             { fprintf(stderr, "      last dispatched PCs (oldest first):");
@@ -3814,7 +3815,7 @@ void spu_indirect_branch(spu_context* ctx)
           if (s_iu && w0) {
               static int _n = 0;
               if (PS3_LOG_FIRST(_n, 8))
-                  fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
+                  DES_VLOG( "[spu] img=%d interpreting unlifted LS 0x%05X "
                           "(runtime-loaded code)\n", ctx->image_id, p);
               spu_interp_run(ctx, p);
               return;

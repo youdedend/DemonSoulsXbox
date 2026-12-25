@@ -6,6 +6,7 @@
  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
  * place -- later milestones only replace the bodies. */
 #include "spu_context.h"
+#include "des_verbose_log.h"   /* DES_VLOG: per-event logs, opt-in */
 #include "spu_lockstep.h"
 #include <setjmp.h>
 /* setjmp/longjmp also save and restore the signal mask on POSIX: one
@@ -132,7 +133,7 @@ void spu_direct_init(void)
 #ifndef SPU_DIRECT_TAILCALLS
     on = 0; why = "no musttail in this compiler";
 #endif
-    if (!on) fprintf(stderr, "[spu] direct tail calls off (%s)\n", why);
+    if (!on) DES_VLOG( "[spu] direct tail calls off (%s)\n", why);
     g_spu_direct = on;
 }
 
@@ -612,7 +613,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             if (!fn) fn = spu_lookup(pc, ctx->image_id);
             if (fn) {
                 { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
-                    fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
+                    DES_VLOG( "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
                             (unsigned)(return_pc & SPU_LS_MASK), pc, ctx->image_id, ctx->host_depth,
                             (int)ctx->resident_ovl); }
                 *tramp = spu_indirect_branch;

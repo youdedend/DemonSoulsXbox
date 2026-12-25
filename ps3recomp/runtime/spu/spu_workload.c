@@ -1,4 +1,5 @@
 #include "../../include/ps3emu/boot_log.h"
+#include "des_verbose_log.h"   /* DES_VLOG: per-event logs, opt-in */
 /* spu_workload.c — SPU workload / task dispatch registry (see spu_workload.h).
  *
  * Maps a registered SPU image (by FNV-1a-64 content fingerprint) to its
@@ -327,7 +328,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
     for (unsigned i = 0; i < s_registry_count; i++)
         if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
     if (!fn) {
-        fprintf(stderr,
+        DES_VLOG(
             "[spu_workload] dispatch MISS fp=0x%016llX size=%u "
             "(no lifted SPU binary registered for this image)\n",
             (unsigned long long)fp, image_size);
@@ -348,7 +349,7 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
         return 0;
     }
 
-    fprintf(stderr,
+    DES_VLOG(
         "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
         (unsigned long long)fp, entry, args_ea, image_id);
 
@@ -1274,8 +1275,8 @@ static void spu_async_run_inner(spu_async_job* j)
                   snprintf(path, sizeof path, "%s_img%d.bin", pfx, j->image_id);
                   FILE* f = fopen(path, "wb");
                   if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
-                      fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); } } }
-            if (ps3_log_hot(&s_log_hot[2])) fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
+                      DES_VLOG( "[spu_workload] wrote local store -> %s\n", path); } } }
+            if (ps3_log_hot(&s_log_hot[2])) DES_VLOG( "[spu_workload] async image=%d RETURNED rc=%d "
                     "(job ran to completion, did not loop) taskset=0x%08X task=%u\n",
                     j->image_id, rc, j->taskset_ea, j->taskid);
             spu_serial_release();
@@ -1930,7 +1931,7 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
     spu_signalled_update(taskset_ea, taskId, 1);
     spu_taskset_wake_written(NULL);
     if (ps3_log_verbose()) { static SPU_THREAD_LOCAL int _n = 0; if (PS3_LOG_FIRST(_n, 24))
-        fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
+        DES_VLOG( "[spu_workload] signal task %u (taskset 0x%08X)\n",
                 taskId, taskset_ea); fflush(stderr); }
     /* SPU_SIG_STATS=1: signals per second per (taskset, task, caller). */
     { static SPU_THREAD_LOCAL int s_on = -1; if (s_on < 0) s_on = getenv("SPU_SIG_STATS") ? 1 : 0;
@@ -1994,7 +1995,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     if (verbose) { extern unsigned long long ps3_ms_now(void);
       unsigned long long _now = ps3_ms_now();
       static SPU_THREAD_LOCAL unsigned _n = 0; if (_n++ < 16 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined. First-200-per-thread spammed the write-through log during loads. */
-        fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums t%lu\n",
+        DES_VLOG( "[spu_workload] WAIT_SIGNAL#%u enter task=%u taskset=0x%08X ran=%llums t%lu\n",
                 _n, taskId, taskset_ea,
                 s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull,
 #ifdef _WIN32
@@ -2066,7 +2067,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
             static SPU_THREAD_LOCAL int shown;
             ++secs;
             if (PS3_LOG_FIRST(shown, 16))
-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping %us in WAIT_SIGNAL\n",
+                DES_VLOG( "[spu_workload] task %u (taskset 0x%08X) sleeping %us in WAIT_SIGNAL\n",
                         taskId, taskset_ea, secs);
             if (drain && secs >= drain) { drained = 1; break; }
         }
@@ -2076,7 +2077,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     spu_coh_watch_remove(&watch);
     spu_lockline_unlock();
     if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
-        fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
+        DES_VLOG( "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
     spu_serial_acquire();       /* resume: re-take the serial lock */
     if (verbose) { extern unsigned long long ps3_ms_now(void);
@@ -2129,10 +2130,10 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                            _dir, (unsigned long long)fp, image_size);
                   FILE* _f = fopen(_path, "wb");
                   if (_f) { fwrite(image, 1, image_size, _f); fclose(_f);
-                      fprintf(stderr, "[spu_workload] wrote %s\n", _path); }
+                      DES_VLOG( "[spu_workload] wrote %s\n", _path); }
               }
           } }
-        fprintf(stderr, "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
+        DES_VLOG( "[spu_workload] async dispatch MISS fp=0x%016llX size=%u\n",
                 (unsigned long long)fp, image_size);
         spu_workload_report_miss("async task", fp, image_size, args_ea);
         return 0;
@@ -2178,7 +2179,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
         if ((j->r3[0] >> 16) == 0x40) j->have_r3 = 1;   /* valid marker */
     }
 
-    if (ps3_log_hot(&s_log_hot[4])) fprintf(stderr,
+    if (ps3_log_hot(&s_log_hot[4])) DES_VLOG(
         "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
         (unsigned long long)fp, args_ea, image_id);
     if (args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
@@ -2217,7 +2218,7 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     static unsigned long long s_pool_hit = 0, s_pool_miss = 0;
     { static unsigned long long s_ad = 0;
       if ((++s_ad % 500) == 0)
-          fprintf(stderr, "[spu] async dispatches=%llu pool_hit=%llu pool_miss=%llu\n",
+          DES_VLOG( "[spu] async dispatches=%llu pool_hit=%llu pool_miss=%llu\n",
                   s_ad, s_pool_hit, s_pool_miss); }
 #ifdef _WIN32
     /* 256MB RESERVE (not commit): the Bink SPU decoder's per-macroblock brsl
