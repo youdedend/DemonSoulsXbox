@@ -126,6 +126,7 @@
 #define M_FRONT_FACE            0x1834
 #define M_CULL_FACE_ENABLE      0x183C
 #define M_VTX_CACHE_INVALIDATE  0x1714
+#define M_VTX_CACHE_INVALIDATE_FILE 0x1710   /* NV4097_INVALIDATE_VERTEX_CACHE_FILE */
 #define M_NV4097_NOP            0x0100
 #define M_VP_ATTRIB_EN          0x1FF0
 #define M_VP_RESULT_EN          0x1FF4
@@ -137,6 +138,10 @@ static u32 dma_to_location(u32 handle)
 {
     return handle == DMA_HANDLE_MAIN ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
 }
+
+/* Round 38 VC_SKIPHASH: bumped by each guest vertex-cache invalidate (0x1710, 0x1714). The D3D12 backend
+ * folds it into its sync epoch at its next vertex-cache lookup. */
+volatile u32 g_rsx_vtx_invalidate_seq = 0;
 
 static void mark_class(rsx_dispatch* rsx, u32 method, u32 count, u8 klass)
 {
@@ -228,6 +233,7 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
      * each time). Classifying them EXEC removes them from the TODO count
      * without pretending they do anything. */
     mark_class(rsx, M_VTX_CACHE_INVALIDATE, 1, RSX_DSP_CLASS_EXEC);
+    mark_class(rsx, M_VTX_CACHE_INVALIDATE_FILE, 1, RSX_DSP_CLASS_EXEC);
     mark_class(rsx, M_NV4097_NOP,           1, RSX_DSP_CLASS_EXEC);
 }
 
@@ -333,6 +339,8 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     }
     rsx->seen[idx]++;
     rsx->regs[idx] = arg;
+    if (method == M_VTX_CACHE_INVALIDATE || method == M_VTX_CACHE_INVALIDATE_FILE)
+        g_rsx_vtx_invalidate_seq++;   /* Round 38: VC_SKIPHASH epoch (backend) */
     if ((method >= 0x1500 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) ||
         (method >= 0x0A80 && method < 0x0B00))
         vtx_const_fold(rsx, method, arg);
@@ -490,6 +498,7 @@ static inline u32 dsp_be32(const u32* p)
 static inline u32 dsp_kind(u32 m)   /* 0 store only, 1 constant window, 2 program window, 3 anything else */
 {
     if (m >= 0x2000u) return (m == M_GCM_FLIP_HEAD_0 || m == M_GCM_FLIP_HEAD_1 || m == M_GCM_DRIVER_FLIP) ? 3u : 0u;
+    if (m == M_VTX_CACHE_INVALIDATE || m == M_VTX_CACHE_INVALIDATE_FILE) return 3u;   /* Round 38: epoch bump */
     if ((m >= 0x1500u && m < 0x1A00u) || (m >= 0x1E40u && m < 0x1E80u) || (m >= 0x0A80u && m < 0x0B00u) ||
         m == 0x1C0Cu || m == M_CLEAR_BUFFERS)   /* immediate-mode folds and vertices, BEGIN_END, batches, */
         return 3u;                              /* INLINE_ARRAY (all inside 0x1500..0x19FF), CLEAR       */

@@ -63,6 +63,7 @@ typedef struct sys_mutex_info {
     uint64_t owner_tid;   /* thread_id of current owner (for recursive/error checking) */
     int      lock_count;  /* recursive lock count */
     volatile int waiters; /* threads blocked acquiring it (sys_mutex_lock, cond re-lock) */
+    volatile uint32_t wake_gen; /* Round 38: moved and woken by an unlock while waiters > 0 (Win timed lock) */
 
 #ifdef _WIN32
     CRITICAL_SECTION cs;
@@ -72,6 +73,9 @@ typedef struct sys_mutex_info {
 #endif
 
 } sys_mutex_info;
+
+/* Round 38: call after leaving m->cs. Wakes the timed waiters parked on m->wake_gen (Win). No-op elsewhere. */
+void sys_mutex_wake_waiters(sys_mutex_info* m);
 
 extern sys_mutex_info g_sys_mutexes[SYS_MUTEX_MAX];
 

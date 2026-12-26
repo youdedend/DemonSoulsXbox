@@ -292,13 +292,17 @@ static int64_t sys_mutex_lock_body(ppu_context* ctx)
          * Safe to poll: TryEnterCriticalSection's success IS the atomic
          * acquire, so there's no separate signal to miss between polls. */
         int64_t deadline = lv2_usec_deadline(timeout_us);
-        while (!TryEnterCriticalSection(&m->cs)) {
+        for (;;) {
+            /* Round 38: read the generation BEFORE the try. An unlock after this read moves it, so the wait
+             * below returns at once and the wakeup is not lost. 1 ms is the fallback timeout (never Sleep). */
+            uint32_t gen = __atomic_load_n(&m->wake_gen, __ATOMIC_SEQ_CST);
+            if (TryEnterCriticalSection(&m->cs)) break;
             if (lv2_deadline_passed(deadline)) {
                 __atomic_sub_fetch(&m->waiters, 1, __ATOMIC_SEQ_CST);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
             if (timeout_us < 1000) SwitchToThread();
-            else                   Sleep(1);
+            else                   WaitOnAddress((volatile void*)&m->wake_gen, (PVOID)&gen, sizeof gen, 1);
         }
     }
 #else
@@ -447,11 +451,27 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
 
 #ifdef _WIN32
     LeaveCriticalSection(&m->cs);
+    sys_mutex_wake_waiters(m);
 #else
     pthread_mutex_unlock(&m->mtx);
 #endif
 
     return CELL_OK;
+}
+
+/* Round 38: the wakeup for a timed lock parked in WaitOnAddress. A waiter has already counted itself in
+ * waiters before it reads wake_gen, so an unlock that sees waiters == 0 is ordered before the waiter's try,
+ * and that try succeeds. */
+void sys_mutex_wake_waiters(sys_mutex_info* m)
+{
+#ifdef _WIN32
+    if (__atomic_load_n(&m->waiters, __ATOMIC_SEQ_CST)) {
+        __atomic_add_fetch(&m->wake_gen, 1, __ATOMIC_SEQ_CST);
+        WakeByAddressAll((PVOID)&m->wake_gen);
+    }
+#else
+    (void)m;
+#endif
 }
 
 /* ---------------------------------------------------------------------------

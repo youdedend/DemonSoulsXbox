@@ -12,6 +12,7 @@
 #include "ps3emu/ppu_wait_prof.h"
 #include "rsx_draw_engine.h"
 #include "cellGcmSys.h"
+#include "rsx_gcm_acts.h"   /* Round 38: gcm_3d_acts as a 2048-bit table */
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
@@ -2534,6 +2535,13 @@ static inline int gcm_3d_acts(u32 m)
 {
     return gcm_legacy_method_has_effect(m) || m == 0x0050u || m == 0x01A8u || m == 0x1800u;
 }
+/* Round 38: gcm_3d_acts through the table (rsx_gcm_acts.h, checked for all 2048 methods by test_vc_policy).
+ * The function answers for anything the table does not cover. */
+static inline int gcm_3d_acts_fast(u32 m)
+{
+    const int t = rsx_gcm_acts_lookup(m);
+    return t >= 0 ? t : gcm_3d_acts(m);
+}
 
 /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
  * plus the methods whose answer the walker writes itself. */
@@ -3220,8 +3228,8 @@ static void gcm_rsx_process_fifo_unlocked_body(void)
                     const u32 sb = subch << 13;
                     for (u32 i = 0; i < count; ) {
                         u32 j = i;
-                        if (type == 0) { while (j < count && !gcm_3d_acts(method + j * 4)) j++; }
-                        else if (!gcm_3d_acts(method)) j = count;
+                        if (type == 0) { while (j < count && !gcm_3d_acts_fast(method + j * 4)) j++; }
+                        else if (!gcm_3d_acts_fast(method)) j = count;
                         if (j > i) {
                             g_gcm_live_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
                             i = j;
@@ -3255,8 +3263,8 @@ static void gcm_rsx_process_fifo_unlocked_body(void)
                     const u32 sb = subch << 13;
                     for (u32 i = 0; i < count; ) {
                         u32 j = i;
-                        if (type == 0) { while (j < count && !gcm_3d_acts(method + j * 4)) j++; }
-                        else if (!gcm_3d_acts(method)) j = count;
+                        if (type == 0) { while (j < count && !gcm_3d_acts_fast(method + j * 4)) j++; }
+                        else if (!gcm_3d_acts_fast(method)) j = count;
                         if (j > i) {
                             rsx_draw_engine_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
                             i = j;

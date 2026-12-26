@@ -1065,6 +1065,49 @@ else:
         pass
 
 print()
+print("== VCACHE admission + sync epoch, and the gcm_3d_acts table (Round 38) ==")
+# The 2048-bit table in rsx_gcm_acts.h must equal gcm_3d_acts() in cellGcmSys.c: the switch cases of
+# gcm_legacy_method_has_effect plus the three extras. Checked here against the source, not a copy.
+_acts_src = open(os.path.join(ROOT, "ps3recomp", "libs", "video", "cellGcmSys.c"), encoding="utf-8", errors="replace").read()
+_acts_hdr = open(os.path.join(ROOT, "ps3recomp", "libs", "video", "rsx_gcm_acts.h"), encoding="utf-8").read()
+_acts_body = re.search(r"static int gcm_legacy_method_has_effect\(u32 m\)\s*\{(.*?)\n\}", _acts_src, re.S)
+_acts_ok = False
+if _acts_body:
+    _acts_methods = {int(x, 16) for x in re.findall(r"case\s+0x([0-9A-Fa-f]+)u?\s*:", _acts_body.group(1))}
+    _acts_methods |= {0x0050, 0x01A8, 0x1800}
+    _acts_words = [0] * 32
+    for _m in _acts_methods:
+        _w = _m >> 2
+        _acts_words[_w >> 6] |= 1 << (_w & 63)
+    _tab = re.search(r"rsx_gcm_acts_tab\[32\]\s*=\s*\{(.*?)\};", _acts_hdr, re.S)
+    _got = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{16})ULL", _tab.group(1))] if _tab else []
+    _acts_ok = (_got == _acts_words)
+check(_acts_ok, "rsx_gcm_acts.h table equals gcm_3d_acts() as cellGcmSys.c defines it (cases + extras)")
+_vp_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _vp_cc is None:
+    print("  skip no host C compiler; VCACHE policy test not run")
+else:
+    _vp_dir = os.path.join(ROOT, "ps3recomp", "tests", "vp_index")
+    _vp_exe = os.path.join(_vp_dir, ".vc_policy_test_bin")
+    _vb = subprocess.run([_vp_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g", "-O1",
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        os.path.join(_vp_dir, "test_vc_policy.c"), "-o", _vp_exe, "-lm"], capture_output=True, text=True)
+    if _vb.returncode != 0:
+        check(False, "VCACHE policy test did not compile: " + _vb.stderr.strip()[:500])
+    else:
+        _vr = subprocess.run([_vp_exe], capture_output=True, text=True, timeout=300)
+        for _ln in _vr.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_vr.returncode == 0,
+              "VCACHE_ADMIT2 (second sighting admits, ring eviction, one-shot flood rejected), "
+              "VC_SKIPHASH epoch (skip within an epoch, moved by flip and invalidate), "
+              "gcm_3d_acts table exact for all 2048 aligned methods")
+    try:
+        os.remove(_vp_exe)
+    except OSError:
+        pass
+print()
 print("== VP vertex strides (4/8/16 slots) and VCACHE byte hash: host gates ==")
 _vtx_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 _vtx_inc = os.path.join(ROOT, "ps3recomp", "libs", "video")

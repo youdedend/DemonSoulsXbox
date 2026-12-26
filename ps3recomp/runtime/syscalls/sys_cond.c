@@ -29,7 +29,7 @@ static void cond_lock(sys_cond_info* c) { EnterCriticalSection(&c->signal_lock);
 static void cond_unlock(sys_cond_info* c) { LeaveCriticalSection(&c->signal_lock); }
 static void cond_wake(sys_cond_info* c) { WakeAllConditionVariable(&c->cv); }
 static void guest_lock(sys_mutex_info* m) { EnterCriticalSection(&m->cs); }
-static void guest_unlock(sys_mutex_info* m) { LeaveCriticalSection(&m->cs); }
+static void guest_unlock(sys_mutex_info* m) { LeaveCriticalSection(&m->cs); sys_mutex_wake_waiters(m); }   /* Round 38 */
 #else
 static pthread_mutex_t s_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static void table_lock(void) { pthread_mutex_lock(&s_table_lock); }

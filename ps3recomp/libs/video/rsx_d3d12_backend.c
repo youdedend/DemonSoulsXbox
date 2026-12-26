@@ -31,6 +31,7 @@
 #include "rsx_samp_table.h"   /* Round 29B: batched 16-sampler tables (slot bookkeeping) */
 #include "rsx_vtx_stride.h"    /* Round 30: compact VP vertex strides */
 #include "rsx_vc_hash.h"
+#include "rsx_vc_policy.h"   /* Round 38: VCACHE_ADMIT2 sighting ring, VC_SKIPHASH epoch */
 #include "rsx_raw_strip.h"   /* Round 32: raw-byte strip key, span contiguity */      /* Round 30: VCACHE byte hash */        /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR: shaders, parsers, plan */
 #include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
@@ -781,6 +782,34 @@ static int vcache_enabled(void)
     return on;
 }
 static u32 s_vc_frame = 0;
+/* Round 38 VC_SKIPHASH: the sync epoch. Advances on every frame flip and when the guest invalidates the
+ * vertex cache (g_rsx_vtx_invalidate_seq, rsx_dispatch.c, moves). An entry whose content hash passed in
+ * the current epoch is not hashed again in that epoch. Starts at 1: a zeroed entry is never verified. */
+static u32 s_vc_sync_epoch = 1;
+static u32 s_vc_inval_seen = 0;
+extern volatile u32 g_rsx_vtx_invalidate_seq;
+static rsx_vc_sight_ring* s_vc_sight;   /* VCACHE_ADMIT2 ring, calloc'd on the first new-key store */
+static u64 s_dvc_rej_sight = 0;         /* first sightings rejected by VCACHE_ADMIT2 (window) */
+/* DES_VCACHE_ADMIT2 (default 1; =0 stores every miss, as before). DES_VCACHE_SKIPHASH likewise. */
+static int vc_admit2_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DES_VCACHE_ADMIT2"); v = !(e && e[0] == '0'); }
+    return v;
+}
+static int vc_skiphash_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DES_VCACHE_SKIPHASH"); v = !(e && e[0] == '0'); }
+    return v;
+}
+/* Round 38 RSX_BARRIER_BATCH (DES_BARRIER_BATCH, default 1; =0 submits each transition alone, as before). */
+static int barrier_batch_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DES_BARRIER_BATCH"); v = !(e && e[0] == '0'); }
+    return v;
+}
 
 static u64 s_dvc_bytes = 0, s_dvc_hit = 0, s_dvc_miss = 0, s_dvc_reused = 0;
 static u64 s_dvc_stored = 0, s_dvc_rej_span = 0, s_dvc_rej_big = 0, s_dvc_rej_mem = 0;
@@ -795,7 +824,7 @@ static void vcache_window_line(double nfr)
 {
     if (!vcache_enabled()) return;
     const u64 tot = s_dvc_hit + s_dvc_miss;
-    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB | stored=%llu evict=%llu rej_span=%llu rej_big=%llu rej_mem=%llu cont_skip=%llu wraps=%u zcopy=%.0f/frame k0=%.0f k2=%.0f k3=%.0f dyn=%llu dyn_skip=%llu%c",
+    fprintf(stderr, "[VCACHE] draws hit=%.0f/frame miss=%.0f/frame (%.1f%%) | verts reused=%.0f/frame | mem=%.1f MB | stored=%llu evict=%llu rej_span=%llu rej_big=%llu rej_mem=%llu cont_skip=%llu wraps=%u zcopy=%.0f/frame k0=%.0f k2=%.0f k3=%.0f dyn=%llu dyn_skip=%llu sight_rej=%llu%c",
             (double)s_dvc_hit / nfr, (double)s_dvc_miss / nfr,
             tot ? 100.0 * (double)s_dvc_hit / (double)tot : 0.0,
             (double)s_dvc_reused / nfr, (double)s_dvc_bytes / 1048576.0,
@@ -803,10 +832,11 @@ static void vcache_window_line(double nfr)
             (unsigned long long)s_dvc_rej_span, (unsigned long long)s_dvc_rej_big,
             (unsigned long long)s_dvc_rej_mem, (unsigned long long)s_dvc_cont, s_vc_wraps,
             (double)s_dvc_zc / nfr, (double)s_dvc_k0 / nfr, (double)s_dvc_k2 / nfr, (double)s_dvc_k3 / nfr,
-            (unsigned long long)s_dvc_dyn, (unsigned long long)s_dvc_dynskip, 10);
+            (unsigned long long)s_dvc_dyn, (unsigned long long)s_dvc_dynskip, (unsigned long long)s_dvc_rej_sight, 10);
     s_dvc_hit = s_dvc_miss = s_dvc_reused = 0;
     s_dvc_zc = s_dvc_k0 = s_dvc_k2 = s_dvc_k3 = s_dvc_dyn = s_dvc_dynskip = 0;
     s_dvc_stored = s_dvc_evict = s_dvc_rej_span = s_dvc_rej_big = s_dvc_rej_mem = s_dvc_cont = 0;
+    s_dvc_rej_sight = 0;
 }
 static int vdup_enabled(void)
 {
@@ -6897,6 +6927,42 @@ static void off_rt_transition(int slot, D3D12_RESOURCE_STATES to)
     r->st = to;
 }
 
+/* Round 38 RSX_BARRIER_BATCH: the state change of off_rt_transition / off_ds_transition, written into the
+ * caller's array instead of submitted. Same state update, so the same transitions happen in the same order. */
+static unsigned off_rt_collect(int slot, D3D12_RESOURCE_STATES to, D3D12_RESOURCE_BARRIER* b)
+{
+    OffRT* r = &s_d3d.off_rt[slot];
+    if (r->st == to) return 0;
+    memset(b, 0, sizeof *b);
+    b->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b->Transition.pResource   = r->res;
+    b->Transition.StateBefore = r->st;
+    b->Transition.StateAfter  = to;
+    b->Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    r->st = to;
+    return 1;
+}
+static unsigned off_ds_collect(int i, D3D12_RESOURCE_STATES to, D3D12_RESOURCE_BARRIER* b)
+{
+    OffDS* z = &s_d3d.off_ds[i];
+    if (z->st == to) return 0;
+    memset(b, 0, sizeof *b);
+    b->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b->Transition.pResource   = z->res;
+    b->Transition.StateBefore = z->st;
+    b->Transition.StateAfter  = to;
+    b->Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    z->st = to;
+    return 1;
+}
+/* Submits the collected transitions: one ResourceBarrier, or one call each when DES_BARRIER_BATCH=0. */
+static void rsx_barrier_flush(ID3D12GraphicsCommandList* cl, const D3D12_RESOURCE_BARRIER* b, unsigned n)
+{
+    if (!n) return;
+    if (barrier_batch_on()) { cl->lpVtbl->ResourceBarrier(cl, n, b); return; }
+    for (unsigned i = 0; i < n; i++) cl->lpVtbl->ResourceBarrier(cl, 1, &b[i]);
+}
+
 static int off_ds_find(u32 off)
 {
     if (!off) return -1;
@@ -9160,27 +9226,30 @@ prep_reuse_done:
                     wantz != cur_z || dr->no_color != cur_nc || force_rebind) {
                     D3D12_CPU_DESCRIPTOR_HANDLE rh[4];
                     UINT nrt = 1;
+                    D3D12_RESOURCE_BARRIER rbt[6];   /* RT, up to 3 MRT, depth: at most 5 */
+                    unsigned rbt_n = 0;
                     rh[0] = rtv_handle;
                     D3D12_VIEWPORT vp = {0, 0, (float)s_d3d.width, (float)s_d3d.height, 0.0f, 1.0f};
                     if (want >= 0) {
-                        off_rt_transition(want, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        rbt_n += off_rt_collect(want, D3D12_RESOURCE_STATE_RENDER_TARGET, &rbt[rbt_n]);
                         rh[0] = off_rt_rtv(want);
                         vp.Width  = (float)s_d3d.off_rt[want].w;
                         vp.Height = (float)s_d3d.off_rt[want].h;
                     }
                     for (int _m = 0; _m < 3 && wantm[_m] >= 0; _m++) {
-                        off_rt_transition(wantm[_m], D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        rbt_n += off_rt_collect(wantm[_m], D3D12_RESOURCE_STATE_RENDER_TARGET, &rbt[rbt_n]);
                         rh[nrt++] = off_rt_rtv(wantm[_m]);
                     }
                     cur_dsv = dsv_handle;
                     if (wantz >= 0) {
-                        off_ds_transition(wantz, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        rbt_n += off_ds_collect(wantz, D3D12_RESOURCE_STATE_DEPTH_WRITE, &rbt[rbt_n]);
                         cur_dsv = off_ds_dsv(wantz);
                         if (dr->no_color) {
                             vp.Width  = (float)s_d3d.off_ds[wantz].w;
                             vp.Height = (float)s_d3d.off_ds[wantz].h;
                         }
                     }
+                    rsx_barrier_flush(s_d3d.cmd_list, rbt, rbt_n);   /* before the bind */
                     D3D12_RECT sc = {0, 0, (LONG)vp.Width, (LONG)vp.Height};
                     vp_last_w = vp.Width; vp_last_h = vp.Height;
                     dl_reset();
@@ -10273,6 +10342,7 @@ static void rt_run_job(void* ctx, unsigned bank, uint64_t seq)
     vb_peak_sample();
     vdup_frame_end();
     s_vc_frame++;
+    s_vc_sync_epoch = rsx_vc_epoch_next(s_vc_sync_epoch);   /* Round 38: VC_SKIPHASH epoch */
     }
     s_cons_active = 0; s_cons_bk = NULL; s_cons_rst = NULL;
 }
@@ -11445,6 +11515,7 @@ typedef struct {
      * to 0 by vc_store (the entry is rebuilt). chk_frame = last frame counted. */
     u8      stable;
     u32     chk_frame;
+    u32     verified_epoch;   /* Round 38 VC_SKIPHASH: sync epoch of the last content-hash pass */
 } VCEntry;
 
 static VCEntry* s_vct;
@@ -11532,6 +11603,18 @@ static int vc_stagger_on(void)
     return on;
 }
 
+/* Round 38 VC_SKIPHASH: fold any vertex-cache invalidate since the last lookup into the sync epoch. Polled,
+ * not hooked, so the dispatch path is unchanged: a lookup after an invalidate sees the new epoch before it
+ * compares anything. */
+static void vc_sync_poll(void)
+{
+    const u32 seq = g_rsx_vtx_invalidate_seq;
+    if (seq != s_vc_inval_seen) {
+        s_vc_inval_seen = seq;
+        s_vc_sync_epoch = rsx_vc_epoch_next(s_vc_sync_epoch);
+    }
+}
+
 /* skip_hash: the map-generation and attribute checks run as usual; only the
  * sample content hash is left out (staggered frames of a stable entry). */
 static int vc_check(VCEntry* e, int skip_hash)
@@ -11554,7 +11637,10 @@ static int vc_check(VCEntry* e, int skip_hash)
             return 0;
     }
     if (!same_map) e->map_gen = gen;   /* every attribute re-resolved to the stored address */
-    if (!skip_hash && vc_span_hash(e) != e->sample_hash) return 0;
+    if (!skip_hash && !(vc_skiphash_on() && rsx_vc_epoch_verified(e->verified_epoch, s_vc_sync_epoch))) {
+        if (vc_span_hash(e) != e->sample_hash) return 0;
+        e->verified_epoch = s_vc_sync_epoch;
+    }
     return 1;
 }
 
@@ -11674,6 +11760,7 @@ static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
 
 static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
 {
+    vc_sync_poll();
     if (!s_vct) return NULL;
     const u32 base = vc_slot(kind, st, ix, first, count);
     for (u32 w = 0; w < VC_WAYS; w++) {
@@ -11811,6 +11898,15 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     VCEntry* e = NULL;
     for (u32 w = 0; w < VC_WAYS && !e; w++)
         if (vc_same_key(&s_vct[base + w], kind, st, ix, first, count)) e = &s_vct[base + w];
+    /* Round 38 VCACHE_ADMIT2: a key with no entry is stored on its second sighting only. A key that
+     * already has an entry (a rebuild after a content change) is always stored. */
+    if (!e && vc_admit2_on()) {
+        if (!s_vc_sight) s_vc_sight = (rsx_vc_sight_ring*)calloc(1, sizeof *s_vc_sight);
+        if (s_vc_sight && !rsx_vc_sight_admit(s_vc_sight, rsx_vc_sight_sig(st, ix, (u32)kind, first, count, vmin, vmax))) {
+            s_dvc_rej_sight++;
+            return;
+        }
+    }
     if (e && e->dynamic) { s_dvc_dynskip++; return; }
     for (u32 w = 0; w < VC_WAYS && !e; w++)
         if (!s_vct[base + w].used) e = &s_vct[base + w];
@@ -11825,6 +11921,7 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     if (!vc_arena_reserve(kept, icount, &vb_off, &ib_off)) { s_dvc_rej_mem++; return; }
     memcpy((VPSlot*)vc_vb_arena_mapped + (u64)vb_off * 16, src, (size_t)kept * VC_VERT_BYTES);
     if (icount) memcpy((u32*)vc_ib_arena_mapped + ib_off, idx, (size_t)icount * sizeof(u32));
+    tmp.verified_epoch = s_vc_sync_epoch;   /* the hash above read the bytes in this epoch */
     tmp.used = 1; tmp.st = st; tmp.ix = ix; tmp.kind = (u32)kind;
     tmp.first = first; tmp.count = count; tmp.kept = kept; tmp.cuts = cuts;
     tmp.last_frame = s_vc_frame; tmp.bytes = bytes;
