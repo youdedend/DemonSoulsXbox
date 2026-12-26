@@ -810,7 +810,22 @@ typedef struct { uint32_t ea; long n; } spu_ts_live;
 static spu_ts_live* s_ts_live;
 static size_t s_ts_live_cap;
 static SRWLOCK s_ts_live_lock = SRWLOCK_INIT;
+/* Round 36: a 64-slot generation table keyed by taskset EA. A job that finishes (d < 0) bumps its slot after the live
+ * count drops and wakes any join waiting on it. spu_taskset_join snapshots the slot before it reads the count, then
+ * waits on the slot, so a finish that lands in between returns the wait at once. Replaces the Sleep(1) poll. */
+static volatile uint32_t s_join_gen[64];
+static inline uint32_t join_slot(uint32_t ea) { return (ea >> 4) & 63u; }
+static void ts_live_add_body(uint32_t ea, long d);
 static void ts_live_add(uint32_t ea, long d)
+{
+    ts_live_add_body(ea, d);
+    if (ea && d < 0) {
+        const uint32_t slot = join_slot(ea);
+        __atomic_add_fetch(&s_join_gen[slot], 1u, __ATOMIC_SEQ_CST);
+        WakeByAddressAll((void*)&s_join_gen[slot]);
+    }
+}
+static void ts_live_add_body(uint32_t ea, long d)
 {
     if (!ea) return;
     AcquireSRWLockExclusive(&s_ts_live_lock);
@@ -853,14 +868,26 @@ long spu_taskset_join(uint32_t ea)
         const long v = (e && *e) ? atol(e) : 3000;
         limit_ms = v < 0 ? 3000 : v;
     }
+    /* Round 36: the limit is wall clock. A finish wakes the wait early, so counting loop turns would end a join early. */
+    LARGE_INTEGER _jf, _jq; QueryPerformanceFrequency(&_jf); QueryPerformanceCounter(&_jq);
+    const LONGLONG _jt0 = _jq.QuadPart;
     for (uint64_t polls = 0;; polls++) {
+        /* Round 36: the snapshot is taken before the count is read, so a job that finishes after the read changes
+         * the slot and the 1 ms wait below returns at once. Sleep() is not used. */
+        const uint32_t slot = join_slot(ea);
+        const uint32_t snap = __atomic_load_n(&s_join_gen[slot], __ATOMIC_SEQ_CST);
         const long left = ts_live_count(ea);
         if (left <= 0) { ts_run_release(ea); return 0; }
-        if (limit_ms && polls >= (uint64_t)limit_ms) return left;
+        if (limit_ms) {
+            LARGE_INTEGER _jn; QueryPerformanceCounter(&_jn);
+            const LONGLONG _jms = (_jn.QuadPart - _jt0) * 1000 / _jf.QuadPart;
+            if (_jms >= limit_ms) return left;
+        }
         if (polls % 50 == 0) spu_taskset_wake_all();
         if (polls && polls % 3000 == 0)
             fprintf(stderr, "[taskset] join 0x%08X still waiting for %ld accepted job(s)\n", ea, left);
-        Sleep(1);
+        if (__atomic_load_n(&s_join_gen[slot], __ATOMIC_SEQ_CST) == snap)
+            WaitOnAddress((volatile void*)&s_join_gen[slot], (void*)&snap, sizeof snap, 1);
     }
 }
 

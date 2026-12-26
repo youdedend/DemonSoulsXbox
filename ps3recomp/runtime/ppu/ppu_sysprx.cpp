@@ -412,26 +412,48 @@ static void sys_lwcond_create(ppu_context* ctx)
     ctx->gpr[3] = 0;
 }
 static void sys_lwcond_destroy(ppu_context* ctx)    { ctx->gpr[3] = 0; }
-static void sys_lwcond_signal(ppu_context* ctx)     { ctx->gpr[3] = 0; }
-static void sys_lwcond_signal_all(ppu_context* ctx) { ctx->gpr[3] = 0; }
-static void sys_lwcond_signal_to(ppu_context* ctx)  { ctx->gpr[3] = 0; }
-/* Now that the lwmutex is REAL, a no-op wait that keeps holding it deadlocks the
- * signaler. Release the paired lwmutex, wait briefly, reacquire (poll-style: the
- * guest's while(!predicate) loop re-checks; signalers stay no-ops). Handles the
- * common single (non-recursive) hold. */
+
+/* Round 36: a real lwcond. A 256-slot generation table keyed by the lwcond EA: every signal bumps its slot and wakes
+ * the waiters on it; a wait snapshots the slot while it still holds the lwmutex, releases the lwmutex, waits on the
+ * slot (WaitOnAddress, so a signal that landed after the snapshot returns the wait at once), then re-acquires. The
+ * guest loop re-checks its predicate after every return, so a spurious or timed-out return is harmless. Sleep() is
+ * not used. Slots can be shared between lwconds: an extra wake only costs a re-check. */
+static volatile uint32_t s_lwc_gen[256];
+static inline uint32_t lwc_slot(uint32_t lwcond) { return (lwcond >> 4) & 255u; }
+static void lwc_signal(uint32_t lwcond)
+{
+    const uint32_t slot = lwc_slot(lwcond);
+    __atomic_add_fetch(&s_lwc_gen[slot], 1u, __ATOMIC_SEQ_CST);
+    WakeByAddressAll((void*)&s_lwc_gen[slot]);
+}
+static void sys_lwcond_signal(ppu_context* ctx)     { lwc_signal((uint32_t)ctx->gpr[3]); ctx->gpr[3] = 0; }
+static void sys_lwcond_signal_all(ppu_context* ctx) { lwc_signal((uint32_t)ctx->gpr[3]); ctx->gpr[3] = 0; }
+static void sys_lwcond_signal_to(ppu_context* ctx)  { lwc_signal((uint32_t)ctx->gpr[3]); ctx->gpr[3] = 0; }
+/* The paired lwmutex is real, so the wait releases it before blocking (a wait that kept it would deadlock the
+ * signaler). sys_lwcond_wait(lwcond, timeout_us): a non-zero timeout is the wait bound (rounded up to whole ms);
+ * zero gets the 1 ms fallback, so a wake that the snapshot missed can never park the thread for long. */
 static void sys_lwcond_wait(ppu_context* ctx)
 {
     uint32_t lwcond  = (uint32_t)ctx->gpr[3];
+    const uint64_t timeout_us = ctx->gpr[4];
     uint32_t lwmutex = vm_read32(lwcond + 0x00);
     struct LwmSlot* sl = lwm_slot(lwmutex);
     if (sl) {
         uint32_t own = vm_read32(lwmutex + LWM_OWNER);
         uint32_t rc  = vm_read32(lwmutex + LWM_RECUR);
+        const uint32_t slot = lwc_slot(lwcond);
+        const uint32_t snap = __atomic_load_n(&s_lwc_gen[slot], __ATOMIC_SEQ_CST);   /* before the release */
         vm_write32(lwmutex + LWM_RECUR, 0);
         vm_write32(lwmutex + LWM_OWNER, 0);
         ppu_thread_note_block(ctx->thread_id);
         lwm_release(sl);
-        Sleep(1);
+        DWORD ms = 1;
+        if (timeout_us) {
+            const uint64_t m = (timeout_us + 999u) / 1000u;
+            ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)(m ? m : 1);
+        }
+        if (__atomic_load_n(&s_lwc_gen[slot], __ATOMIC_SEQ_CST) == snap)
+            WaitOnAddress((volatile void*)&s_lwc_gen[slot], (void*)&snap, sizeof snap, ms);
         lwm_acquire(sl, 0);
         vm_write32(lwmutex + LWM_OWNER, own);
         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
@@ -600,6 +622,7 @@ extern "C" void np_score_register_ctx(void);   /* libs/network/sceNpScore.c */
 extern "C" void cellSaveData_register_ctx_handlers(void); /* libs/system/cellSaveData.c */
 extern "C" void avconf_register_ctx(void);     /* libs/misc/cellAvconfExt.c */
 extern "C" void audio_register_ctx(void);      /* libs/audio/cellAudio.c */
+extern "C" void spurs_register_ctx(void);      /* libs/spurs/cellSpurs.c (9-arg WorkloadAttributeInitialize) */
 static uint32_t g_net_errno_ea = 0;
 static void hle_net_errno_loc(ppu_context* ctx)
 {
@@ -938,6 +961,8 @@ extern "C" void ppu_sysprx_register(void)
     avconf_register_ctx();
     /* cellAudioSetPortLevel's level is a float, in f1. */
     audio_register_ctx();
+    /* _cellSpursWorkloadAttributeInitialize takes nine arguments; maxContention (the ninth) is on the guest stack. */
+    spurs_register_ctx();
     /* sys_net offline model (NIDs from PSL1GHT libnet exports). Covers every
      * sys_net NID LBP imports so none fall to the unresolved-NID default. */
     ps3_hle_register_ctx(0x6005CDE1u, "_sys_net_errno_loc",     hle_net_errno_loc);

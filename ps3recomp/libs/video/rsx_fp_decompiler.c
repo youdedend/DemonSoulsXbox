@@ -516,6 +516,14 @@ u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
     return units;
 }
 
+/* DES_SHADOW_GATHER: default on; "=0" falls back to the four-tap SampleLevel form. Read per call, so a test
+ * can flip it in-process. */
+static int fp_shadow_gather_enabled(void)
+{
+    const char* e = getenv("DES_SHADOW_GATHER");
+    return !(e && e[0] == '0');
+}
+
 static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
                               const rsx_fp_shadow_desc* d)
 {
@@ -549,12 +557,27 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
     }
     out_puts(p, "    float2 position = uv * size - 0.5;\n"
         "    float2 base = floor(position); float2 fraction = position - base;\n");
-    for (u32 tap = 0; tap < 4; tap++) {
+    if (fp_shadow_gather_enabled()) {
+        /* Round 36: one GatherRed replaces the four SampleLevel taps. uv = (base + 1) / size gives
+         * floor(uv * size - 0.5) = base, so the footprint is texels base + {0,1}^2, the same four texels the
+         * taps read at base + {0.5, 1.5}. D3D Gather order: .x = (0,1) BL, .y = (1,1) BR, .z = (1,0) TR,
+         * .w = (0,0) TL. Weights below are unchanged. DES_SHADOW_GATHER=0 restores the taps. */
         snprintf(text, sizeof text,
-            "    float d%u = %s.SampleLevel(rsx_samp[%u], (base + float2(%s, %s)) / size, 0.0).r;\n"
-            "    float c%u = _rsx_shadow_cmp%u(reference, d%u);\n",
-            tap, tex, unit, (tap & 1) ? "1.5" : "0.5", (tap & 2) ? "1.5" : "0.5", tap, unit, tap);
+            "    float4 g = %s.GatherRed(rsx_samp[%u], (base + 1.0) / size);\n"
+            "    float c0 = _rsx_shadow_cmp%u(reference, g.w);\n"
+            "    float c1 = _rsx_shadow_cmp%u(reference, g.z);\n"
+            "    float c2 = _rsx_shadow_cmp%u(reference, g.x);\n"
+            "    float c3 = _rsx_shadow_cmp%u(reference, g.y);\n",
+            tex, unit, unit, unit, unit, unit);
         out_puts(p, text);
+    } else {
+        for (u32 tap = 0; tap < 4; tap++) {
+            snprintf(text, sizeof text,
+                "    float d%u = %s.SampleLevel(rsx_samp[%u], (base + float2(%s, %s)) / size, 0.0).r;\n"
+                "    float c%u = _rsx_shadow_cmp%u(reference, d%u);\n",
+                tap, tex, unit, (tap & 1) ? "1.5" : "0.5", (tap & 2) ? "1.5" : "0.5", tap, unit, tap);
+            out_puts(p, text);
+        }
     }
     out_puts(p, "    return (float4)lerp(lerp(c0, c1, fraction.x), lerp(c2, c3, fraction.x), fraction.y);\n}\n");
 }

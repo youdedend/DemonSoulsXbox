@@ -26,6 +26,7 @@ static int s_log_hot[8];   /* per-site caps (ps3_log_hot / ps3_log_capped, NOTES
 #include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
 #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
+#include "../../runtime/ppu/ppu_context.h"  /* ppu_context for the 9-arg ctx handler */
 #include "ps3emu/ps3_tprof.h"    /* PS3_TPROF: in-process samples of the SPU workers */
 #include "ps3emu/ps3_hires_pause.h"  /* sub-ms job-guard poll (no 15.6 ms Sleep(1) on UWP) */
 #include "../runtime/spu/spu_thread_prof.h"   /* [SPU-PROF] */
@@ -891,11 +892,25 @@ static int spurs_guest_range_valid(u32 ea, u32 bytes)
  * Taskset
  * =====================================================================*/
 
+/* Round 36: maxContention for SPURS workloads and tasksets. 0 (also an unreadable 9th argument) gets the default 4.
+ * The result is clamped to [1, 4] on PS3RECOMP_UWP (XBOX_LANDMINES.md #18: at most 4 cores on Series S) and to
+ * [1, 6] elsewhere. */
+static u32 spurs_clamp_maxc(u32 v)
+{
+#ifdef PS3RECOMP_UWP
+    const u32 hi = 4u;
+#else
+    const u32 hi = 6u;
+#endif
+    if (!v) v = 4u;
+    return v < 1u ? 1u : (v > hi ? hi : v);
+}
+
 static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
                                 u64 args, const u8* priority, u32 maxContention,
                                 u32 taskset_size)
 {
-    (void)args; (void)priority; (void)maxContention;
+    (void)args; (void)priority;
 
     /* Capture the GUEST EAs (raw register values) BEFORE host translation -- the real
      * BE taskset builder writes to guest memory at these EAs. */
@@ -915,6 +930,10 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
                 spurs_ea, taskset_ea);
         return CELL_SPURS_CORE_ERROR_STAT;
     }
+    /* Round 36: the taskset runs on workload 0. The SDK taskset call does not take maxContention, so a zero here
+     * leaves the workload's value alone; a nonzero value is clamped and becomes the workload's contention limit. */
+    if (maxContention)
+        vm_base[spurs_ea + SPURS_WKL_MAXCONT + 0] = (u8)spurs_clamp_maxc(maxContention);
 
     if (!spurs_guest_range_valid(taskset_ea, taskset_size))
         return (s32)0x8041090Du; /* host backing safety, before writes */
@@ -1649,12 +1668,12 @@ s32 cellSpursAddWorkloadWithAttribute(CellSpurs* spurs,
                                minc, maxc);
 }
 
-/* The SDK-versioned workload-attribute initializer (the import the game links;
- * NID differs from the non-underscore inline wrapper). Args arrive raw in
- * r3..r10; writes the REAL BE layout so AddWorkloadWithAttribute round-trips. */
-s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVersion,
-                                          u64 pm_ea, u32 size, u64 data,
-                                          u64 prio_ea, u32 minContention)
+/* The SDK-versioned workload-attribute initializer, nine arguments. The ninth (maxContention) is on the guest
+ * stack, so the HLE entry (ppu_sysprx.cpp, context-aware) reads it at r1+0x70 and passes it here; the generic 8-GPR
+ * entry below passes 0 and gets the default. Writes the REAL BE layout so AddWorkloadWithAttribute round-trips. */
+s32 spurs_wkattr_init_full(u64 attr_ea, u32 revision, u32 sdkVersion,
+                           u64 pm_ea, u32 size, u64 data,
+                           u64 prio_ea, u32 minContention, u32 maxContention)
 {
     if (!attr_ea) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
     vm_write32((u32)attr_ea + WKATTR_REVISION,   revision);
@@ -1666,14 +1685,40 @@ s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVers
         *(vm_base + (u32)attr_ea + WKATTR_PRIORITY + i) =
             prio_ea ? *(vm_base + (u32)prio_ea + i) : 0;
     vm_write32((u32)attr_ea + WKATTR_MIN_CONT, minContention);
-    vm_write32((u32)attr_ea + WKATTR_MAX_CONT, 1);   /* 9th arg is beyond the 8-GPR adapter */
+    vm_write32((u32)attr_ea + WKATTR_MAX_CONT, spurs_clamp_maxc(maxContention));
     vm_write32((u32)attr_ea + WKATTR_NAME_CLASS, 0);
     vm_write32((u32)attr_ea + WKATTR_NAME_INST,  0);
     vm_write32((u32)attr_ea + WKATTR_HOOK,     0);
     vm_write32((u32)attr_ea + WKATTR_HOOK_ARG, 0);
-    DES_VLOGP("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u)\n",
-           (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention);
+    DES_VLOGP("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u maxC=%u)\n",
+           (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention, spurs_clamp_maxc(maxContention));
     return CELL_OK;
+}
+
+/* Context-aware entry for _cellSpursWorkloadAttributeInitialize (NID 0xEFEB2679, ps3_compute_nid). The ninth
+ * argument (maxContention) is past the eight GPRs: PPC64 ELFv1 places it at the caller's r1+0x70 (0x30 linkage
+ * area + 8 doubleword slots). It is a u32 in a doubleword slot, so the low 32 bits of the 64-bit read are the value,
+ * whether the caller stored it with std or stw. */
+static void hle_spurs_wkattr_init_ctx(ppu_context* ctx)
+{
+    u32 maxc = (u32)vm_read64((u32)ctx->gpr[1] + 0x70u);
+    ctx->gpr[3] = (u64)(s64)spurs_wkattr_init_full(ctx->gpr[3], (u32)ctx->gpr[4], (u32)ctx->gpr[5],
+                                                   ctx->gpr[6], (u32)ctx->gpr[7], ctx->gpr[8],
+                                                   ctx->gpr[9], (u32)ctx->gpr[10], maxc);
+}
+
+void spurs_register_ctx(void)
+{
+    extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
+    ps3_hle_register_ctx(0xEFEB2679u, "_cellSpursWorkloadAttributeInitialize", hle_spurs_wkattr_init_ctx);
+}
+
+/* The eight-argument entry: the ninth is not visible here, so the default applies. */
+s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVersion,
+                                          u64 pm_ea, u32 size, u64 data,
+                                          u64 prio_ea, u32 minContention)
+{
+    return spurs_wkattr_init_full(attr_ea, revision, sdkVersion, pm_ea, size, data, prio_ea, minContention, 0u);
 }
 
 s32 cellSpursWorkloadAttributeSetName(u64 attr_ea, u64 nameClass_ea, u64 nameInstance_ea)
@@ -1730,7 +1775,7 @@ s32 cellSpursWorkloadAttributeInitialize(CellSpursWorkloadAttribute* attr,
     attr->sizePm = sizePm;
     attr->data = data;
     attr->minContention = minContention;
-    attr->maxContention = maxContention;
+    attr->maxContention = spurs_clamp_maxc(maxContention);   /* Round 36: default 4, clamped */
 
     if (priority_h)
         memcpy(attr->priority, priority_h, CELL_SPURS_MAX_SPU);

@@ -1006,6 +1006,40 @@ else:
         pass
 
 print()
+print("== Shadow PCF: GatherRed texel order and weights, DES_SHADOW_GATHER fallback ==")
+_sg_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _sg_cc is None:
+    print("  skip no host C compiler; shadow gather test not run")
+else:
+    _sg_dir = os.path.join(ROOT, "ps3recomp", "libs", "video")
+    _sg_test = os.path.join(_sg_dir, "tests", "test_shadow_gather.c")
+    _sg_dec = os.path.join(_sg_dir, "rsx_fp_decompiler.c")
+    _sg_exe = os.path.join(_sg_dir, "tests", ".shadow_gather_test_bin")
+    # The decompiler TU predates the -Werror gate (5 pre-existing warnings), so only the new test TU is -Werror.
+    _sg_obj = os.path.join(_sg_dir, "tests", ".shadow_gather_fp.o")
+    _sg_b1 = subprocess.run([_sg_cc, "-std=gnu11", "-Wall", "-Wextra", "-c",
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"), "-I" + _sg_dir, _sg_dec, "-o", _sg_obj],
+        capture_output=True, text=True)
+    _sg_b2 = subprocess.run([_sg_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"), "-I" + _sg_dir, _sg_test, _sg_obj,
+        "-o", _sg_exe, "-lm"], capture_output=True, text=True)
+    if _sg_b1.returncode != 0 or _sg_b2.returncode != 0:
+        check(False, "shadow gather test did not compile: "
+              + (_sg_b1.stderr + _sg_b2.stderr).strip()[:500])
+    else:
+        _sg_run = subprocess.run([_sg_exe], capture_output=True, text=True, timeout=120)
+        for _ln in _sg_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_sg_run.returncode == 0,
+              "shadow PCF: one GatherRed (rsx_tex[u]), four-tap fallback under DES_SHADOW_GATHER=0, "
+              "2x2 order .w/.z/.x/.y and weights match the tap formula (20k randomized)")
+    for _sg_f in (_sg_exe, _sg_obj):
+        try:
+            os.remove(_sg_f)
+        except OSError:
+            pass
+
+print()
 print("== VP vertex strides (4/8/16 slots) and VCACHE byte hash: host gates ==")
 _vtx_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 _vtx_inc = os.path.join(ROOT, "ps3recomp", "libs", "video")
