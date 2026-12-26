@@ -2411,6 +2411,39 @@ static int gcm_get_eq_put(void)
     return eq;
 }
 
+/* Round 30: [FIFO-HOT] per-frame call counters for the 3D method stream. Counts only (no QPC timers).
+ * Frames are flip requests seen in the window (gcm_flip_request); the print shows that count.
+ * On by default like [PERF]: PERF=0 turns it off. Printed every 5 s from the flip path. */
+static int fifo_hot_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("PERF"); v = e ? atoi(e) : 1; }
+    return v;
+}
+static struct { unsigned long long tc, tex, vat, dc, be, oth, flips, t0; } s_fh;
+static void fifo_hot_method(u32 cm)   /* cm = method & 0x1FFC */
+{
+    if (cm == 0x1EFCu || (cm >= 0x1F00u && cm < 0x1F80u)) s_fh.tc++;          /* TRANSFORM_CONSTANT_LOAD + window */
+    else if ((cm >= 0x1A00u && cm < 0x1C00u) || cm == 0x1840u) s_fh.tex++;    /* texture units + CONTROL3 */
+    else if ((cm >= 0x1680u && cm < 0x1780u) || cm == 0x1FF0u || cm == 0x1FF4u) s_fh.vat++; /* vertex array offset/format, input/output masks */
+    else if (cm == 0x1814u || cm == 0x1824u) s_fh.dc++;                       /* DRAW_ARRAYS, DRAW_INDEX_ARRAY */
+    else if (cm == 0x1808u) s_fh.be++;                                        /* SET_BEGIN_END */
+    else s_fh.oth++;
+}
+static void fifo_hot_flip(void)
+{
+    extern unsigned long long ps3_ms_now(void);
+    const unsigned long long now = ps3_ms_now();
+    s_fh.flips++;
+    if (!s_fh.t0) { s_fh.t0 = now; return; }
+    if (now - s_fh.t0 < 5000ull) return;
+    const double nf = s_fh.flips ? (double)s_fh.flips : 1.0;
+    fprintf(stderr, "[FIFO-HOT] %llu ms window, %llu flips: per frame transform_const %.1f | tex_state %.1f | vtx_attr_state %.1f | draw_calls %.1f | begin_end %.1f | other %.1f%c",
+            now - s_fh.t0, s_fh.flips, s_fh.tc / nf, s_fh.tex / nf, s_fh.vat / nf, s_fh.dc / nf, s_fh.be / nf, s_fh.oth / nf, 10);
+    memset(&s_fh, 0, sizeof s_fh);
+    s_fh.t0 = now;
+}
+
 /* Any per-word FIFO switch set, or a mirrored draw engine on. Read once per
  * drain: the walker hands every data word through these checks, a million a
  * second in God of War HD gameplay, and it used to test each switch on its
@@ -3341,6 +3374,7 @@ static void gcm_rsx_process_fifo_unlocked_body(void)
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
+                    if (fifo_hot_on()) fifo_hot_method(m & 0x1FFCu);
                     gcm_3d_method(&s_state, m, vm_read32(dea), legacy_state_live);
                 } else
                     gcm_2d_method(subch, m, vm_read32(dea));
@@ -3718,6 +3752,7 @@ u32 cellGcm_display_buffer_count(void)
 
 static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 {
+    if (fifo_hot_on()) fifo_hot_flip();
     /* GCM_FLIPCOUNT=1: every flip, with a timestamp. FLIP_DBG caps at 20 lines,
      * which answers "did it ever flip?" and not "is it still flipping, and how
      * fast?" -- the question that matters when a title stops appearing on

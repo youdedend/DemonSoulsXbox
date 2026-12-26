@@ -1006,6 +1006,37 @@ else:
         pass
 
 print()
+print("== VP vertex strides (4/8/16 slots) and VCACHE byte hash: host gates ==")
+_vtx_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+_vtx_inc = os.path.join(ROOT, "ps3recomp", "libs", "video")
+if _vtx_cc is None:
+    print("  skip no host C compiler; VP stride and VC hash tests not run")
+else:
+    for _vtx_name, _vtx_what in (
+            ("test_vtx_stride.c", "VP stride buckets: bucket choice, 256-B alignment, BaseVertexLocation exact"),
+            ("test_vc_hash.c", "VCACHE hash: deterministic, every bit flip changes it, unaligned-safe")):
+        _vtx_src = os.path.join(ROOT, "ps3recomp", "tests", "vp_index", _vtx_name)
+        _vtx_exe = os.path.join(ROOT, "ps3recomp", "tests", "vp_index",
+                                "." + _vtx_name[:-2] + "_bin")
+        _vtx_build = subprocess.run([
+            _vtx_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+            "-I" + _vtx_inc, _vtx_src, "-o", _vtx_exe,
+        ], capture_output=True, text=True)
+        if _vtx_build.returncode != 0:
+            check(False, _vtx_name + " did not compile: "
+                  + _vtx_build.stderr.strip()[:500])
+        else:
+            _vtx_run = subprocess.run([_vtx_exe], capture_output=True, text=True,
+                                      timeout=300)
+            for _ln in _vtx_run.stdout.splitlines():
+                print("  " + _ln.strip())
+            check(_vtx_run.returncode == 0, _vtx_what)
+        try:
+            os.remove(_vtx_exe)
+        except OSError:
+            pass
+
+print()
 print("== VCACHE slabs: recycle order, in-frame refusal, per-slab eviction, no oversize entry ==")
 _slab_test = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", "test_vc_slab.c")
 _slab_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
