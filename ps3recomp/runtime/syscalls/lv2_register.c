@@ -10,6 +10,7 @@
  * remain available as direct C calls for the runtime to use.
  */
 
+#include "../spu/spu_fp_env.h"   /* Round 37: FTZ/DAZ on SPU worker threads */
 #include <stdlib.h>   /* calloc, free */
 #include "ps3emu/nid.h"   /* ps3_compute_nid (static inline) */
 #include "lv2_syscall_table.h"

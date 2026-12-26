@@ -590,10 +590,10 @@ extern uint8_t* vm_base;
 
 /* Total PUTLLC attempts (all SPUs). The PM flow trace (spurs_policy.c) reads
  * the delta across one policy run to find the run that performed a claim. */
-volatile unsigned g_spu_putllc_count = 0;
+SPU_ALIGN64 volatile unsigned g_spu_putllc_count = 0;
 /* PUTLLCs that hit the WATCHED sync line (g_barrier_sync_watch) -- isolates the
  * work-run on the stalled job queue from the dozen idle jobmanager instances. */
-volatile unsigned g_spu_putllc_sync_hit = 0;
+SPU_ALIGN64 volatile unsigned g_spu_putllc_sync_hit = 0;
 
 /* Lowest LS address treated as "not job code". Jobs load at 0 and
  * their stacks top out well below this; a branch at or above it with no
@@ -1018,7 +1018,7 @@ static __attribute__((noinline)) void spu_llar_yi_wait(int act)
  * spu_llar_gen_bump runs on every lockline write (spu_coh_notify_write_impl, spu_coherency.c). It is one atomic add,
  * plus a WakeByAddressAll only when a waiter is registered on the slot. spu_llar_gen_wait is the only sleeper, and it
  * runs after the unlock. Never Sleep(): a timed WaitOnAddress, at most SPU_LLAR_WAIT_MAX_MS. */
-static volatile uint32_t s_llar_gen[SPU_LLAR_GEN_SLOTS];
+SPU_ALIGN64 static volatile uint32_t s_llar_gen[SPU_LLAR_GEN_SLOTS];
 static volatile uint32_t s_llar_waiters[SPU_LLAR_GEN_SLOTS];
 
 void spu_llar_gen_bump(uint32_t ea)

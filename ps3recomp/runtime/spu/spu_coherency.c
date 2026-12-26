@@ -306,7 +306,7 @@ static struct { uint64_t bits; char pad[56]; } __attribute__((aligned(64))) s_co
 static inline uint64_t spu_coh_watch_bit(uint32_t line) { return 1ull << ((line >> 7) & 63); }
 
 
-unsigned long g_spu_lr_raise = 0;
+SPU_ALIGN64 unsigned long g_spu_lr_raise = 0;   /* Round 37: hot shared writer, own cache line */
 
 void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
@@ -442,6 +442,14 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 int spu_coh_is_reserved(uint32_t addr)
 {
     return spu_coh_line_reserved(addr);
+}
+
+/* Round 37: does any SPU reservation fall in the 128-byte lines covering [a0, a1] (inclusive)? A notifier or a DMA
+ * path asks this before it takes the lock-line lock or wakes a waiter: 0 means no line in the range is reserved,
+ * so the locked walk has nothing to do. One bitmap pass (up to 8 lines per byte) instead of one test per line. */
+int spu_coh_range_reserved(uint32_t a0, uint32_t a1)
+{
+    return spu_coh_range_bits(__atomic_load_n(&g_spu_coh_bits, __ATOMIC_RELAXED), a0, a1);
 }
 
 /* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own

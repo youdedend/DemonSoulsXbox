@@ -1,3 +1,4 @@
+#include "spu_fp_env.h"   /* Round 37: FTZ/DAZ on SPU worker threads */
 #include "../../include/ps3emu/boot_log.h"
 /*
  * ps3recomp - raw SPU: the 0xE0000000 MMIO window and the sys_raw_spu_* syscalls.
@@ -336,9 +337,9 @@ static void raw_spu_stop(raw_spu* s)
 }
 
 #ifdef _WIN32
-static DWORD WINAPI raw_spu_thread(LPVOID arg) { raw_spu_run((raw_spu*)arg); return 0; }
+static DWORD WINAPI raw_spu_thread(LPVOID arg) { spu_fp_env_enter_spu_thread(); raw_spu_run((raw_spu*)arg); return 0; }
 #else
-static void* raw_spu_thread(void* arg) { raw_spu_run((raw_spu*)arg); return NULL; }
+static void* raw_spu_thread(void* arg) { spu_fp_env_enter_spu_thread(); raw_spu_run((raw_spu*)arg); return NULL; }
 #endif
 
 static void raw_spu_start(raw_spu* s)

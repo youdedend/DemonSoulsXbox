@@ -745,6 +745,23 @@ if(NOT MSVC AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MA
         set(DS_PPU_SIMD "${DS_PPU_SIMD};-mavx2;-mfma")
     endif()
 endif()
+# Round 37: LLVM and frame-pointer flags for the lifted PPU units (RECOMP_SOURCES only; SPU_SOURCES, the synth2
+# TUs and -ffp-contract=off are not touched). capture-tracking-max-uses-to-explore lets LLVM's capture analysis
+# look past 20 uses of a pointer, which the huge lifted functions need before they can keep a value in a register.
+# -fomit-frame-pointer frees rbp. Clang-cl takes the driver's -mllvm as /clang:-mllvm; the value follows as its own
+# argument. Appended here, after the Linux reset above, so every lifted unit gets it (O1 and O2 alike).
+set(DS_PPU_LLVM_OPT "")
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    list(APPEND DS_PPU_LLVM_OPT /clang:-mllvm /clang:-capture-tracking-max-uses-to-explore=4096
+         /clang:-fomit-frame-pointer)
+elseif(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    list(APPEND DS_PPU_LLVM_OPT -mllvm -capture-tracking-max-uses-to-explore=4096 -fomit-frame-pointer)
+elseif(NOT MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    list(APPEND DS_PPU_LLVM_OPT -fomit-frame-pointer)
+endif()
+if(DS_PPU_LLVM_OPT)
+    set(DS_PPU_SIMD "${DS_PPU_SIMD};${DS_PPU_LLVM_OPT}")
+endif()
 if(MSVC)
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "/w;/bigobj${DS_PPU_SIMD}")

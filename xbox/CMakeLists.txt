@@ -65,3 +65,11 @@ message(STATUS "  UWP shim:       ${PS3RECOMP_UWP_INCLUDE_DIR}")
 # builds the WIN32-subsystem executable. Its source dir is a sibling of xbox/.
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../project"
                  "${CMAKE_CURRENT_BINARY_DIR}/project")
+
+# Round 37: the UWP Release link. The CI passes /DEBUG (PDBs for .dmp symbolication), and /DEBUG turns
+# /OPT:REF and /OPT:ICF off unless they are given again. Pass them explicitly on the target so dead code is
+# stripped and identical functions folded in every Release link. The genex keeps Debug/RelWithDebInfo as they are.
+if(PS3RECOMP_UWP AND MSVC AND TARGET DemonsSoulsRecomp)
+    target_link_options(DemonsSoulsRecomp PRIVATE
+        "$<$<CONFIG:Release>:/OPT:REF>" "$<$<CONFIG:Release>:/OPT:ICF>")
+endif()

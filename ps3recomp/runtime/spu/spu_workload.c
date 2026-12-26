@@ -1,3 +1,4 @@
+#include "spu_fp_env.h"   /* Round 37: FTZ/DAZ on SPU worker threads */
 #include "../../include/ps3emu/boot_log.h"
 #include "des_verbose_log.h"   /* DES_VLOG: per-event logs, opt-in */
 /* spu_workload.c — SPU workload / task dispatch registry (see spu_workload.h).
@@ -1383,6 +1384,7 @@ static spu_async_job* spu_pool_park(spu_pool_worker* w)
 }
 static DWORD WINAPI spu_async_thread(LPVOID p) {
     ps3_thread_name("spu job");
+    spu_fp_env_enter_spu_thread();   /* Round 37: FTZ/DAZ, SPU worker only */
     const int prof_slot = spu_prof_register("spu-job", -1);   /* [SPU-PROF] CPU% row */
 #ifdef PS3RECOMP_UWP
     /* Keep pooled SPU workers below the UI and audio mixer. Applies to every
@@ -1558,6 +1560,7 @@ static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_
 static void* spu_async_thread(void* p)
 {
     ps3_thread_name("spu job");
+    spu_fp_env_enter_spu_thread();   /* Round 37: FTZ/DAZ, SPU worker only */
     uintptr_t lo, hi;
     spu_self_stack(&lo, &hi);
     spu_pool_worker w = { .cv_ready = 0, .job = NULL, .next = NULL };

@@ -72,6 +72,8 @@ void spu_coh_notify_write(uint32_t ea);
  * transient (stack-allocated) spu_context goes out of scope. */
 void spu_coh_unregister(spu_context* ctx);
 void spu_coh_forget_range(uintptr_t lo, uintptr_t hi);  /* thread exit */
+/* Round 37: any reserved line in [a0,a1] (inclusive)? 0 = none, exact. */
+int  spu_coh_range_reserved(uint32_t a0, uint32_t a1);
 /* As above, but leaves `self`'s own reservation alone: an SPU's own MFC
  * write does not cost it its reservation on hardware. */
 void spu_coh_notify_write_except(uint32_t ea, const void* self);

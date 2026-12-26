@@ -1040,6 +1040,31 @@ else:
             pass
 
 print()
+print("== SPU coherency range test and SPU worker FTZ/DAZ helper ==")
+_rf_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _rf_cc is None:
+    print("  skip no host C compiler; SPU range/FTZ test not run")
+else:
+    _rf_spu = os.path.join(ROOT, "ps3recomp", "runtime", "spu")
+    _rf_test = os.path.join(_rf_spu, "tests", "test_spu_range_ftz.c")
+    _rf_exe = os.path.join(_rf_spu, "tests", ".spu_range_ftz_test_bin")
+    _rf_build = subprocess.run([_rf_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        "-I" + _rf_spu, _rf_test, "-o", _rf_exe, "-lm"], capture_output=True, text=True)
+    if _rf_build.returncode != 0:
+        check(False, "SPU range/FTZ test did not compile: " + _rf_build.stderr.strip()[:500])
+    else:
+        _rf_run = subprocess.run([_rf_exe], capture_output=True, text=True, timeout=120)
+        for _ln in _rf_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_rf_run.returncode == 0,
+              "spu_coh_range_bits (the code under spu_coh_range_reserved) matches a brute-force scan; "
+              "worker FTZ/DAZ sets MXCSR 0x8040 and DES_SPU_FTZ=0 leaves it alone")
+    try:
+        os.remove(_rf_exe)
+    except OSError:
+        pass
+
+print()
 print("== VP vertex strides (4/8/16 slots) and VCACHE byte hash: host gates ==")
 _vtx_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 _vtx_inc = os.path.join(ROOT, "ps3recomp", "libs", "video")

@@ -7256,6 +7256,29 @@ out:
     return ok;
 }
 
+/* Round 37: CREATE_NOT_ZEROED for a DEFAULT-heap texture that the next pass overwrites in full (the
+ * screen copy and the post-process source, both CopyResource'd from the backbuffer right after creation).
+ * The driver zeroes a fresh heap otherwise, which is pure wasted bandwidth for these. If the device refuses
+ * the flag, retry once with D3D12_HEAP_FLAG_NONE; every other heap creation keeps its flags. */
+#ifndef D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+#define D3D12_HEAP_FLAG_CREATE_NOT_ZEROED ((D3D12_HEAP_FLAGS)0x1000)
+#endif
+static HRESULT rsx_create_overwritten_tex(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp,
+                                          const D3D12_RESOURCE_DESC* rd, D3D12_RESOURCE_STATES state,
+                                          void** out)
+{
+    static int s_nz_logged = 0;
+    HRESULT hr = dev->lpVtbl->CreateCommittedResource(dev, hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, rd,
+                                                      state, NULL, &IID_ID3D12Resource, out);
+    if (FAILED(hr)) {
+        if (!s_nz_logged) { s_nz_logged = 1;
+            D3D_LOG("[D3D12] CREATE_NOT_ZEROED refused (0x%08lX); retrying with HEAP_FLAG_NONE\n", (unsigned long)hr); }
+        hr = dev->lpVtbl->CreateCommittedResource(dev, hp, D3D12_HEAP_FLAG_NONE, rd,
+                                                  state, NULL, &IID_ID3D12Resource, out);
+    }
+    return hr;
+}
+
 /* The swapchain-sized copy (slot 0) and, when two passes run, the mid target (slot 1, RTV).
  * Recreated when the swapchain size changes; mid is released whenever it is not needed. */
 static int post_ensure(u32 w, u32 h, int two)
@@ -7273,9 +7296,8 @@ static int post_ensure(u32 w, u32 h, int two)
         rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
-                s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.post_src))) {
+        if (FAILED(rsx_create_overwritten_tex(s_d3d.device, &hp, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                (void**)&s_d3d.post_src))) {
             s_d3d.post_src = NULL;
             return 0;
         }
@@ -7450,10 +7472,8 @@ static void screen_copy_capture(u32 fi)
                 td.DepthOrArraySize = 1; td.MipLevels = 1;
                 td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
                 td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
-                        s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
-                        &IID_ID3D12Resource, (void**)&s_screen_copy)))
+                if (FAILED(rsx_create_overwritten_tex(s_d3d.device, &hp, &td,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (void**)&s_screen_copy)))
                     s_screen_copy = NULL;
             }
             if (s_screen_copy) {

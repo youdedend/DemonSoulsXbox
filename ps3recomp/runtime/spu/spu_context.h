@@ -31,6 +31,15 @@ extern "C" {
 #  define SPU_ALIGN16 __attribute__((aligned(16)))
 #endif
 
+/* Round 37: 64-byte alignment = one Zen 2 cache line, for static hot shared counters only (a writer on one core
+ * does not share a line with an unrelated word another core polls). NOT for spu_context members: the struct is
+ * malloc/calloc'd (spu_raw.c, spurs_policy.c, lv2_register.c), which only guarantees 16 bytes on Windows. */
+#if defined(_MSC_VER)
+#  define SPU_ALIGN64 __declspec(align(64))
+#else
+#  define SPU_ALIGN64 __attribute__((aligned(64)))
+#endif
+
 /* Out-of-line debug probes: keep them out of the hot path. MSVC C has no
  * __attribute__ spelling (CI covers Windows with clang-cl, which accepts
  * both), so the MSVC dialect is __declspec(noinline) and drops `cold`. */
@@ -1049,6 +1058,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
 extern volatile int g_spu_direct;                /* spu_drain.c: -1 unread, 0 off, 1 on */
 extern uint8_t g_spu_stack_reset_hint[1024];     /* spu_channels.c, by (entry >> 2) & 1023 */
 void spu_direct_init(void);
+
 #if defined(__clang__) && defined(__has_attribute)
 #  if __has_attribute(musttail)
 #    define SPU_DIRECT_TAILCALLS 1

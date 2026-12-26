@@ -573,17 +573,15 @@ static inline void mfc_put_coherent(spu_context* spu, uint64_t ea, uint8_t* ea_p
             extern void spu_lockline_lock(void);
             extern void spu_lockline_unlock(void);
             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+            extern int spu_coh_range_reserved(uint32_t, uint32_t);   /* Round 37 (spu_coherency.c) */
             /* fix 77: g_spu_lockguard_gate is 0 only while the check is a no-op. */
             if (g_spu_lockguard_gate)
                 spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
             uint32_t a0 = (uint32_t)ea & ~127u;
             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
-            int span_reserved = 0;
-            for (uint32_t a = a0; ; a += 128u) {
-                /* fix 77: the bitmap test inline (spu_coh_bitmap.h), re-read each time. */
-                if (spu_coh_line_reserved_now(a)) { span_reserved = 1; break; }
-                if (a == a1) break;
-            }
+            /* Round 37: one range test over the span (was a per-line loop). The bitmap is only ever set, so 0 means no
+             * line of the span is reserved right now and the copy below needs no lock. */
+            const int span_reserved = spu_coh_range_reserved(a0, a1);
             /* Lines the unlocked pass left for the locked one: a 16 KiB
              * transfer spans at most 129 lines. */
             uint64_t locked_lines[3] = {0, 0, 0};
