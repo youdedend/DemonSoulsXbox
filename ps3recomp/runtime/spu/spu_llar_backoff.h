@@ -71,11 +71,29 @@ static inline int spu_llar_backoff_step(spu_llar_bo_state* s, uint32_t ea, int l
 enum {
     SPU_LLAR_YI_NONE   = 0,
     SPU_LLAR_YI_PAUSE  = 1,   /* a CPU pause hint only */
-    SPU_LLAR_YI_SWITCH = 2    /* a pause hint plus a yield to a ready thread */
+    SPU_LLAR_YI_SWITCH = 2,   /* a pause hint plus a yield to a ready thread */
+    SPU_LLAR_YI_WAIT   = 3    /* Round 33: park on the line's generation slot (DES_SPU_LLAR_WAIT) */
 };
 
-/* One GETLLAR for the yield-only relief. Pure: no host calls, the caller acts on the return value. */
-static inline int spu_llar_yield_step(spu_llar_bo_state* s, uint32_t ea, int line_changed)
+/* ---- WAIT relief (DES_SPU_LLAR_WAIT, Round 33) ----------------------------------------------------------------
+ *
+ * Past SPU_LLAR_YI_WAIT_AT unchanged reads (the yield-only relief has been running since SPU_LLAR_YI_START), a spin
+ * on an unchanged line stops yielding and parks on the line's generation slot until a lockline write bumps it, or
+ * for at most one millisecond. The generation table and the wait itself live in spu_channels.c; this header holds
+ * the pure decisions so they are unit-tested on Linux (tests/test_llar_backoff.c).
+ *
+ *   - the slot is (ea >> 7) & 63: 64 lines share each slot, so a bump can wake a waiter for another line. That is
+ *     harmless: the waiter re-checks its own line and waits again;
+ *   - the waiter snapshots the slot, then checks its line, then re-reads the slot. It waits only when the line is
+ *     unchanged AND the slot did not move. A writer bumps the slot after its store, so a write that lands after the
+ *     snapshot either moves the slot (no wait) or is seen by the line check (no wait) -- no lost wake-up. */
+#define SPU_LLAR_YI_WAIT_AT     8192u
+#define SPU_LLAR_GEN_SLOTS      64u
+#define SPU_LLAR_WAIT_MAX_MS    1u      /* the fallback timeout: a PPU plain store (no bump) is seen within 1 ms */
+
+/* One GETLLAR for the yield-only relief, with the WAIT step. wait_on = DES_SPU_LLAR_WAIT. With wait_on 0 this is the
+ * yield-only step exactly. Pure: no host calls, the caller acts on the return value. */
+static inline int spu_llar_yield_step_w(spu_llar_bo_state* s, uint32_t ea, int line_changed, int wait_on)
 {
     if (ea != s->last_ea || line_changed) {
         s->last_ea = ea;
@@ -84,8 +102,27 @@ static inline int spu_llar_yield_step(spu_llar_bo_state* s, uint32_t ea, int lin
     }
     if (s->unchanged < UINT32_MAX) s->unchanged++;
     if (s->unchanged < SPU_LLAR_YI_START) return SPU_LLAR_YI_NONE;
+    if (wait_on && s->unchanged >= SPU_LLAR_YI_WAIT_AT) return SPU_LLAR_YI_WAIT;
     if ((s->unchanged & (SPU_LLAR_YI_SWITCH_EVERY - 1u)) == 0u) return SPU_LLAR_YI_SWITCH;
     return SPU_LLAR_YI_PAUSE;
+}
+
+/* The yield-only step as before the WAIT relief existed. */
+static inline int spu_llar_yield_step(spu_llar_bo_state* s, uint32_t ea, int line_changed)
+{
+    return spu_llar_yield_step_w(s, ea, line_changed, 0);
+}
+
+/* Generation slot of a guest line. */
+static inline uint32_t spu_llar_gen_slot(uint32_t ea)
+{
+    return (ea >> 7) & (SPU_LLAR_GEN_SLOTS - 1u);
+}
+
+/* Wait decision, taken after the snapshot: only when the line is unchanged and the slot has not moved. */
+static inline int spu_llar_gen_wait_needed(int line_changed, uint32_t gen_snap, uint32_t gen_now)
+{
+    return !line_changed && gen_snap == gen_now;
 }
 
 #endif /* PS3RECOMP_SPU_LLAR_BACKOFF_H */

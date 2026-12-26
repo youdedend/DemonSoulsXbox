@@ -16,6 +16,10 @@
 #include <string.h>
 
 #define RSX_VCH_PRIME 1099511628211ull   /* FNV-1a 64-bit prime (odd: a bijection mod 2^64) */
+/* Lane decorrelation constants, shared by rsx_vc_hash_bytes and rsx_vc_hash_small (Round 33). */
+#define RSX_VCH_L1 0x9E3779B97F4A7C15ull
+#define RSX_VCH_L2 0xC2B2AE3D27D4EB4Full
+#define RSX_VCH_L3 0x165667B19E3779F9ull
 
 static inline uint64_t rsx_vch_load64(const uint8_t* p)
 {
@@ -35,9 +39,9 @@ static inline uint64_t rsx_vc_hash_bytes(const uint8_t* p, uint64_t n, uint64_t 
 {
     /* Four lanes seeded from h, decorrelated by odd constants. */
     uint64_t a0 = h;
-    uint64_t a1 = h ^ 0x9E3779B97F4A7C15ull;
-    uint64_t a2 = h ^ 0xC2B2AE3D27D4EB4Full;
-    uint64_t a3 = h ^ 0x165667B19E3779F9ull;
+    uint64_t a1 = h ^ RSX_VCH_L1;
+    uint64_t a2 = h ^ RSX_VCH_L2;
+    uint64_t a3 = h ^ RSX_VCH_L3;
     while (n >= 32) {
         a0 = rsx_vch_step(a0, rsx_vch_load64(p));
         a1 = rsx_vch_step(a1, rsx_vch_load64(p + 8));
@@ -70,6 +74,25 @@ static inline uint64_t rsx_vc_hash_bytes(const uint8_t* p, uint64_t n, uint64_t 
         x ^= *p++;
         x *= RSX_VCH_PRIME;
     }
+    return x;
+}
+
+/* Round 33: inline fast path for the 4/8/12/16-byte attribute windows that vc_span_hash hashes ~16 times per draw.
+ * Exactly rsx_vc_hash_bytes(p, nb, h) for nb in {4, 8, 12, 16} (no 32-byte block: lanes fold, then the tail). Any
+ * other nb: the caller must use rsx_vc_hash_bytes. Loads go through memcpy, so any alignment is safe. */
+static inline uint64_t rsx_vc_hash_small(const uint8_t* p, uint32_t nb, uint64_t h)
+{
+    uint64_t x = h;
+    x = rsx_vch_step(x, h ^ RSX_VCH_L1);
+    x = rsx_vch_step(x, h ^ RSX_VCH_L2);
+    x = rsx_vch_step(x, h ^ RSX_VCH_L3);
+    if (nb >= 16) {                       /* the 16-byte tail loop runs once */
+        x = rsx_vch_step(x, rsx_vch_load64(p));
+        x = rsx_vch_step(x, rsx_vch_load64(p + 8));
+        p += 16; nb -= 16;
+    }
+    if (nb >= 8) { x = rsx_vch_step(x, rsx_vch_load64(p)); p += 8; nb -= 8; }
+    if (nb >= 4) { uint32_t w; memcpy(&w, p, 4); x = rsx_vch_step(x, (uint64_t)w); }
     return x;
 }
 

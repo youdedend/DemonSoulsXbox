@@ -614,6 +614,8 @@ static SPU_NOINLINE_COLD void spu_coh_stats_note(uint32_t line)
 
 /* from_ppu: a plain PPU store (spu_coh_notify_write_ppu). A parameter rather than a global set
  * around the call, so the notifier touches no shared flag (fix 77). */
+void spu_llar_gen_bump(uint32_t ea);   /* spu_channels.c: Round 33 WAIT relief generation slot */
+
 static inline __attribute__((always_inline)) void spu_coh_notify_write_impl(uint32_t ea, int from_ppu)
 {
     uint32_t line = ea & ~127u;
@@ -624,6 +626,9 @@ static inline __attribute__((always_inline)) void spu_coh_notify_write_impl(uint
     spu_coh_wake_watches(line);
     spu_context* hs[SPU_COH_SLOTS];
     const int nh = spu_coh_holders(line, hs);   /* fix 67 */
+    /* Round 33: every lockline write bumps its generation slot (after the store and the writer fence above), so a
+     * GETLLAR parked on the line wakes at once. Before the holder early-out: a line nobody holds still wakes waiters. */
+    spu_llar_gen_bump(ea);
     if (nh == 0) { if (s_coh_stats) s_coh_skips++; return; }   /* fix 77: read only by the stats line */
     if (s_coh_stats) s_coh_walks++;
     spu_coh_entry* entry = s_coh_ctxs; int hi = 0;

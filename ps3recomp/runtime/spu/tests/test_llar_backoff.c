@@ -117,6 +117,41 @@ int main(void)
     spu_llar_yield_step(&o, EA_A, 0);
     CHECK(o.unchanged == 0 && o.last_ea == EA_A);
 
+    /* Round 33: WAIT relief. Below SPU_LLAR_YI_WAIT_AT the step is the yield-only step (SWITCH every 4096); from the
+     * threshold on, with wait_on set, it returns WAIT. With wait_on 0 it never does. */
+    {
+        spu_llar_bo_state w = SPU_LLAR_BO_STATE_INIT;
+        CHECK(spu_llar_yield_step_w(&w, EA_A, 0, 1) == SPU_LLAR_YI_NONE);    /* first read: a reset */
+        int first_wait = -1, waits = 0, sw = 0, bad = 0;
+        for (unsigned i = 1; i <= 9000; i++) {
+            int r = spu_llar_yield_step_w(&w, EA_A, 0, 1);
+            if (r == SPU_LLAR_YI_WAIT) { waits++; if (first_wait < 0) first_wait = (int)i; }
+            if (r == SPU_LLAR_YI_SWITCH) sw++;
+            if (r == SPU_LLAR_YI_PAUSE && w.unchanged >= SPU_LLAR_YI_WAIT_AT) bad++;
+        }
+        CHECK(first_wait == (int)SPU_LLAR_YI_WAIT_AT);   /* the read that reaches 8192 is the first WAIT */
+        CHECK(waits == 9000 - (int)SPU_LLAR_YI_WAIT_AT + 1);
+        CHECK(sw == 4 && bad == 0);                       /* SWITCH at 4096, 5120, 6144, 7168; WAIT from 8192 */
+        spu_llar_bo_state off = SPU_LLAR_BO_STATE_INIT;
+        spu_llar_yield_step_w(&off, EA_A, 0, 0);
+        int any = 0;
+        for (unsigned i = 0; i < 9000; i++) if (spu_llar_yield_step_w(&off, EA_A, 0, 0) == SPU_LLAR_YI_WAIT) any = 1;
+        CHECK(!any);                                      /* DES_SPU_LLAR_WAIT=0 path: never WAIT */
+        CHECK(spu_llar_yield_step(&o, EA_A, 1) == SPU_LLAR_YI_NONE);      /* the plain step is unchanged */
+    }
+
+    /* Generation slots: 64 slots over the 128 B line index, so a line and the one 8 KB later share a slot. */
+    CHECK(spu_llar_gen_slot(0x01B51080u) == ((0x01B51080u >> 7) & 63u));
+    CHECK(spu_llar_gen_slot(0x0u) == 0u && spu_llar_gen_slot(0x80u) == 1u);
+    CHECK(spu_llar_gen_slot(0x80u) == spu_llar_gen_slot(0x80u + 64u * 128u));
+    CHECK(spu_llar_gen_slot(0xFFFFFFFFu) < SPU_LLAR_GEN_SLOTS);
+
+    /* Recheck rule: wait only when the line is unchanged and the slot did not move. */
+    CHECK(spu_llar_gen_wait_needed(0, 5u, 5u) == 1);
+    CHECK(spu_llar_gen_wait_needed(0, 5u, 6u) == 0);  /* a bump landed after the snapshot: no wait */
+    CHECK(spu_llar_gen_wait_needed(1, 5u, 5u) == 0);  /* the line changed: no wait */
+    CHECK(spu_llar_gen_wait_needed(1, 5u, 6u) == 0);
+
     printf("test_llar_backoff: %d checks, %d failures\n", checks, fails);
     printf(fails ? "FAILED\n" : "ok all llar backoff checks\n");
     return fails ? 1 : 0;

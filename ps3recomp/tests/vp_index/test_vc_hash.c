@@ -197,6 +197,25 @@ int main(void)
     printf("hash 700 KB: old %.3f ms (%.0f MB/s), new %.3f ms (%.0f MB/s), speed-up %.2fx (ASan/UBSan build: indicative only)\n",
            best_old * 1e3, BIG / best_old / 1e6, best_new * 1e3, BIG / best_new / 1e6, best_old / best_new);
 
+    /* Round 33: rsx_vc_hash_small must equal rsx_vc_hash_bytes for nb 4/8/12/16, at every alignment and seed. */
+    {
+        static uint8_t buf[64];
+        uint64_t seed_s = 0x1234567ull;
+        int eq = 1;
+        for (unsigned trial = 0; trial < 2000; trial++) {
+            for (unsigned i = 0; i < sizeof buf; i++) { seed_s = seed_s * 6364136223846793005ull + 1442695040888963407ull; buf[i] = (uint8_t)(seed_s >> 56); }
+            const uint32_t nbs[4] = { 4, 8, 12, 16 };
+            for (unsigned k = 0; k < 4; k++)
+                for (unsigned off = 0; off < 8; off++) {
+                    const uint64_t h0 = (uint64_t)trial * 0x9E3779B97F4A7C15ull ^ off;
+                    if (rsx_vc_hash_small(buf + off, nbs[k], h0) != rsx_vc_hash_bytes(buf + off, nbs[k], h0)) eq = 0;
+                }
+        }
+        CHECK(eq);
+        CHECK(rsx_vc_hash_small(buf, 4, 0) == rsx_vc_hash_bytes(buf, 4, 0));
+        CHECK(rsx_vc_hash_small(buf, 16, 7) == rsx_vc_hash_bytes(buf, 16, 7));
+    }
+
     printf("test_vc_hash: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

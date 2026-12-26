@@ -1014,6 +1014,61 @@ static __attribute__((noinline)) void spu_llar_yi_wait(int act)
     }
 }
 
+/* ---- WAIT relief (DES_SPU_LLAR_WAIT, Round 33): generation table -------------------------------------------------
+ * spu_llar_gen_bump runs on every lockline write (spu_coh_notify_write_impl, spu_coherency.c). It is one atomic add,
+ * plus a WakeByAddressAll only when a waiter is registered on the slot. spu_llar_gen_wait is the only sleeper, and it
+ * runs after the unlock. Never Sleep(): a timed WaitOnAddress, at most SPU_LLAR_WAIT_MAX_MS. */
+static volatile uint32_t s_llar_gen[SPU_LLAR_GEN_SLOTS];
+static volatile uint32_t s_llar_waiters[SPU_LLAR_GEN_SLOTS];
+
+void spu_llar_gen_bump(uint32_t ea)
+{
+    const uint32_t slot = spu_llar_gen_slot(ea);
+    __atomic_add_fetch(&s_llar_gen[slot], 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_llar_waiters[slot], __ATOMIC_SEQ_CST)) {
+#ifdef _WIN32
+        WakeByAddressAll((void*)&s_llar_gen[slot]);
+#endif
+    }
+}
+
+/* DES_SPU_LLAR_WAIT: default on under _WIN32 (the UWP build too), off elsewhere. 0 turns it off (the yield-only relief
+ * stays), 1 turns it on. Read once and cached. */
+static inline int spu_llar_wait_on(void)
+{
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("DES_SPU_LLAR_WAIT");
+#ifdef _WIN32
+        v = (e && *e == '0') ? 0 : 1;
+#else
+        v = (e && *e == '1') ? 1 : 0;
+#endif
+        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* The WAIT action (after the line lock is released). Snapshot the slot, then check the line, then re-read the slot:
+ * wait only when the line is unchanged and the slot has not moved (spu_llar_gen_wait_needed). */
+static __attribute__((noinline)) void spu_llar_gen_wait(spu_context* ctx, uint32_t ea, const uint8_t* mem)
+{
+    const uint32_t slot = spu_llar_gen_slot(ea);
+    __atomic_add_fetch(&s_llar_waiters[slot], 1u, __ATOMIC_SEQ_CST);
+    const uint32_t g = __atomic_load_n(&s_llar_gen[slot], __ATOMIC_SEQ_CST);
+    const int changed = memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) != 0;
+    const uint32_t now = __atomic_load_n(&s_llar_gen[slot], __ATOMIC_SEQ_CST);
+    if (spu_llar_gen_wait_needed(changed, g, now)) {
+#ifdef _WIN32
+        WaitOnAddress((volatile void*)&s_llar_gen[slot], (void*)&g, sizeof g, SPU_LLAR_WAIT_MAX_MS);
+#else
+        sched_yield();   /* not reached by default: DES_SPU_LLAR_WAIT is off off-Windows */
+#endif
+    }
+    __atomic_sub_fetch(&s_llar_waiters[slot], 1u, __ATOMIC_SEQ_CST);
+}
+
 /* fix 114: spu_mfc_atomic after its classification, shared by spu_mfc_atomic and the lifted-code entries
  * spu_wrch_mfc_getllar / spu_wrch_mfc_putllc / spu_wrch_light. One function, so its function-local
  * statics (the PS3_LOG_FIRST caps, the [spu-spin] counter) stay one object whichever entry inlines it.
@@ -1186,8 +1241,9 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
           if (__builtin_expect(act != SPU_LLAR_BO_NONE, 0)) spu_llar_bo_wait(act); }
         /* Yield-only relief (DES_SPU_LLAR_YIELD): only when the opt-in backoff is off, so the two never both act. */
         if (!bo_on && spu_llar_yield_on()) {
-            const int yi = spu_llar_yield_step(&t_llar_yi, ea, line_changed);
-            if (__builtin_expect(yi != SPU_LLAR_YI_NONE, 0)) spu_llar_yi_wait(yi);
+            const int yi = spu_llar_yield_step_w(&t_llar_yi, ea, line_changed, spu_llar_wait_on());
+            if (__builtin_expect(yi == SPU_LLAR_YI_WAIT, 0)) spu_llar_gen_wait(ctx, ea, mem);
+            else if (__builtin_expect(yi != SPU_LLAR_YI_NONE, 0)) spu_llar_yi_wait(yi);
         }
         /* SPU_LLARWATCH (fix 77: out of line). */
         if (spu_wrch_diag_on()) spu_atomic_diag_llarwatch(ctx, ea, lsa, ls, mem);

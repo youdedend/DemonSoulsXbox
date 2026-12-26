@@ -11439,7 +11439,10 @@ static u64 vc_span_hash(const VCEntry* e)
         const u32 stride = e->a_stride[a], nb = e->a_bytes[a];
         for (u32 j = 0; j < VC_SAMPLES; j++) {
             const u64 p = ea + (u64)(e->samp_v[j] - e->vmin) * stride;
-            h = rsx_vc_hash_bytes(vm_base + p, nb, h);   /* raw: the span is timed as a whole */
+            /* Raw: the span is timed as a whole. Round 33: 4/8/12/16-byte windows take the inline path (same value). */
+            h = (nb == 4u || nb == 8u || nb == 12u || nb == 16u)
+                ? rsx_vc_hash_small(vm_base + p, nb, h)
+                : rsx_vc_hash_bytes(vm_base + p, nb, h);
         }
     }
     if (perf_on()) s_vt_hash_tsc += vt_tsc() - _sh0;

@@ -261,8 +261,11 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
      * under a race cannot change which site is at the top of a 30k-per-second
      * poll. */
     { static long s_pt = -1;
+      /* Round 33: default 10 s while PERF is on (PERF unset or nonzero), so the Xbox log names the poll sites
+       * without a setting. PS3_POLLTOP=0 still disables it, and PERF=0 turns the default off. */
       if (s_pt < 0) { const char* e = getenv("PS3_POLLTOP");
-                      s_pt = e ? (long)strtoul(e, 0, 10) : 0;
+                      const char* pf = getenv("PERF");
+                      s_pt = e ? (long)strtoul(e, 0, 10) : ((pf && atoi(pf) == 0) ? 0 : 10);
                       if (s_pt < 0) s_pt = 0; }
       if (s_pt > 0) {
         enum { PT_MAX = 128 };
