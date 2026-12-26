@@ -2430,6 +2430,13 @@ static void fifo_hot_method(u32 cm)   /* cm = method & 0x1FFC */
     else if (cm == 0x1808u) s_fh.be++;                                        /* SET_BEGIN_END */
     else s_fh.oth++;
 }
+/* Round 31: one call per FIFO command, made where the header is decoded so every fast path (the
+ * VP run, the live-method runs, the per-word loop) sees the same count. Integer increments only. */
+static void fifo_hot_run(u32 method, int incr, u32 count)
+{
+    for (u32 i = 0; i < count; i++)
+        fifo_hot_method((incr ? method + i * 4u : method) & 0x1FFCu);
+}
 static void fifo_hot_flip(void)
 {
     extern unsigned long long ps3_ms_now(void);
@@ -3138,6 +3145,8 @@ static void gcm_rsx_process_fifo_unlocked_body(void)
             }
             static int s1_2d = -1;
             if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
+            if (count && (subch == 0 || (subch == 1 && !s1_2d)) && fifo_hot_on())
+                fifo_hot_run(method, type == 0, count);
             /* A run of 3D methods inside one 1 MB IO page, with no per-word
              * diagnostic on: its words are contiguous in guest memory, so the
              * offset is translated once and the per-word checks below, none of
@@ -3374,7 +3383,6 @@ static void gcm_rsx_process_fifo_unlocked_body(void)
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
-                    if (fifo_hot_on()) fifo_hot_method(m & 0x1FFCu);
                     gcm_3d_method(&s_state, m, vm_read32(dea), legacy_state_live);
                 } else
                     gcm_2d_method(subch, m, vm_read32(dea));

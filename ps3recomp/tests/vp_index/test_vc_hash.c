@@ -1,7 +1,7 @@
 /* Host test: VCACHE byte hash (rsx_vc_hash.h). Round 30, Task 2.
  * Checks determinism, seed chaining, that every single-bit change of the input changes the
  * hash (each step is a bijection in each input word), unaligned loads under ASan, and reports the
- * speed against the previous serial 8-byte loop. */
+ * speed against the previous serial 8-byte loop. Round 31: rsx_vc_hash_sampled checks. */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -105,6 +105,95 @@ int main(void)
         if (t1 - t0 < best_new) best_new = t1 - t0;
     }
     free(ib);
+    /* Round 31: rsx_vc_hash_sampled. */
+    {
+        /* n <= 256 is exactly the full hash, for every length and seed. */
+        uint8_t* sb = malloc(256 + 8);
+        for (unsigned i = 0; i < 256 + 8; i++) sb[i] = (uint8_t)rnd();
+        int exact = 1;
+        for (unsigned n = 0; n <= 256; n++)
+            for (unsigned off = 0; off < 3; off++)
+                if (rsx_vc_hash_sampled(sb + off, n, 0x77u + n) != rsx_vc_hash_bytes(sb + off, n, 0x77u + n))
+                    exact = 0;
+        CHECK(exact);
+        free(sb);
+    }
+    {
+        /* n > 256: the length is mixed in, so a prefix of a longer buffer does not alias it. */
+        enum { SN = 4096 };
+        uint8_t* sb = malloc(SN);
+        for (unsigned i = 0; i < SN; i++) sb[i] = (uint8_t)rnd();
+        CHECK(rsx_vc_hash_sampled(sb, 1000, 5) != rsx_vc_hash_sampled(sb, 1001, 5));
+        CHECK(rsx_vc_hash_sampled(sb, 1000, 5) == rsx_vc_hash_sampled(sb, 1000, 5));
+        CHECK(rsx_vc_hash_sampled(sb, 1000, 5) != rsx_vc_hash_sampled(sb, 1000, 6));
+
+        /* Mutation: every sampled byte must move the hash. Head 0..63, tail n-64..n-1, and each
+         * interior window (start 64 + (n-160)*k/5, 32 bytes) at its first and last byte. */
+        int det_ok = 1; int checked = 0;
+        const unsigned ns[] = { 257, 300, 1000, 4096 };
+        for (unsigned q = 0; q < sizeof ns / sizeof ns[0]; q++) {
+            const unsigned n = ns[q];
+            uint8_t* b = malloc(n);
+            for (unsigned i = 0; i < n; i++) b[i] = (uint8_t)rnd();
+            const uint64_t base = rsx_vc_hash_sampled(b, n, 0xABCDu);
+            unsigned pos[64 + 64 + 12 + 2];
+            unsigned np = 0;
+            for (unsigned i = 0; i < 64; i++) pos[np++] = i;
+            for (unsigned i = n - 64; i < n; i++) pos[np++] = i;
+            for (unsigned k = 0; k < 6; k++) {
+                const unsigned st = 64 + (unsigned)(((uint64_t)(n - 160) * k) / 5);
+                pos[np++] = st; pos[np++] = st + 31;
+            }
+            for (unsigned j = 0; j < np; j++) {
+                for (unsigned bit = 0; bit < 8; bit += 3) {     /* bits 0,3,6 */
+                    b[pos[j]] ^= (uint8_t)(1u << bit);
+                    checked++;
+                    if (rsx_vc_hash_sampled(b, n, 0xABCDu) == base) det_ok = 0;
+                    b[pos[j]] ^= (uint8_t)(1u << bit);
+                }
+            }
+            free(b);
+        }
+        CHECK(det_ok);
+        CHECK(checked > 0);
+
+        /* Unaligned starts over the sampled path: ASan checks every window stays in bounds. */
+        uint8_t* big = malloc(4096 + 8);
+        for (unsigned i = 0; i < 4096 + 8; i++) big[i] = (uint8_t)rnd();
+        int ua_ok = 1;
+        for (unsigned off = 0; off < 8; off++)
+            for (unsigned n = 250; n <= 2000; n += 37) {
+                uint8_t* copy = malloc(n);
+                memcpy(copy, big + off, n);
+                if (rsx_vc_hash_sampled(big + off, n, 9) != rsx_vc_hash_sampled(copy, n, 9)) ua_ok = 0;
+                free(copy);
+            }
+        CHECK(ua_ok);
+        free(big);
+        free(sb);
+    }
+    {
+        /* Benchmark: 700 KB (one frame of index bytes). Full loop vs sampled, best of 5. */
+        enum { BIGS = 700 * 1024 };
+        uint8_t* ib = malloc(BIGS);
+        for (unsigned i = 0; i < BIGS; i++) ib[i] = (uint8_t)rnd();
+        volatile uint64_t sink2 = 0;
+        /* Batches of 2000 sampled calls, so the clock resolution does not read the 320-byte hash as 0. */
+        enum { BATCH = 2000 };
+        double bf = 1e9, bs = 1e9;
+        for (int r = 0; r < 5; r++) {
+            double t0 = now_s(); sink2 ^= rsx_vc_hash_bytes(ib, BIGS, 1); double t1 = now_s();
+            if (t1 - t0 < bf) bf = t1 - t0;
+            t0 = now_s();
+            for (int k = 0; k < BATCH; k++) sink2 ^= rsx_vc_hash_sampled(ib, BIGS, (uint64_t)k);
+            t1 = now_s();
+            if ((t1 - t0) / BATCH < bs) bs = (t1 - t0) / BATCH;
+        }
+        free(ib);
+        printf("sampled vs full on 700 KB: full %.4f ms per call, sampled %.6f ms per call, speed-up %.0fx (sampled reads at most 320 B)\n",
+               bf * 1e3, bs * 1e3, bs > 0 ? bf / bs : 0.0);
+        CHECK(bs < bf);
+    }
     printf("hash 700 KB: old %.3f ms (%.0f MB/s), new %.3f ms (%.0f MB/s), speed-up %.2fx (ASan/UBSan build: indicative only)\n",
            best_old * 1e3, BIG / best_old / 1e6, best_new * 1e3, BIG / best_new / 1e6, best_old / best_new);
 

@@ -1129,8 +1129,10 @@ static u32 s_duck_off = 0;   /* as RESOLVED (what the uploader sees)   */
 static double s_perf_tex = 0.0, s_perf_frame = 0.0, s_perf_vtx = 0.0, s_perf_rf = 0.0;
 /* Round 30: [VTX-SPLIT] accumulators, TSC ticks, counted only under perf_on(). Converted to ms at the
  * 5 s print from that window's own TSC-to-wall ratio (no separate calibration). */
-static u64    s_vt_dec_tsc, s_vt_dec_q_tsc, s_vt_hash_tsc, s_vt_quad_tsc;
-static int    s_vt_inq;                 /* 1 while a quad producer runs (its decode counts as quad time) */
+static u64    s_vt_dec_tsc, s_vt_hash_tsc, s_vt_check_tsc, s_vt_quad_tsc;
+/* Round 31: the four parts are disjoint. dec: read_vp_vertex. hash: every hash timed here (index key,
+ * span hash, bulk hash). check: vc_lookup minus the hashing inside it. quad: quad producers minus the
+ * three above. [GUEST-PROF] vertex-expand (g_gp_vtx) is the total; the residual is "other". */
 static u64    s_vt_win_tsc0;
 static double s_vt_win_q0;
 static double s_vt_ms_per_tick;
@@ -1148,6 +1150,15 @@ static inline u64 vt_tsc(void)
 #endif
 }
 static double vt_ms(u64 ticks) { return (double)ticks * s_vt_ms_per_tick * 1000.0; }
+typedef struct { u64 t, d, h, c; } VtSnap;
+static VtSnap vt_snap(void) { VtSnap r = { vt_tsc(), s_vt_dec_tsc, s_vt_hash_tsc, s_vt_check_tsc }; return r; }
+/* Adds this window's wall time minus the decode, hash and check time that happened inside it. */
+static void vt_quad_end(VtSnap a)
+{
+    const u64 w = vt_tsc() - a.t;
+    const u64 inner = (s_vt_dec_tsc - a.d) + (s_vt_hash_tsc - a.h) + (s_vt_check_tsc - a.c);
+    s_vt_quad_tsc += w > inner ? w - inner : 0;
+}
 /* [GUEST-PROF] window (5 s wall clock, never reset by the 20-frame [PERF]). */
 static double g_gp_vtx = 0.0, g_gp_rf = 0.0, g_gp_t0 = 0.0;
 /* [GUEST-PROF] split (cellGcmSys.c): nested leaf adds, the FIFO walker's own
@@ -9607,21 +9618,22 @@ prep_reuse_done:
                     (double)s_vc_look / nfr, (double)s_vc_hit / nfr,
                     s_vc_look ? 100.0 * (double)s_vc_hit / (double)s_vc_look : 0.0,
                     s_vtx_fills ? (double)s_vtx_fetch / (double)s_vtx_fills : 0.0, 10);
-            {   /* Round 30: [VTX-SPLIT] vertex expand per frame. Disjoint parts: decode (all paths), quad
-                 * (quad producers, decode excluded), vc_hash (VCACHE hashing), other (non-quad producers,
-                 * decode and hash excluded: a residual). */
+            {   /* Round 31: [VTX-SPLIT] parts of [GUEST-PROF] vertex-expand (g_gp_vtx), ms/frame.
+                 * Disjoint: vtx_decode (all paths), vc_hash (every hash timed here), vc_check (lookup minus
+                 * its hashing), quad (quad producers minus those three), other (the residual to g_gp_vtx). */
                 const u64 _tn = vt_tsc();
                 if (s_vt_win_tsc0 && _tn > s_vt_win_tsc0 && now > s_vt_win_q0)
                     s_vt_ms_per_tick = (now - s_vt_win_q0) / (double)(_tn - s_vt_win_tsc0);
-                const double dec = vt_ms(s_vt_dec_tsc);
-                const double dec_nq = vt_ms(s_vt_dec_tsc - s_vt_dec_q_tsc);
-                const double quad = vt_ms(s_vt_quad_tsc) - vt_ms(s_vt_dec_q_tsc);
-                const double hash = vt_ms(s_vt_hash_tsc);
-                double other = 1000.0 * s_perf_vtx - dec_nq - hash;
+                const double total = 1000.0 * g_gp_vtx / nfr;
+                const double dec   = vt_ms(s_vt_dec_tsc) / nfr;
+                const double hash  = vt_ms(s_vt_hash_tsc) / nfr;
+                const double chk   = vt_ms(s_vt_check_tsc) / nfr;
+                const double quad  = vt_ms(s_vt_quad_tsc) / nfr;
+                double other = total - dec - hash - chk - quad;
                 if (other < 0.0) other = 0.0;
-                fprintf(stderr, "[VTX-SPLIT] vertex expand %.2f ms/frame: vc_hash %.2f | vtx_decode %.2f | quad %.2f | other %.2f%c",
-                        (dec_nq + quad + hash + other) / nfr, hash / nfr, dec / nfr, quad / nfr, other / nfr, 10);
-                s_vt_dec_tsc = s_vt_dec_q_tsc = s_vt_hash_tsc = s_vt_quad_tsc = 0;
+                fprintf(stderr, "[VTX-SPLIT] vertex expand %.2f ms/frame (= GUEST-PROF): vc_hash %.2f | vc_check %.2f | vtx_decode %.2f | quad %.2f | other %.2f%c",
+                        total, hash, chk, dec, quad, other, 10);
+                s_vt_dec_tsc = s_vt_hash_tsc = s_vt_check_tsc = s_vt_quad_tsc = 0;
                 s_vt_win_tsc0 = _tn; s_vt_win_q0 = now;
             }
             if (vdup_enabled()) fprintf(stderr, "[VTXDUP] conversions %.0f/frame, repeats of an earlier (attr-state,vertex) in the same frame %.0f/frame (%.1f%%), probe-full %llu%c",
@@ -11049,7 +11061,7 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
         rsx_vtx_pos_dbg(state, tmp[0].v, n);
     }
     memcpy(out16, tmp, sizeof(tmp));
-    if (perf_on()) { const u64 _d = vt_tsc() - _dt0; s_vt_dec_tsc += _d; if (s_vt_inq) s_vt_dec_q_tsc += _d; }
+    if (perf_on()) s_vt_dec_tsc += vt_tsc() - _dt0;
 }
 
 /* Per-draw vertex cache for the paths that expand one guest vertex into
@@ -11328,7 +11340,7 @@ extern uint8_t* vm_base;
 #define VC_MAX_VERTS  16384u
 #define VC_MAX_SPAN   (1u << 20)
 #define VC_TABLE      32768u
-#define VC_SAMPLES    8u
+#define VC_SAMPLES    4u   /* Round 31: vmin, 1/3, 2/3, vmax (was 8): half the span-hash guest reads */
 #define VC_WAYS       4u
 /* Indexed-list runs (kind 1) are not cached: their hit would have to copy out of
  * the write-combined arena. Zero-copy binding is only wired for kinds 0, 2, 3. */
@@ -11449,7 +11461,7 @@ static int vc_stagger_on(void)
 }
 
 /* skip_hash: the map-generation and attribute checks run as usual; only the
- * 8-sample content hash is left out (staggered frames of a stable entry). */
+ * sample content hash is left out (staggered frames of a stable entry). */
 static int vc_check(VCEntry* e, int skip_hash)
 {
     if (e->n_attr != s_vf.nactive) return 0;
@@ -11568,7 +11580,27 @@ static VCEntry* vc_find_fresh(int kind, u64 st, u64 ix, u32 first, u32 count)
 
 /* Verified entry for (kind, st, ix, first, count), or NULL: any way of the set
  * may hold the key. A stale entry is freed here. */
+/* Round 31: DES_VCACHE_FULL_HASH=1 keys index buffers with the full byte loop (default: sampled). */
+static int vc_full_hash_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DES_VCACHE_FULL_HASH"); v = (e && e[0] == '1') ? 1 : 0; }
+    return v;
+}
+
+static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count);
+/* Round 31: [VTX-SPLIT] check time = this lookup minus the hashing it did (its span hash). */
 static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
+{
+    if (!perf_on()) return vc_lookup_impl(kind, st, ix, first, count);
+    const u64 t0 = vt_tsc(), h0 = s_vt_hash_tsc;
+    VCEntry* e = vc_lookup_impl(kind, st, ix, first, count);
+    const u64 w = vt_tsc() - t0, hh = s_vt_hash_tsc - h0;
+    s_vt_check_tsc += w > hh ? w - hh : 0;
+    return e;
+}
+
+static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
 {
     if (!s_vct) return NULL;
     const u32 base = vc_slot(kind, st, ix, first, count);
@@ -12089,8 +12121,17 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     if (vc_ix) {
         /* Key: the raw guest index bytes. Those bytes are what the run is
          * built from, so equal bytes give equal vertices and indices. */
-        key = vc_hash_bytes(ip + (u64)first * esz, (u64)count * esz,
-                            1469598103934665603ull);
+        /* Round 31: sampled key (rsx_vc_hash_sampled): at most 320 B read per draw. The guest address
+         * of the index bytes is mixed into the seed, so equal samples at two addresses do not share a key. */
+        const u64 _ixt0 = perf_on() ? vt_tsc() : 0;
+        {
+            const u8* ixp = ip + (u64)first * esz;
+            const u64 ixn = (u64)count * esz;
+            const u64 seed = vc_mix(1469598103934665603ull, (u64)(ixp - vm_base));
+            key = vc_full_hash_on() ? rsx_vc_hash_bytes(ixp, ixn, seed)
+                                    : rsx_vc_hash_sampled(ixp, ixn, seed);
+        }
+        if (perf_on()) s_vt_hash_tsc += vt_tsc() - _ixt0;
         VCEntry* e = vc_lookup(2, s_vf_state_id, key, first, count);
         if (e) {
             /* Arena hit: the draw reads the stored run in place (no copy). */
@@ -12649,11 +12690,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         if (s_d3d.vp_vb_mapped && s_d3d.vp_root_sig) {
             u32 rec = BK->vp_vb_offset;
             double _gvt = gp_now();
-            const u64 _qt0 = perf_on() ? vt_tsc() : 0;
-            s_vt_inq = 1;
+            const VtSnap _qs = perf_on() ? vt_snap() : (VtSnap){ 0, 0, 0, 0 };
             u32 emitted = upload_quads_vp(CUR_RST, first, count);
-            s_vt_inq = 0;
-            if (perf_on()) s_vt_quad_tsc += vt_tsc() - _qt0;
+            if (perf_on()) vt_quad_end(_qs);
             s_quad2d_pending = emitted != 0;
             gp_vtx_add(_gvt);
             if (!emitted || BK->draw_count >= MAX_DRAWS) s_hud_quad_dropped++;
@@ -12965,11 +13004,9 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     }
     if (ix_used) { /* the indexed run took it */ }
     else if (primitive == RSX_PRIMITIVE_QUADS) {
-        const u64 _qt0 = perf_on() ? vt_tsc() : 0;
-        s_vt_inq = 1;
+        const VtSnap _qs = perf_on() ? vt_snap() : (VtSnap){ 0, 0, 0, 0 };
         emitted = upload_quads_vp_indexed(CUR_RST, first, count);
-        s_vt_inq = 0;
-        if (perf_on()) s_vt_quad_tsc += vt_tsc() - _qt0;
+        if (perf_on()) vt_quad_end(_qs);
     }
     else if (primitive == RSX_PRIMITIVE_TRIANGLES)    emitted = upload_tris_vp_indexed(CUR_RST, first, count);
     else if (primitive == RSX_PRIMITIVE_TRIANGLE_STRIP) {

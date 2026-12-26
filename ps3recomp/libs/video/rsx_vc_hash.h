@@ -73,4 +73,22 @@ static inline uint64_t rsx_vc_hash_bytes(const uint8_t* p, uint64_t n, uint64_t 
     return x;
 }
 
+/* Round 31: sampled hash for long guest index buffers. n <= 256 is the exact full hash. Longer
+ * inputs mix the length into the seed, then hash the first 64 B, the last 64 B and six evenly
+ * spaced 32 B windows in between (at most 320 B read, whatever n is). Bytes outside those windows
+ * do not change the result, so this is a key for a cache whose hit path does not re-verify the
+ * bytes it was keyed on. Alignment-safe and UB-free (every load goes through rsx_vc_hash_bytes).
+ * Interior window k starts at 64 + (n - 160) * k / 5, so the last one ends exactly at n - 64. */
+static inline uint64_t rsx_vc_hash_sampled(const uint8_t* p, uint64_t n, uint64_t seed)
+{
+    if (n <= 256) return rsx_vc_hash_bytes(p, n, seed);
+    uint64_t h = rsx_vch_step(seed, n);
+    h = rsx_vc_hash_bytes(p, 64, h);                     /* head */
+    h = rsx_vc_hash_bytes(p + (n - 64), 64, h);          /* tail */
+    const uint64_t span = n - 160;                       /* window starts run 64 .. n - 96 */
+    for (uint32_t k = 0; k < 6; k++)
+        h = rsx_vc_hash_bytes(p + (64 + span * k / 5), 32, h);
+    return h;
+}
+
 #endif /* PS3RECOMP_RSX_VC_HASH_H */
