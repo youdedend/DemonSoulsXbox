@@ -1014,7 +1014,8 @@ if _vtx_cc is None:
 else:
     for _vtx_name, _vtx_what in (
             ("test_vtx_stride.c", "VP stride buckets: bucket choice, 256-B alignment, BaseVertexLocation exact"),
-            ("test_vc_hash.c", "VCACHE hash: deterministic, every bit flip changes it, unaligned-safe")):
+            ("test_vc_hash.c", "VCACHE hash: deterministic, every bit flip changes it, unaligned-safe, sampled key exact for n<=256"),
+            ("test_raw_strip_key.c", "raw-byte strip key: every field and sampled byte counts, span contiguity, unaligned-safe")):
         _vtx_src = os.path.join(ROOT, "ps3recomp", "tests", "vp_index", _vtx_name)
         _vtx_exe = os.path.join(ROOT, "ps3recomp", "tests", "vp_index",
                                 "." + _vtx_name[:-2] + "_bin")

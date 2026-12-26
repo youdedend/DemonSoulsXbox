@@ -30,7 +30,8 @@
 #include "rsx_post.h"
 #include "rsx_samp_table.h"   /* Round 29B: batched 16-sampler tables (slot bookkeeping) */
 #include "rsx_vtx_stride.h"    /* Round 30: compact VP vertex strides */
-#include "rsx_vc_hash.h"      /* Round 30: VCACHE byte hash */        /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR: shaders, parsers, plan */
+#include "rsx_vc_hash.h"
+#include "rsx_raw_strip.h"   /* Round 32: raw-byte strip key, span contiguity */      /* Round 30: VCACHE byte hash */        /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR: shaders, parsers, plan */
 #include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
 #include "rsx_texpack.h"
@@ -12544,21 +12545,19 @@ static int strip_ix_emit(const rsx_state* state, u32 ncorners,
 static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count, int fan)
 {
     extern uint8_t* vm_base;
+    extern u32 cellGcmResolveLocated(int local, u32 offset);
     s_strip_ix_ok = 0;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     if (!count || count > MAX_VERTICES) return 0;
     u32 maxv = (VP_BANK_BYTES - BK->vp_vb_offset) / VP_VERT_STRIDE;
-    /* Materialize the index array once (one BE read per vertex instead of
-     * the old ~3n), count restart cuts, then expand the triangle corners
-     * through the shared tested logic: a live sentinel never becomes a
-     * fetched vertex, the segment closes, and triangle assembly + winding
-     * parity restart at t=0 on the next vertex. With restart disabled the
-     * expansion is the single-segment form -- byte-identical to the loop
-     * this replaces. */
-    int rst = 0;
-    u32 cuts = 0;
-    if (!rst_materialize(state, first, count, &rst, &cuts)) return 0;
+    /* Round 32: restart mode and index width come from register state, so the raw-byte
+     * lookup below runs before the index array is read. rst_materialize derives the same
+     * two values from the same registers. Expansion: the single-segment form when restart
+     * is off; with restart on, sentinels close segments. */
+    const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
+    const int rst = rsx_restart_active(state->restart_index_enable, state->restart_index, sixteen);
+    const u32 esz = sixteen ? 2u : 4u;
     /* Coalesce 256-index chunks of ONE strip inside a single BEGIN/END: the
      * hardware concatenates them into one primitive stream, so when the
      * previous chunk left a segment open and every continuity key matches,
@@ -12581,20 +12580,55 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
              && cont.idx_dma == state->index_array_dma;
     rsx_strip_run run = {0, 0, 0, 0, 0};
     if (carry) run = cont.run;
-    /* Task 1 (raw-key lookup BEFORE expansion): the key is the materialized
-     * index sequence plus everything the expansion reads -- restart config, the
-     * output cap and the carry-in run. A hit replays the stored corner count
-     * and carry-out run without expanding the strip at all. */
+    /* Lookup key, two ways. (a) Raw guest bytes, BEFORE any materialize: when the index
+     * span is linear in guest memory, the key is hashed straight from those bytes together
+     * with every input the expansion reads (rsx_raw_strip.h). A hit then skips the index
+     * read, the byte swap, and the expansion. (b) Otherwise the materialized sequence
+     * (vc_raw_strip_key) after rst_materialize, as before. The output cap is not in the key:
+     * a stored entry is only the untruncated expansion, and a hit needs its corner count to
+     * fit this draw's cap. */
     const u32 cap = (maxv / 3) * 3;
     const int rkeyed = vc_eligible(count) && vc_stage_ready();
     u64 rkey = 0;
     VCEntry* rhit = NULL;
+    int pre = 0;   /* 1: the key came from the raw bytes, before materialize */
     if (rkeyed) {
-        rkey = vc_raw_strip_key(s_rst_ix, count, rst, state->restart_index, fan, &run);
-        rhit = vc_lookup(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count);
-        /* The stored corners are the untruncated expansion; they replay under
-         * this draw's cap only when they fit in it. */
-        if (rhit && rhit->icount > cap) rhit = NULL;
+        const int local = ((state->index_array_dma & 0xF) == 0);
+        /* The bytes this draw reads: base + k*esz for k in [first, first+count). The span
+         * [off_lo, off_hi] runs from the index array base to the last byte read. */
+        const u64 off_lo = state->index_array_offset;
+        const u64 off_hi = off_lo + ((u64)first + count) * esz - 1u;
+        if (off_hi <= 0xFFFFFFFFull) {
+            const u32 ea_lo = cellGcmResolveLocated(local, (u32)off_lo);
+            const u32 ea_hi = cellGcmResolveLocated(local, (u32)off_hi);
+            if (rsx_idx_span_contiguous(ea_lo, ea_hi, off_lo, off_hi)) {
+                const u32 ea_first = ea_lo + first * esz;
+                const rsx_raw_strip_fields kf = {
+                    ea_first, (u32)sixteen, (u32)rst, state->restart_index, (u32)(fan ? 1 : 0),
+                    (u32)(run.open ? 1 : 0), run.seg_len, run.last0, run.last1, run.apex, count
+                };
+                const u64 _rkt0 = perf_on() ? vt_tsc() : 0;
+                rkey = rsx_raw_strip_key(vm_base + ea_first, (u64)count * esz, &kf, vc_full_hash_on());
+                if (perf_on()) s_vt_hash_tsc += vt_tsc() - _rkt0;
+                rhit = vc_lookup(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count);
+                if (rhit && rhit->icount > cap) rhit = NULL;
+                pre = 1;
+            }
+        }
+    }
+    /* Materialize when the raw-byte lookup missed or was not possible. */
+    u32 cuts = 0;
+    int cuts_known = 0;
+    if (!pre || !rhit) {
+        int rst_m = 0;
+        if (!rst_materialize(state, first, count, &rst_m, &cuts)) return 0;
+        cuts_known = 1;
+        if (!pre && rkeyed) {
+            /* Fallback: the materialized-sequence key, as before this round. */
+            rkey = vc_raw_strip_key(s_rst_ix, count, rst, state->restart_index, fan, &run);
+            rhit = vc_lookup(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count);
+            if (rhit && rhit->icount > cap) rhit = NULL;
+        }
     }
     u32 ncorners;
     if (rhit) {
@@ -12606,7 +12640,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
                                           fan, &run, s_rst_out, cap);
     }
     s_rst_last_carry = carry;
-    if (cuts)
+    if (cuts_known && cuts)   /* a raw-byte hit skips the scan, so its cuts are not counted */
         rst_cut_log(fan ? RSX_PRIMITIVE_TRIANGLE_FAN : RSX_PRIMITIVE_TRIANGLE_STRIP,
                     first, count, cuts);
     cont.valid = 1;
@@ -12631,7 +12665,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
         return ncorners;
     }
     /* Indexed form first (vp_ib); otherwise the unindexed expansion below. */
-    /* Store the raw key only for an untruncated expansion (ncorners below the
+    /* Store the key only for an untruncated expansion (ncorners below the
      * cap): a truncated run would replay wrong under a larger cap. */
     if (strip_ix_emit(state, ncorners, rkeyed, rkeyed && ncorners < cap, rkey, first, count, &run)) {
         s_strip_ix_ok = 1; return ncorners;

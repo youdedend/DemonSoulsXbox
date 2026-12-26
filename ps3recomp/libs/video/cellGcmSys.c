@@ -2421,6 +2421,9 @@ static int fifo_hot_on(void)
     return v;
 }
 static struct { unsigned long long tc, tex, vat, dc, be, oth, flips, t0; } s_fh;
+/* Round 32: per-method count of the "other" bucket, index (method >> 2) & 2047 (method is masked
+ * to 0x1FFC, so this covers every 3D method slot). Integer increments only; cleared each print. */
+static u32 s_fh_oth_hist[2048];
 static void fifo_hot_method(u32 cm)   /* cm = method & 0x1FFC */
 {
     if (cm == 0x1EFCu || (cm >= 0x1F00u && cm < 0x1F80u)) s_fh.tc++;          /* TRANSFORM_CONSTANT_LOAD + window */
@@ -2428,7 +2431,7 @@ static void fifo_hot_method(u32 cm)   /* cm = method & 0x1FFC */
     else if ((cm >= 0x1680u && cm < 0x1780u) || cm == 0x1FF0u || cm == 0x1FF4u) s_fh.vat++; /* vertex array offset/format, input/output masks */
     else if (cm == 0x1814u || cm == 0x1824u) s_fh.dc++;                       /* DRAW_ARRAYS, DRAW_INDEX_ARRAY */
     else if (cm == 0x1808u) s_fh.be++;                                        /* SET_BEGIN_END */
-    else s_fh.oth++;
+    else { s_fh.oth++; s_fh_oth_hist[(cm >> 2) & 2047u]++; }
 }
 /* Round 31: one call per FIFO command, made where the header is decoded so every fast path (the
  * VP run, the live-method runs, the per-word loop) sees the same count. Integer increments only. */
@@ -2445,8 +2448,20 @@ static void fifo_hot_flip(void)
     if (!s_fh.t0) { s_fh.t0 = now; return; }
     if (now - s_fh.t0 < 5000ull) return;
     const double nf = s_fh.flips ? (double)s_fh.flips : 1.0;
-    fprintf(stderr, "[FIFO-HOT] %llu ms window, %llu flips: per frame transform_const %.1f | tex_state %.1f | vtx_attr_state %.1f | draw_calls %.1f | begin_end %.1f | other %.1f%c",
-            now - s_fh.t0, s_fh.flips, s_fh.tc / nf, s_fh.tex / nf, s_fh.vat / nf, s_fh.dc / nf, s_fh.be / nf, s_fh.oth / nf, 10);
+    fprintf(stderr, "[FIFO-HOT] %llu ms window, %llu flips: per frame transform_const %.1f | tex_state %.1f | vtx_attr_state %.1f | draw_calls %.1f | begin_end %.1f | other %.1f",
+            now - s_fh.t0, s_fh.flips, s_fh.tc / nf, s_fh.tex / nf, s_fh.vat / nf, s_fh.dc / nf, s_fh.be / nf, s_fh.oth / nf);
+    /* Top 6 "other" methods of the window: a scan of 2048 counters, six times, once per 5 s. */
+    fprintf(stderr, " | top_other:");
+    for (int t = 0; t < 6; t++) {
+        u32 bi = 0, bc = 0;
+        for (u32 i = 0; i < 2048u; i++)
+            if (s_fh_oth_hist[i] > bc) { bc = s_fh_oth_hist[i]; bi = i; }
+        if (!bc) break;
+        fprintf(stderr, " 0x%04X=%.1f", bi << 2, bc / nf);
+        s_fh_oth_hist[bi] = 0;
+    }
+    fprintf(stderr, " (per frame)%c", 10);
+    memset(s_fh_oth_hist, 0, sizeof s_fh_oth_hist);
     memset(&s_fh, 0, sizeof s_fh);
     s_fh.t0 = now;
 }
