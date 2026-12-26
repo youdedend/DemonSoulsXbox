@@ -753,6 +753,20 @@ else()
         COMPILE_OPTIONS "-w;-ffp-contract=off${DS_PPU_SIMD}")
 endif()
 
+# DS_PPU_ALL_O2 (Round 34): every lifted PPU unit at -O2, not only DS_PPU_O2_UNITS. On by default for UWP, where the
+# game runs at -O1 otherwise (Series S: only 11 of ~140 units are -O2, and HighGraphics, main, ChrInsManThread,
+# ChrProxyThreadMan and Havok stay -O1). Same COMPILE_OPTIONS pattern as the block below. SPU_SOURCES, synth2 and
+# DS_UWP_ISA_FLAGS are not touched. OFF keeps the DS_PPU_O2_UNITS behaviour exactly.
+option(DS_PPU_ALL_O2 "Build all lifted PPU units at -O2" ${PS3RECOMP_UWP})
+message(STATUS "DS_PPU_ALL_O2=${DS_PPU_ALL_O2}")
+if(DS_PPU_ALL_O2)
+    if(MSVC)
+        set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "/w;/bigobj${DS_PPU_SIMD};-O2")
+    else()
+        set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-ffp-contract=off${DS_PPU_SIMD};-O2")
+    endif()
+endif()
+
 # The lifted PPU units HighGraphics spends ~90% of its lifted-code time in
 # (Boletarian Palace stack samples, NOTES fix 36) get -O2 (the last -O wins);
 # the rest stay at the target-wide -O1 so a full build stays affordable. Has to

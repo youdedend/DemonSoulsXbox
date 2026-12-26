@@ -1032,19 +1032,19 @@ void spu_llar_gen_bump(uint32_t ea)
     }
 }
 
-/* DES_SPU_LLAR_WAIT: default on under _WIN32 (the UWP build too), off elsewhere. 0 turns it off (the yield-only relief
- * stays), 1 turns it on. Read once and cached. */
+/* DES_SPU_LLAR_WAIT: OFF by default on every platform, UWP included. Opt in with DES_SPU_LLAR_WAIT=1. Read once and
+ * cached. The yield-only relief (DES_SPU_LLAR_YIELD, default on) is unaffected.
+ *
+ * Why off: PPU raw vm_write stores do not call spu_coh_notify_write(), so no generation bump follows them. A GETLLAR
+ * parked on the slot then sleeps the full 1 ms WaitOnAddress timer quantum on every PPU->SPU wakeup. On Xbox Series S
+ * that froze stage start: 26-29 s flip gaps (0.08 FPS), spu-job[6] at 0.0-0.3%, HighGraphics spinning. */
 static inline int spu_llar_wait_on(void)
 {
     static int on = -1;
     int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
     if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("DES_SPU_LLAR_WAIT");
-#ifdef _WIN32
-        v = (e && *e == '0') ? 0 : 1;
-#else
         v = (e && *e == '1') ? 1 : 0;
-#endif
         __atomic_store_n(&on, v, __ATOMIC_RELAXED);
     }
     return v;
