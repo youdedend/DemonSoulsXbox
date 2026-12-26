@@ -356,6 +356,15 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
  * Main method dispatch
  * -----------------------------------------------------------------------*/
 
+/* Round 35: process-wide generation for vp_ucode_gen. Never reused, so a memset reset cannot repeat an old value. */
+static u32 s_vp_ucode_gen_ctr = 0;
+static inline void rsx_vp_ucode_touch(rsx_state* state)
+{
+    u32 g = ++s_vp_ucode_gen_ctr;
+    if (!g) g = ++s_vp_ucode_gen_ctr;
+    state->vp_ucode_gen = g;
+}
+
 /* NV4097_SET_TRANSFORM_PROGRAM[i]: one microcode word at the write cursor. */
 static inline void rsx_vp_ucode_word(rsx_state* state, u32 data)
 {
@@ -369,6 +378,7 @@ static inline void rsx_vp_ucode_word(rsx_state* state, u32 data)
         if (memcmp(&state->vp_ucode[w], b, 4) != 0) {
             memcpy(&state->vp_ucode[w], b, 4);
             state->vp_dirty = 1;
+            rsx_vp_ucode_touch(state);
         }
         state->vp_ucode_write = w + 4;
         if (w + 4 > state->vp_ucode_bytes) { state->vp_ucode_bytes = w + 4; state->vp_dirty = 1; }
@@ -422,6 +432,85 @@ static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
  * the constant window (a constant run may open with the load slot) are
  * handled here in one call. Returns 0, having done nothing, for any other run
  * and while RSX_TRACE is on. */
+/* Round 35, Task 1: a constant run with no TCONST_DBG / SEQ_DBG is written here in one loop. Both debug
+ * switches are read once. When either is on, the run keeps the per-word rsx_vp_const_word path, which does the trace. */
+static int vp_const_debug_on(void)
+{
+    static int dbg = -1;
+    if (dbg < 0) dbg = (getenv("TCONST_DBG") || getenv("SEQ_DBG")) ? 1 : 0;
+    return dbg;
+}
+
+/* Microcode run, bulk. Same result as rsx_vp_ucode_word once per word: the words that fit the window are written in
+ * order, and the first word past the window stops the run (the cursor does not move). vp_dirty is set once, and only
+ * when a byte changed or the written extent grew. */
+static void rsx_vp_ucode_run(rsx_state* state, const u8* src, u32 count)
+{
+    const u32 cap = (u32)sizeof(state->vp_ucode);
+    u32 w = state->vp_ucode_write;
+    if (w > cap) return;
+    u32 fit = (cap - w) / 4;
+    if (fit > count) fit = count;
+    if (!fit) return;
+    u8* dst = &state->vp_ucode[w];
+    int changed = 0;
+    for (u32 i = 0; i < fit; i++, src += 4, dst += 4) {
+        u32 v; memcpy(&v, src, 4);
+        v = __builtin_bswap32(v);
+        const u8 b0 = (u8)v, b1 = (u8)(v >> 8), b2 = (u8)(v >> 16), b3 = (u8)(v >> 24);
+        if (dst[0] != b0 || dst[1] != b1 || dst[2] != b2 || dst[3] != b3) {
+            dst[0] = b0; dst[1] = b1; dst[2] = b2; dst[3] = b3;
+            changed = 1;
+        }
+    }
+    const u32 end = w + fit * 4;
+    state->vp_ucode_write = end;
+    if (end > state->vp_ucode_bytes) { state->vp_ucode_bytes = end; changed = 1; }
+    if (changed) { state->vp_dirty = 1; rsx_vp_ucode_touch(state); }
+}
+
+/* Constant run, bulk (the no-debug case). Same result as rsx_vp_const_word once per word: each in-window slot gets its
+ * lane, the cb generation moves once, and the dirty range is widened once to the slots written. */
+static void rsx_vp_const_run(rsx_state* state, u32 method, u32 first, const u8* src, u32 count)
+{
+    const u32 base = state->transform_constant_load;
+    u32 lo = 0xFFFFFFFFu, hi = 0;
+    int any = 0;
+    for (u32 i = first; i < count; i++) {
+        const u32 reg_offset = (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4;
+        const u32 slot = base + (reg_offset >> 2);
+        if (slot >= RSX_MAX_VERTEX_CONSTANTS) continue;
+        u32 v; memcpy(&v, src + i * 4, 4);
+        v = __builtin_bswap32(v);
+        float f; memcpy(&f, &v, 4);
+        state->vertex_constants[slot][reg_offset & 3] = f;
+        if (slot < lo) lo = slot;
+        if (slot > hi) hi = slot;
+        any = 1;
+    }
+    if (!any) return;
+    rsx_vp_cb_touch(state);
+    if (!state->vertex_constants_dirty) {
+        state->vertex_constants_lo = lo;
+        state->vertex_constants_hi = hi;
+        state->vertex_constants_dirty = 1;
+    } else {
+        if (lo < state->vertex_constants_lo) state->vertex_constants_lo = lo;
+        if (hi > state->vertex_constants_hi) state->vertex_constants_hi = hi;
+    }
+}
+
+/* An incrementing run of `count` data words from guest memory (big-endian,
+ * `src` at the first) for methods `method`, `method` + 4, ... Vertex-program
+ * microcode and constants are most of a frame's words, and every one of them
+ * was a call through the FIFO walker and another into rsx_process_method:
+ * God of War HD re-uploads each draw's program and constants, about five
+ * million microcode words a second. Runs that stay inside the microcode or
+ * the constant window (a constant run may open with the load slot) are
+ * handled here in one call. Returns 0, having done nothing, for any other run
+ * and while RSX_TRACE is on. Round 35: both windows are written in bulk
+ * (rsx_vp_ucode_run, rsx_vp_const_run); a constant run with TCONST_DBG or
+ * SEQ_DBG on still goes word by word. */
 int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
 {
     static int tr = -1;
@@ -429,10 +518,7 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     if (tr || !count) return 0;
     const u32 end = method + count * 4;
     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
-        for (u32 i = 0; i < count; i++) {
-            u32 v; memcpy(&v, src + i * 4, 4);
-            rsx_vp_ucode_word(state, __builtin_bswap32(v));
-        }
+        rsx_vp_ucode_run(state, src, count);
         return 1;
     }
     if (method >= NV4097_SET_TRANSFORM_CONSTANT_LOAD &&
@@ -445,9 +531,13 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
         } else if (method < NV4097_SET_TRANSFORM_CONSTANT) {
             return 0;
         }
-        for (; i < count; i++) {
-            u32 v; memcpy(&v, src + i * 4, 4);
-            rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, __builtin_bswap32(v));
+        if (vp_const_debug_on()) {
+            for (; i < count; i++) {
+                u32 v; memcpy(&v, src + i * 4, 4);
+                rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, __builtin_bswap32(v));
+            }
+        } else {
+            rsx_vp_const_run(state, method, i, src, count);
         }
         return 1;
     }

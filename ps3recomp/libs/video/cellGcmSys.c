@@ -2421,6 +2421,42 @@ static int fifo_hot_on(void)
     return v;
 }
 static struct { unsigned long long tc, tex, vat, dc, be, oth, flips, t0; } s_fh;
+/* Round 35: [FIFO-TIME] vp_run ticks (TSC) for the window. The walker runs the whole run in one call, so the
+ * timer sits at that call (per run, never per word). Read and cleared by the backend's 5 s print. */
+#if defined(_MSC_VER)
+#include <intrin.h>   /* __rdtsc */
+#endif
+static uint64_t s_ft_vp_tsc = 0;
+static int fifo_time_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("PERF"); v = e ? (atoi(e) != 0) : 1; }
+    return v;
+}
+static inline uint64_t ft_tsc(void)
+{
+#if defined(_MSC_VER)
+    return (uint64_t)__rdtsc();
+#elif defined(__x86_64__) || defined(__i386__)
+    return (uint64_t)__builtin_ia32_rdtsc();
+#else
+    return 0;
+#endif
+}
+static int ft_vp_run(rsx_state* st, u32 method, const u8* src, u32 count)
+{
+    if (!fifo_time_on()) return rsx_process_vp_run(st, method, src, count);
+    const uint64_t t0 = ft_tsc();
+    const int took = rsx_process_vp_run(st, method, src, count);
+    s_ft_vp_tsc += ft_tsc() - t0;
+    return took;
+}
+uint64_t cellGcm_fifo_vp_tsc_take(void)
+{
+    const uint64_t v = s_ft_vp_tsc;
+    s_ft_vp_tsc = 0;
+    return v;
+}
 /* Round 32: per-method count of the "other" bucket, index (method >> 2) & 2047 (method is masked
  * to 0x1FFC, so this covers every 3D method slot). Integer increments only; cleared each print. */
 static u32 s_fh_oth_hist[2048];
@@ -3239,7 +3275,7 @@ static void gcm_rsx_process_fifo_unlocked_body(void)
                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
                 if (dea) {
-                    if (type == 0 && rsx_process_vp_run(&s_state, method, vm_base + dea, count)) {
+                    if (type == 0 && ft_vp_run(&s_state, method, vm_base + dea, count)) {
                         s_fifo_getoff += 4 + count * 4;
                         continue;
                     }

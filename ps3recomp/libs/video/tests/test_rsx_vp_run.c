@@ -37,7 +37,7 @@ static rsx_state a, b;   /* a: through the run call, b: word by word */
 /* The words as the walker sees them in guest memory: big-endian. */
 static void run(u32 method, const u32* words, u32 count, int* took)
 {
-    u8 src[64 * 4];
+    u8 src[64 * 4] = {0};
     for (u32 i = 0; i < count; i++) {
         src[i * 4 + 0] = (u8)(words[i] >> 24); src[i * 4 + 1] = (u8)(words[i] >> 16);
         src[i * 4 + 2] = (u8)(words[i] >> 8);  src[i * 4 + 3] = (u8)words[i];
@@ -60,6 +60,12 @@ int main(void)
     for (int it = 0; it < 200000; it++) {
         u32 words[64];
         int took = 0;
+        const u32 gen_before = a.vp_cb_gen;
+        const u32 ugen_before = a.vp_ucode_gen;
+        static u8 ucode_before[sizeof a.vp_ucode];
+        memcpy(ucode_before, a.vp_ucode, sizeof ucode_before);
+        static float consts_before[RSX_MAX_VERTEX_CONSTANTS][4];
+        memcpy(consts_before, a.vertex_constants, sizeof consts_before);
         const u32 kind = rnd() % 8;
         if (kind == 0) {
             const u32 load = rnd() % 520;   /* a few past the end of the program store */
@@ -89,6 +95,23 @@ int main(void)
             a.vp_dirty = b.vp_dirty = 0;
             a.vertex_constants_dirty = b.vertex_constants_dirty = 0;
         }
+        /* vp_cb_gen is a change counter, not a value: the run bumps it once where the word-by-word path bumps it
+         * once per word. So it is compared apart: a run that changed a constant must have moved it, and the
+         * two states must match in every other byte. */
+        if (memcmp(consts_before, a.vertex_constants, sizeof consts_before) != 0 && a.vp_cb_gen == gen_before) {
+            printf("[FAIL] constants changed without a cb generation bump after step %d\n", it);
+            fails++;
+            break;
+        }
+        /* Round 35: vp_ucode_gen is a change counter like vp_cb_gen. A run that changed microcode bytes must have
+         * moved it. */
+        if (memcmp(ucode_before, a.vp_ucode, sizeof ucode_before) != 0 && a.vp_ucode_gen == ugen_before) {
+            printf("[FAIL] microcode changed without a generation bump after step %d\n", it);
+            fails++;
+            break;
+        }
+        b.vp_cb_gen = a.vp_cb_gen;
+        b.vp_ucode_gen = a.vp_ucode_gen;
         if (memcmp(&a, &b, sizeof a) != 0) {
             printf("[FAIL] state differs after step %d (kind %u, took %d)\n", it, kind, took);
             fails++;

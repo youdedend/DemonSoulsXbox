@@ -419,6 +419,9 @@ typedef struct rsx_state {
     u32 vp_ucode_write;       /* byte write cursor (from SET_TRANSFORM_PROGRAM_LOAD) */
     u32 vp_ucode_bytes;       /* highest byte written + 1 */
     int vp_dirty;             /* program changed since last translate */
+    /* Round 35: bumped (from a process-wide counter, so never reused) on every microcode byte change. vp_dirty is
+     * sticky and nothing clears it, so the per-draw VS cache keys on this instead. */
+    u32 vp_ucode_gen;
 
     /* Dirty flags for incremental state updates */
     int surface_dirty;

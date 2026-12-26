@@ -133,6 +133,27 @@ static void vc_touch_slab(u32 vb_off);       /* stamps the slab of an arena offs
 static u32 s_arena_draw, s_arena_vb, s_arena_ib;   /* set by an upload on a hit */
 #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
 
+/* Round 35: one texture-unit record type for D3D12DrawRecord::tex and s_d3d.cur_texs, so the per-draw capture is
+ * one memcpy. Field order is the draw record's (both sides use this type). */
+typedef struct D3D12TexUnit {
+    u32 off;        /* resolved vm offset (guest upload source), 0 = none */
+    u32 raw;        /* raw RSX offset (offscreen-RT matching) */
+    u32 w, h, fmt;  /* dims + RSX base format */
+    u32 dim;        /* SET_TEXTURE_FORMAT bits 7..4: texture dimension
+                     * (2 = 2D); rsx_fp_shadow_desc_from_texture rejects
+                     * anything else, so the shadow desc needs it. */
+    u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
+    u32 mips;       /* SET_TEXTURE_FORMAT bits 16..31: mipmap level count.
+                     * Cube faces sit one whole mip pyramid apart, so this
+                     * is what sets the face stride. */
+    int cube;       /* SET_TEXTURE_FORMAT bit 2: a cube texture. Sampled
+                     * with a 3-component direction, not a 2D uv -- treating
+                     * one as 2D is what makes an environment-mapped chrome
+                     * surface come out with black patches and banding. */
+    int set;
+    u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
+} D3D12TexUnit;
+
 typedef struct {
     u32 vb_byte_offset; /* offset into vb_mapped where this draw's verts live */
     u32 vertex_count;
@@ -160,24 +181,7 @@ typedef struct {
                          * maps; ignoring the mask stomped persistent state) */
     /* Per-unit textures (t0-t3): decompiled FPs sample up to 4 units
      * (demosaic's interpolation passes read 3). Captured at draw time. */
-    struct {
-        u32 off;        /* resolved vm offset (guest upload source), 0 = none */
-        u32 raw;        /* raw RSX offset (offscreen-RT matching) */
-        u32 w, h, fmt;  /* dims + RSX base format */
-        u32 dim;        /* SET_TEXTURE_FORMAT bits 7..4: texture dimension
-                         * (2 = 2D); rsx_fp_shadow_desc_from_texture rejects
-                         * anything else, so the shadow desc needs it. */
-        u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
-        u32 mips;       /* SET_TEXTURE_FORMAT bits 16..31: mipmap level count.
-                         * Cube faces sit one whole mip pyramid apart, so this
-                         * is what sets the face stride. */
-        int cube;       /* SET_TEXTURE_FORMAT bit 2: a cube texture. Sampled
-                         * with a 3-component direction, not a 2D uv -- treating
-                         * one as 2D is what makes an environment-mapped chrome
-                         * surface come out with black patches and banding. */
-        int set;
-        u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
-    } tex[16];
+    D3D12TexUnit tex[16];
     int tex_rt[16];     /* pre-pass: OffRT index sampled by unit, -1 = none */
     int tex_slot;       /* legacy single-slot path (atlas); -1 = none */
     int vs_idx;         /* VPVSEntry slot for this draw's vertex program (-1 = primary) */
@@ -644,8 +648,7 @@ typedef struct {
     u32                   srv_inc;              /* CBV_SRV_UAV descriptor size   */
     /* VP path: latest texture bound per unit (t0-t15; the game's character
      * maker samples unit 4 -- log-7 tex-units=0x1B). */
-    struct { u32 off, raw, w, h, fmt, ctrl1, mips; u32 dim; int cube; int set;
-             u32 addr, filter, ctrl0, border; } cur_texs[16];
+    D3D12TexUnit cur_texs[16];
     /* Guest sampler states, one shader-visible descriptor each (samp_key[i]
      * describes descriptor i; 0 and 1 are the defaults for units with none). */
     ID3D12DescriptorHeap* samp_heap;
@@ -1173,6 +1176,12 @@ static double s_gpx_l_lsleep = 0.0, s_gpx_l_lpump = 0.0;
 static int s_gp_in_rf = 0;
 static u32 g_gp_frames = 0;
 static double s_perf_gpu = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_pso = 0.0;
+/* Round 35: [FIFO-TIME] window state. Ticks are TSC; the rate is taken per window in the print. draw_rec is the draw
+ * call time minus its vertex-expand (s_ft_draw_vtx_s, QPC seconds, g_gp_vtx delta) and minus tex_bind (the per-draw
+ * texture capture, s_ft_tex_tsc): the four buckets are disjoint. */
+extern uint64_t cellGcm_fifo_vp_tsc_take(void);
+static uint64_t s_ft_draw_tsc = 0, s_ft_tex_tsc = 0, s_ft_tsc0 = 0;
+static double   s_ft_draw_vtx_s = 0.0, s_ft_q0 = 0.0;
 /* [FIFO-SPLIT] window: ms accumulated in vp_record_cb (all of it, and its FP-constant part). */
 static double s_fs_vpcb = 0.0, s_fs_fpcb = 0.0;
 static int s_perf_pso_calls = 0, s_perf_pso_miss = 0, s_perf_pso_hashbytes = 0;
@@ -3285,7 +3294,29 @@ static u32 vp_hash_ucode(const u8* p, u32 n)
     return h ? h : 1u;
 }
 
+/* Round 35: one-entry cache in front of vp_get_vs_uncached. A hit needs the same state, the same program start,
+ * the same byte extent and no microcode byte changed since the last answer (vp_ucode_gen). Those four fix the program
+ * the uncached path would hash, so the answer is the same index without the hash and the scan. vp_dirty is not used:
+ * nothing clears it, so it would never be false again. Any failed lookup clears the entry. */
+static int vp_get_vs_uncached(const rsx_state* st);
 static int vp_get_vs(const rsx_state* st)
+{
+    static const rsx_state* s_last_st = NULL;
+    static u32 s_last_gen = 0, s_last_start = 0, s_last_bytes = 0;
+    static int s_last_vs_idx = -1;
+    if (s_last_vs_idx >= 0 && st == s_last_st && st && st->vp_ucode_gen == s_last_gen &&
+        st->transform_program_start == s_last_start && st->vp_ucode_bytes == s_last_bytes)
+        return s_last_vs_idx;
+    const int idx = vp_get_vs_uncached(st);
+    s_last_vs_idx = idx;
+    if (idx >= 0 && st) {
+        s_last_st = st; s_last_gen = st->vp_ucode_gen;
+        s_last_start = st->transform_program_start; s_last_bytes = st->vp_ucode_bytes;
+    }
+    return idx;
+}
+
+static int vp_get_vs_uncached(const rsx_state* st)
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
     if (!st || st->vp_ucode_bytes < 16) return -1;
@@ -9612,6 +9643,23 @@ prep_reuse_done:
                     1000.0 * s_perf_srv / nfr, 1000.0 * s_perf_pso / nfr,
                     (double)s_srv_reuse / nfr,
                     1000.0 * (s_perf_rf - s_perf_pre) / nfr, 10);
+            {   /* Round 35: [FIFO-TIME] where the rsx-fifo-work of [FIFO-SPLIT] goes, ms/frame. Disjoint:
+                 * vp_run (rsx_process_vp_run calls), draw_rec (draw calls minus vertex-expand and tex_bind),
+                 * tex_bind (per-draw texture capture), other_walk (the rest of fifo_walk). */
+                const uint64_t _ftn = vt_tsc();
+                const uint64_t _vp = cellGcm_fifo_vp_tsc_take();   /* always taken: keeps the window aligned */
+                if (s_ft_tsc0 && _ftn > s_ft_tsc0 && now > s_ft_q0) {
+                    const double rate = (now - s_ft_q0) / (double)(_ftn - s_ft_tsc0);   /* s per tick */
+                    const double vp_s  = (double)_vp * rate;
+                    const double tex_s = (double)s_ft_tex_tsc * rate;
+                    const double draw_s = (double)s_ft_draw_tsc * rate - tex_s - s_ft_draw_vtx_s;
+                    const double other_s = fifo_w - vp_s - draw_s - tex_s;
+                    fprintf(stderr, "[FIFO-TIME] per frame: vp_run %.2f | draw_rec %.2f | tex_bind %.2f | other_walk %.2f ms%c",
+                            1000.0 * vp_s / nfr, 1000.0 * draw_s / nfr, 1000.0 * tex_s / nfr, 1000.0 * other_s / nfr, 10);
+                }
+                s_ft_draw_tsc = s_ft_tex_tsc = 0; s_ft_draw_vtx_s = 0.0;
+                s_ft_tsc0 = _ftn; s_ft_q0 = now;
+            }
             fprintf(stderr, "[GUEST-PROF] loop split per frame: main-loop-sleep %.2f ms | window-pump %.2f ms%c",
                     1000.0 * lsleep_w / nfr, 1000.0 * lpump_w / nfr, 10);
             fprintf(stderr, "[VTXDEC] vertex fills %.0f/frame, attribute fetches %.0f/frame | cache lookups %.0f/frame hits %.0f (%.1f%%) | avg_active %.2f%c",
@@ -12686,7 +12734,18 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     return o;
 }
 
+static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count);
+/* Round 35: [FIFO-TIME] timed shell. Only the body's early returns are involved, so the shell times the whole call. */
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+{
+    if (!perf_on()) { d3d12_draw_arrays_body(ud, primitive, first, count); return; }
+    const uint64_t _t0 = vt_tsc();
+    const double _v0 = g_gp_vtx;
+    d3d12_draw_arrays_body(ud, primitive, first, count);
+    s_ft_draw_tsc += vt_tsc() - _t0;
+    s_ft_draw_vtx_s += g_gp_vtx - _v0;
+}
+static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count)
 {
     s_quad2d_pending = 0;
     vf_begin_draw(CUR_RST);
@@ -12771,19 +12830,10 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                                                                  : (u32)_st->po_fill_en;
                     if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
                 }
-                for (int _u = 0; _u < 16; _u++) {
-                    dr->tex[_u].off = s_d3d.cur_texs[_u].off;
-                    dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
-                    dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
-                    dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
-                    dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
-                    dr->tex[_u].dim = s_d3d.cur_texs[_u].dim;
-                    dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
-                    dr->tex[_u].set = s_d3d.cur_texs[_u].set;
-                    dr->tex_rt[_u]  = -1;
-                }
+                { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0;   /* Round 35: tex_bind timer */
+                  memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
+                  memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
+                  if (_tt0) s_ft_tex_tsc += vt_tsc() - _tt0; }
                 dr->tex_slot = -1;
                 dr->vs_idx = vp_get_vs(CUR_RST);
                 dr->is_clear = 0;
@@ -12925,19 +12975,10 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                                                              : (u32)_st->po_fill_en;
                 if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
             }
-            for (int _u = 0; _u < 16; _u++) {
-                dr->tex[_u].off = s_d3d.cur_texs[_u].off;
-                dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
-                dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
-                dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
-                dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
-                dr->tex[_u].dim = s_d3d.cur_texs[_u].dim;
-                    dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
-                dr->tex[_u].set = s_d3d.cur_texs[_u].set;
-                dr->tex_rt[_u]  = -1;
-            }
+            { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0;   /* Round 35: tex_bind timer */
+              memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
+              memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
+              if (_tt0) s_ft_tex_tsc += vt_tsc() - _tt0; }
             dr->tex_slot = -1;
             dr->vs_idx = vp_get_vs(CUR_RST);
             dr->is_clear = 0;
@@ -13002,7 +13043,18 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
     }
 }
 
+static void d3d12_draw_indexed_body(void* ud, u32 primitive, u32 first, u32 count);
+/* Round 35: [FIFO-TIME] timed shell. Only the body's early returns are involved, so the shell times the whole call. */
 static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+{
+    if (!perf_on()) { d3d12_draw_indexed_body(ud, primitive, first, count); return; }
+    const uint64_t _t0 = vt_tsc();
+    const double _v0 = g_gp_vtx;
+    d3d12_draw_indexed_body(ud, primitive, first, count);
+    s_ft_draw_tsc += vt_tsc() - _t0;
+    s_ft_draw_vtx_s += g_gp_vtx - _v0;
+}
+static void d3d12_draw_indexed_body(void* ud, u32 primitive, u32 first, u32 count)
 {
     s_quad2d_pending = 0;
     vf_begin_draw(CUR_RST);
@@ -13138,19 +13190,10 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
                                                          : (u32)_st->po_fill_en;
             if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
         }
-        for (int _u = 0; _u < 16; _u++) {
-            dr->tex[_u].off = s_d3d.cur_texs[_u].off;
-            dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
-            dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
-            dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
-            dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
-            dr->tex[_u].dim = s_d3d.cur_texs[_u].dim;
-                    dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips; dr->tex[_u].addr = s_d3d.cur_texs[_u].addr; dr->tex[_u].filter = s_d3d.cur_texs[_u].filter; dr->tex[_u].ctrl0 = s_d3d.cur_texs[_u].ctrl0; dr->tex[_u].border = s_d3d.cur_texs[_u].border;
-            dr->tex[_u].set = s_d3d.cur_texs[_u].set;
-            dr->tex_rt[_u]  = -1;
-        }
+        { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0;   /* Round 35: tex_bind timer */
+          memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
+          memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
+          if (_tt0) s_ft_tex_tsc += vt_tsc() - _tt0; }
         dr->tex_slot = -1;
         dr->vs_idx = vp_get_vs(CUR_RST);
         dr->is_clear = 0;
