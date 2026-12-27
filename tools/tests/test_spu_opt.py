@@ -1,7 +1,6 @@
 """Unit tests for tools/spu_opt.py (post-lift SPU optimizer). Synthetic trees only; no lifted game code."""
 
 import hashlib
-import os
 import re
 import shutil
 import subprocess
@@ -18,34 +17,68 @@ import spu_opt  # noqa: E402
 
 COUNT_RE = re.compile(
     r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+$")
+ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0}
 
-HEADER = """#pragma once
-#include "../../runtime/spu/spu_context.h"
-"""
+# Names as spu_program_pipeline.py makes them: spu_ + sha256 of the image.
+SHA_SYNTH = "spu_" + hashlib.sha256(b"synth2").hexdigest()
+SHA_DISPATCH = "spu_" + hashlib.sha256(b"dispatch").hexdigest()
+SHA_HAVOK = ["spu_" + hashlib.sha256(f"havok{i}".encode()).hexdigest() for i in range(6)]
+SHA_OTHER = "spu_" + hashlib.sha256(b"other").hexdigest()
 
-LR_BODY = """#include "spu_recomp.h"
-void spu_func_00000100(spu_context* ctx) {
-    ctx->gpr[3] = spu_rdch(ctx, MFC_RdAtomicStat);
-    ctx->gpr[4] = spu_rdch(ctx, 29);
-}
-"""
+HEADER = '#pragma once\n#include "spu_context.h"\n'  # build_spu_workloads.py: bare include
 
-DISPATCH_BODY = """#include "spu_recomp.h"
-void spu_func_00005000(spu_context* ctx) {
-loc_00005120:
-    ctx->gpr[4] = spu_rdch(ctx, SPU_RdEventStat);
-    spu_wrch(ctx, MFC_Cmd, ctx->gpr[5]);
-    spu_wrch(ctx, SPU_WrOutMbox, ctx->gpr[6]);
-    ctx->gpr[7] = spu_rdch(ctx, SPU_RdEventStat);
-}
-"""
-
-SYNTH_BODY = """#include "spu_recomp.h"
+SYNTH_BODY = """#include "spu_helpers.h"
+#include "spu_recomp.h"
 void spu_func_00002000(spu_context* ctx) {
 loc_00002C20:
     ctx->gpr[8] = spu_ls_read32(ctx, 4);
 loc_000063C8:
     ctx->gpr[9] = spu_ls_read128(ctx, 16);
+}
+"""
+
+HAVOK_BODY = """#include "spu_recomp.h"
+void spu_func_00000100(spu_context* ctx) {
+    ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);
+    spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[28]);
+    SPU_DIRECT(ctx, 0x200, spu_func_00000200);
+    ctx->gpr[3] = spu_rdch(ctx, MFC_RdAtomicStat);
+}
+"""
+
+# A decoy: the same RdEventStat read without the ack and the SPU_DIRECT that make the Fix 144 site.
+HAVOK_DECOY = """#include "spu_recomp.h"
+void spu_func_00000300(spu_context* ctx) {
+    ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);
+    ctx->gpr[4] = spu_rdch(ctx, 29);
+}
+"""
+
+DISPATCH_BODY = """#include "spu_recomp.h"
+void spu_func_00005120(spu_context* ctx) {
+    ctx->gpr[2] = spu_rdch(ctx, SPU_RdEventStat);
+    spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[5]);
+    ctx->gpr[6] = spu_il(180);
+    spu_wrch(ctx, MFC_Cmd, ctx->gpr[6]);
+    ctx->gpr[2] = spu_rdch(ctx, MFC_RdAtomicStat);
+    spu_wrch(ctx, SPU_WrOutMbox, ctx->gpr[6]);
+}
+void spu_func_00000900(spu_context* ctx) {
+    ctx->gpr[2] = spu_rdch(ctx, SPU_RdEventStat);
+    spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[5]);
+    ctx->gpr[6] = spu_il(181);
+    spu_wrch(ctx, MFC_Cmd, ctx->gpr[6]);
+    ctx->gpr[2] = spu_rdch(ctx, MFC_RdAtomicStat);
+}
+"""
+
+# Fix 145 through the loc_ label: the read is within 6 lines of the label.
+DISPATCH_LABEL_BODY = """#include "spu_recomp.h"
+void spu_func_00004000(spu_context* ctx) {
+loc_00005120:
+    ctx->gpr[7] = spu_ls_read32(ctx, 4);
+    ctx->gpr[2] = spu_rdch(ctx, SPU_RdEventStat);
+    spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[5]);
 }
 """
 
@@ -55,10 +88,15 @@ def write(path: Path, text: str):
     path.write_text(text, encoding="utf-8")
 
 
-def make_tree(root: Path, images=None):
-    """A lifted tree with the registry and one directory per image (name -> body)."""
-    write(root / "spu_workloads.c", "/* registry */\n")
-    for name, body in (images or {}).items():
+def registry_line(sha, func="spu_func_00000000", extra="0"):
+    return f'    spu_workload_register_img(0x0123456789ABCDEFULL, {func}, {extra}, "{sha}");\n'
+
+
+def make_tree(root: Path, images, registry_lines=None):
+    """A lifted tree: one spu_workloads.c (when registry_lines is given) plus one directory per image."""
+    if registry_lines is not None:
+        write(root / "spu_workloads.c", "/* registry */\n" + "".join(registry_lines))
+    for name, body in images.items():
         write(root / name / "spu_recomp.h", HEADER)
         write(root / name / "spu_recomp.c", body)
     return root
@@ -72,6 +110,10 @@ def snapshot(root: Path):
     return out
 
 
+def read(root: Path, name: str) -> str:
+    return (root / name / "spu_recomp.c").read_text()
+
+
 class SpuOptTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp(prefix="spu_opt_test_")
@@ -80,115 +122,194 @@ class SpuOptTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
+    def _tree(self, images, registry=None, name="src"):
+        return make_tree(self.tmp / name, images, registry)
+
     def _run(self, src, dst):
         return spu_opt.optimize(src, dst)
 
-    def test_lr_wait_sites_map_to_image_index_and_cap_at_four(self):
-        bodies = {f"spu_000{n}_at_0000{n}A0": LR_BODY for n in (6, 7, 8, 9)}
-        bodies["spu_0006_at_00000B00"] = LR_BODY  # a fifth site: over the cap, left as is
-        src = make_tree(self.tmp / "src", bodies)
-        dst = self.tmp / "dst"
-        c = self._run(src, dst)
-        self.assertEqual(c["lr_wait"], 4)
-        total = 0
-        for name in sorted(p.name for p in dst.iterdir() if p.is_dir()):
-            text = (dst / name / "spu_recomp.c").read_text()
-            found = re.findall(r"spu_rdch_lr_wait\(ctx, (\d)\)", text)
-            total += len(found)
-            for site in found:
-                self.assertEqual(int(site), int(name[4:8]) - 6, name)  # site = image index - 6
-            if found:
-                self.assertIn("int site);", text)  # prototype added
-            # The non-atomic channel read (29) is never touched.
-            self.assertIn("spu_rdch(ctx, 29)", text)
-        self.assertEqual(total, 4)
+    # --- synth2: identified by the registry key, directory is a sha256 name -------------------------------
 
-    def test_lr_wait_ignores_other_images(self):
-        src = make_tree(self.tmp / "src", {"spu_0003_at_00000C00": LR_BODY, "spu_0010_at_00000D00": LR_BODY})
-        c = self._run(src, self.tmp / "dst")
-        self.assertEqual(c["lr_wait"], 0)
-        self.assertNotIn("spu_rdch_lr_wait", (self.tmp / "dst/spu_0003_at_00000C00/spu_recomp.c").read_text())
-
-    def test_dispatch_pass_rewrites_fix145_block_and_light_mfc_cmd_only(self):
-        src = make_tree(self.tmp / "src", {"spu_0001_at_0176C200": DISPATCH_BODY})
-        dst = self.tmp / "dst"
-        c = self._run(src, dst)
-        self.assertEqual(c["dispq_wait"], 1)
-        self.assertEqual(c["wrch_light"], 1)
-        text = (dst / "spu_0001_at_0176C200/spu_recomp.c").read_text()
-        self.assertIn("ctx->gpr[4] = spu_rdch_dispq_wait(ctx);", text)
-        # The second RdEventStat read is not at the label block: unchanged.
-        self.assertIn("ctx->gpr[7] = spu_rdch(ctx, SPU_RdEventStat);", text)
-        self.assertIn("spu_wrch_light(ctx, MFC_Cmd, ctx->gpr[5]);", text)
-        self.assertIn("spu_wrch(ctx, SPU_WrOutMbox, ctx->gpr[6]);", text)
-        self.assertIn("u128 spu_rdch_dispq_wait(spu_context* ctx);", text)
-        self.assertIn("void spu_wrch_light(spu_context* ctx, uint32_t channel, u128 value);", text)
-
-    def test_synth2_pass_adds_include_and_two_calls(self):
-        src = make_tree(self.tmp / "src", {"spu_0010_at_01818080": SYNTH_BODY})
+    def test_synth2_found_by_registry_key_with_sha256_directory(self):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910"),
+               registry_line(SHA_OTHER, "spu_func_00000000", "7")]
+        src = self._tree({SHA_SYNTH: SYNTH_BODY, SHA_OTHER: SYNTH_BODY}, reg)
         dst = self.tmp / "dst"
         c = self._run(src, dst)
         self.assertEqual((c["synth2_ramp"], c["synth2_mix"]), (1, 1))
-        text = (dst / "spu_0010_at_01818080/spu_recomp.c").read_text()
-        self.assertIn('#include "../../runtime/spu/spu_synth2_fast.h"', text)
+        text = read(dst, SHA_SYNTH)
+        self.assertIn('#include "spu_synth2_fast.h"', text)  # bare include: empty prefix
         self.assertIn("    spu_synth2_ramp_passes(ctx);\nloc_00002C20:", text)
         self.assertIn("    spu_synth2_mix_passes(ctx);\nloc_000063C8:", text)
+        # the include lands after spu_helpers.h
+        lines = text.split("\n")
+        self.assertEqual(lines.index('#include "spu_synth2_fast.h"'), lines.index('#include "spu_helpers.h"') + 1)
+        # the other image is not synth2: untouched
+        self.assertEqual(read(src, SHA_OTHER), read(dst, SHA_OTHER))
 
-    def test_synth2_include_follows_the_image_context_prefix(self):
-        root = self.tmp / "src"
-        make_tree(root, {"spu_0010_at_01818080": SYNTH_BODY})
-        write(root / "spu_0010_at_01818080" / "spu_recomp.h",
-              '#pragma once\n#include "../../../runtime/spu/spu_context.h"\n')
-        dst = self.tmp / "dst"
-        self._run(root, dst)
-        text = (dst / "spu_0010_at_01818080/spu_recomp.c").read_text()
-        self.assertIn('#include "../../../runtime/spu/spu_synth2_fast.h"', text)
+    def test_synth2_keys_match_case_insensitively_and_by_decimal_id(self):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "336828688")]
+        src = self._tree({SHA_SYNTH: SYNTH_BODY}, reg)
+        c = self._run(src, self.tmp / "dst")
+        self.assertEqual((c["synth2_ramp"], c["synth2_mix"]), (1, 1))
 
-    def test_non_matching_tree_is_copied_unchanged_with_zero_edits(self):
-        other = "#include \"spu_recomp.h\"\nvoid spu_func_00000000(spu_context* ctx) { }\n"
-        src = make_tree(self.tmp / "src", {"spu_0003_at_00000C00": other, "spu_0042": other})
+    def test_synth2_directory_name_fallback_without_registry(self):
+        src = self._tree({"spu_0010_at_01818080": SYNTH_BODY, SHA_OTHER: SYNTH_BODY})
         dst = self.tmp / "dst"
         c = self._run(src, dst)
-        self.assertEqual({k: v for k, v in c.items() if k != "files"},
-                         {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0})
+        self.assertEqual((c["synth2_ramp"], c["synth2_mix"]), (1, 1))
+        self.assertIn("spu_synth2_ramp_passes(ctx);", read(dst, "spu_0010_at_01818080"))
+        self.assertNotIn("spu_synth2", read(dst, SHA_OTHER))
+
+    def test_synth2_function_header_anchors_when_no_label(self):
+        body = ('#include "spu_helpers.h"\n'
+                'void spu_func_00002C20(spu_context* ctx) {\n'
+                '    ctx->gpr[8] = spu_ls_read32(ctx, 4);\n'
+                '}\n'
+                'void spu_func_000063C8(spu_context* ctx) {\n'
+                '    ctx->gpr[9] = spu_ls_read128(ctx, 16);\n'
+                '}\n')
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002C20", "0x14139910")]
+        src = self._tree({SHA_SYNTH: body}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual((c["synth2_ramp"], c["synth2_mix"]), (1, 1))
+        text = read(dst, SHA_SYNTH)
+        self.assertIn("void spu_func_00002C20(spu_context* ctx) {\n    spu_synth2_ramp_passes(ctx);\n", text)
+        self.assertIn("void spu_func_000063C8(spu_context* ctx) {\n    spu_synth2_mix_passes(ctx);\n", text)
+
+    def test_synth2_include_uses_the_context_prefix_of_the_image(self):
+        src = self._tree({"spu_0010_at_01818080": SYNTH_BODY})
+        write(src / "spu_0010_at_01818080" / "spu_recomp.h",
+              '#pragma once\n#include "../../../runtime/spu/spu_context.h"\n')
+        dst = self.tmp / "dst"
+        self._run(src, dst)
+        self.assertIn('#include "../../../runtime/spu/spu_synth2_fast.h"',
+                      read(dst, "spu_0010_at_01818080"))
+
+    # --- lr_wait: Fix 144, structural, exact SPU_RdEventStat ----------------------------------------------
+
+    def test_lr_wait_rewrites_only_the_semaphore_read_and_keeps_mfc_rdatomicstat(self):
+        src = self._tree({SHA_HAVOK[0]: HAVOK_BODY, SHA_HAVOK[1]: HAVOK_DECOY})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["lr_wait"], 1)
+        text = read(dst, SHA_HAVOK[0])
+        self.assertIn("    ctx->gpr[28] = spu_rdch_lr_wait(ctx, 0);", text)
+        self.assertIn("ctx->gpr[3] = spu_rdch(ctx, MFC_RdAtomicStat);", text)   # not touched
+        self.assertNotIn("spu_rdch_lr_wait(ctx, 0);\n    spu_wrch(ctx, SPU_WrEventAck", text.replace(
+            "    ctx->gpr[28] = spu_rdch_lr_wait(ctx, 0);\n    spu_wrch(ctx, SPU_WrEventAck", "X"))
+        self.assertIn("u128 spu_rdch_lr_wait(spu_context* ctx, int site);", text)
+        self.assertEqual(read(dst, SHA_HAVOK[1]), HAVOK_DECOY)                  # decoy untouched
+
+    def test_lr_wait_caps_at_four_images_with_sites_in_order(self):
+        images = {SHA_HAVOK[i]: HAVOK_BODY for i in range(6)}
+        src = self._tree(images)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["lr_wait"], 4)
+        sites = []
+        for name in sorted(images):
+            found = re.findall(r"spu_rdch_lr_wait\(ctx, (\d)\)", read(dst, name))
+            sites += found
+        self.assertEqual(sites, ["0", "1", "2", "3"])
+        self.assertEqual(read(dst, sorted(images)[4]), HAVOK_BODY)  # the fifth image is left as it was
+
+    # --- dispq: Fix 145 (function 00005120 or a loc_ label) and Fix 111 (PUTLLC wrch) ----------------------
+
+    def test_dispq_rewrites_the_fn_00005120_read_and_the_exact_putllc_wrch(self):
+        reg = [registry_line(SHA_DISPATCH, "spu_func_00005120", "526173636")]
+        src = self._tree({SHA_DISPATCH: DISPATCH_BODY}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual((c["dispq_wait"], c["wrch_light"]), (1, 1))
+        text = read(dst, SHA_DISPATCH)
+        self.assertIn("    ctx->gpr[2] = spu_rdch_dispq_wait(ctx);\n    spu_wrch(ctx, SPU_WrEventAck", text)
+        self.assertIn("spu_wrch_light(ctx, MFC_Cmd, ctx->gpr[6]);", text)
+        self.assertIn("spu_wrch(ctx, MFC_Cmd, ctx->gpr[6]);", read(dst, SHA_DISPATCH).split("spu_func_00000900")[1])
+        self.assertIn("spu_wrch(ctx, SPU_WrOutMbox, ctx->gpr[6]);", text)     # other channels untouched
+        self.assertIn("u128 spu_rdch_dispq_wait(spu_context* ctx);", text)
+        self.assertIn("void spu_wrch_light(spu_context* ctx, uint32_t channel, u128 value);", text)
+
+    def test_dispq_decoy_function_without_the_00005120_header_is_untouched(self):
+        # DISPATCH_BODY's second function has the same read and ack but no 00005120 header and no label.
+        body = DISPATCH_BODY.split("void spu_func_00000900")[0].rsplit("}", 1)[0] + "}\n"
+        decoy = ('#include "spu_recomp.h"\n'
+                 'void spu_func_00000900(spu_context* ctx) {\n'
+                 '    ctx->gpr[2] = spu_rdch(ctx, SPU_RdEventStat);\n'
+                 '    spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[5]);\n'
+                 '}\n')
+        src = self._tree({"spu_0001_at_0176C200": body, SHA_OTHER: decoy})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["dispq_wait"], 1)
+        self.assertEqual(read(dst, SHA_OTHER), decoy)
+
+    def test_dispq_matches_through_the_loc_00005120_label(self):
+        src = self._tree({SHA_OTHER: DISPATCH_LABEL_BODY})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["dispq_wait"], 1)
+        self.assertIn("    ctx->gpr[2] = spu_rdch_dispq_wait(ctx);", read(dst, SHA_OTHER))
+
+    def test_wrch_light_needs_the_rdatomicstat_after_the_putllc(self):
+        decoy = ('#include "spu_recomp.h"\n'
+                 'void spu_func_00004444(spu_context* ctx) {\n'
+                 '    ctx->gpr[6] = spu_il(180);\n'
+                 '    spu_wrch(ctx, MFC_Cmd, ctx->gpr[6]);\n'
+                 '    ctx->gpr[2] = spu_rdch(ctx, SPU_RdEventStat);\n'
+                 '}\n')
+        reg = [registry_line(SHA_DISPATCH, "spu_func_00005120", "526173636")]
+        src = self._tree({SHA_DISPATCH: decoy}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["wrch_light"], 0)
+        self.assertEqual(read(dst, SHA_DISPATCH), decoy)
+
+    # --- whole-tree behaviour ----------------------------------------------------------------------------
+
+    def test_non_matching_tree_is_copied_unchanged_with_zero_edits(self):
+        other = '#include "spu_recomp.h"\nvoid spu_func_00000000(spu_context* ctx) { }\n'
+        src = self._tree({SHA_OTHER: other, "spu_0042": other},
+                         [registry_line(SHA_OTHER, "spu_func_00000000", "7")])
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual({k: v for k, v in c.items() if k != "files"}, ZERO)
         self.assertEqual(c["files"], len(snapshot(src)))
         self.assertEqual(snapshot(src), snapshot(dst))
 
     def test_idempotent_second_pass_finds_nothing(self):
-        src = make_tree(self.tmp / "src", {
-            "spu_0006_at_00000001": LR_BODY,
-            "spu_0001_at_0176C200": DISPATCH_BODY,
-            "spu_0010_at_01818080": SYNTH_BODY,
-        })
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910"),
+               registry_line(SHA_DISPATCH, "spu_func_00005120", "526173636")]
+        src = self._tree({SHA_SYNTH: SYNTH_BODY, SHA_DISPATCH: DISPATCH_BODY, SHA_HAVOK[0]: HAVOK_BODY}, reg)
         first = self.tmp / "first"
         second = self.tmp / "second"
         c1 = self._run(src, first)
-        self.assertGreater(c1["lr_wait"] + c1["dispq_wait"] + c1["wrch_light"] + c1["synth2_ramp"], 0)
+        self.assertEqual({k: v for k, v in c1.items() if k != "files"},
+                         {"lr_wait": 1, "dispq_wait": 1, "wrch_light": 1, "synth2_ramp": 1, "synth2_mix": 1})
         c2 = self._run(first, second)
-        self.assertEqual({k: v for k, v in c2.items() if k != "files"},
-                         {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0})
+        self.assertEqual({k: v for k, v in c2.items() if k != "files"}, ZERO)
         self.assertEqual(snapshot(first), snapshot(second))
 
     def test_deterministic_output(self):
-        src = make_tree(self.tmp / "src", {
-            "spu_0007_at_00000002": LR_BODY,
-            "spu_0001_at_0176C200": DISPATCH_BODY,
-            "spu_0010_at_01818080": SYNTH_BODY,
-        })
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910"),
+               registry_line(SHA_DISPATCH, "spu_func_00005120", "526173636")]
+        src = self._tree({SHA_SYNTH: SYNTH_BODY, SHA_DISPATCH: DISPATCH_BODY, SHA_HAVOK[0]: HAVOK_BODY}, reg)
         a = self.tmp / "a"
         b = self.tmp / "b"
         self.assertEqual(self._run(src, a), self._run(src, b))
         self.assertEqual(snapshot(a), snapshot(b))
 
     def test_source_tree_is_never_modified(self):
-        src = make_tree(self.tmp / "src", {"spu_0010_at_01818080": SYNTH_BODY,
-                                           "spu_0001_at_0176C200": DISPATCH_BODY})
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: SYNTH_BODY, SHA_HAVOK[0]: HAVOK_BODY}, reg)
         before = snapshot(src)
         self._run(src, self.tmp / "dst")
         self.assertEqual(before, snapshot(src))
 
     def test_cli_prints_only_the_count_line(self):
-        src = make_tree(self.tmp / "src", {"spu_0010_at_01818080": SYNTH_BODY})
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: SYNTH_BODY}, reg)
         proc = subprocess.run([sys.executable, str(TOOLS / "spu_opt.py"), str(src), str(self.tmp / "dst")],
                               capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -207,7 +328,7 @@ class SpuOptTest(unittest.TestCase):
         self.assertNotIn(str(missing), proc.stderr)
 
     def test_refuses_destination_inside_source(self):
-        src = make_tree(self.tmp / "src", {"spu_0010_at_01818080": SYNTH_BODY})
+        src = self._tree({SHA_SYNTH: SYNTH_BODY})
         proc = subprocess.run([sys.executable, str(TOOLS / "spu_opt.py"), str(src), str(src / "out")],
                               capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0)

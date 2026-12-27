@@ -1,25 +1,39 @@
 #!/usr/bin/env python3
-"""Post-lift SPU optimizer: copy a lifted SPU tree, then apply three exact rewrites to the copy.
+"""Post-lift SPU optimizer: copy a lifted SPU tree, then apply exact rewrites to the copy.
 
     spu_opt.py <src_spu_dir> <dst_spu_dir>
 
-The source tree is never modified. The copy is deterministic (sorted walk, content written byte for byte), so a
-second run on the same input yields identical bytes and sccache-friendly output.
+The source tree is never modified. The copy is deterministic (sorted walk, bytes written as read), so a second
+run on the same input yields identical bytes.
 
-Passes (image roles come from the lifted image directory name, `spu_NNNN` or `spu_NNNN_at_XXXXXXXX`):
+Lifted image directories are named spu_<sha256> (ps3recomp/tools/spu_program_pipeline.py), so no pass depends on
+the directory name. Every pass matches the statements the lifter emits (tools/spu_lifter.py) and the
+spu_workloads.c registrations (tools/build_spu_workloads.py), and touches nothing else.
 
-  lr_wait    Havok images spu_0006..spu_0009: `rdch(MFC_RdAtomicStat)` -> `spu_rdch_lr_wait(ctx, N-6)`
-             (Fix 144, NOTES; the four lifted sites). At most 4 replacements in total.
-  dispq      dispatcher image spu_0001: the RdEventStat read in the block at label `loc_00005120` ->
-             `spu_rdch_dispq_wait(ctx)` (Fix 145; its fallback is exactly that rdch). In the same image every
-             `wrch(MFC_Cmd, ...)` -> `spu_wrch_light(...)` (Fix 111, the dispatcher's PUTLLC). Light is exact for
-             every command: spu_wrch_light falls back to spu_wrch for anything but PUTLLC.
-  synth2     image spu_0010: `#include` of spu_synth2_fast.h, and one call before each of the labels
-             `loc_00002C20:` (gain ramp, spu_synth2_ramp_passes) and `loc_000063C8:` (voice mixer,
-             spu_synth2_mix_passes). Each call runs all passes but the last; the lifted loop runs that one.
+  synth2     the image named by a synth2 key on its spu_workload_register_img(...) line (the same keys as
+             project/CMakeLists.txt): the quoted directory on that line. Fallback without a registry match:
+             directory names spu_0010 / *synth2*. In that image:
+               - #include "<prefix>spu_synth2_fast.h" after #include "spu_helpers.h" (or the last include)
+               - spu_synth2_ramp_passes(ctx); before loc_00002C20:, else after the header of
+                 void <prefix>spu_func_00002C20(spu_context* ctx) {
+               - spu_synth2_mix_passes(ctx); before loc_000063C8:, else after the header of
+                 void <prefix>spu_func_000063C8(spu_context* ctx) {
+  lr_wait    Havok semaphore P() (Fix 144): in any image, the statement pair
+               ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);
+               spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[28]);     (SPU_DIRECT( within the next two lines)
+             -> the rdch becomes spu_rdch_lr_wait(ctx, site). At most 4 images; site = order of the images, 0..3.
+  dispq      dispatcher (Fix 145): the pair
+               ctx->gpr[2] = spu_rdch(ctx, SPU_RdEventStat);
+               spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[5]);
+             inside void <prefix>spu_func_00005120(spu_context* ctx) { ... } or within 6 lines after loc_00005120:
+             -> the rdch becomes spu_rdch_dispq_wait(ctx).
+  wrch_light Fix 111, in the dispatcher images (the Fix 145 images, or the registry line with key 526173636):
+               ctx->gpr[6] = spu_il(180);
+               spu_wrch(ctx, MFC_Cmd, ctx->gpr[6]);
+               ctx->gpr[2] = spu_rdch(ctx, MFC_RdAtomicStat);   (within the next two lines)
+             -> the wrch becomes spu_wrch_light(ctx, MFC_Cmd, ctx->gpr[6]).
 
-Every pass is idempotent: a second run finds nothing left to rewrite. A tree that matches none of the roles is
-copied unchanged and reports zero edits.
+Each pass is idempotent (its rewritten statements no longer match) and leaves a non-matching tree unchanged.
 
 Output: one count line on stdout, nothing else on success:
     spu_opt: files=<N> lr_wait=<A> dispq_wait=<B> wrch_light=<C> synth2_ramp=<D> synth2_mix=<E>
@@ -31,43 +45,45 @@ import re
 import sys
 from pathlib import Path
 
-LR_WAIT_BUDGET = 4
+LR_WAIT_MAX_IMAGES = 4
 RUNTIME_INCLUDE_DEFAULT = "../../runtime/spu/"
 
-# Channel operands are either the macro name the lifter emits, or the number it emits for a bare `chN`.
-RDEVENT_CH = {"SPU_RdEventStat", "0", "0x0"}
-RDATOMIC_CH = {"MFC_RdAtomicStat", "27", "0x1b", "0x1B"}
-MFCCMD_CH = {"MFC_Cmd", "21", "0x15"}
+SYNTH2_KEY_RE = re.compile(r"(^|[^0-9a-f])(7185893d626b4efe|336828688|14139910)([^0-9a-f]|$)", re.IGNORECASE)
+DISPATCH_KEY_RE = re.compile(r"(^|[^0-9])526173636([^0-9]|$)")
+REGISTER_RE = re.compile(r"spu_workload_register_img\(")
+QUOTED_RE = re.compile(r'"([^"]+)"')
+FALLBACK_SYNTH2_NAME_RE = re.compile(r"spu_0010(_at_[0-9A-Fa-f]+)?|.*synth2.*", re.IGNORECASE)
 
-RDCH_RE = re.compile(
-    r"^(?P<pre>\s*(?:loc_[0-9A-Fa-f]+:\s*)?)(?P<lhs>[^=\n;]+?) = spu_rdch\(ctx, (?P<ch>\w+)\);(?P<post>.*)$")
-WRCH_RE = re.compile(r"\bspu_wrch\(ctx, (?P<ch>\w+), ")
-LABEL_RE = re.compile(r"^\s*loc_(?P<addr>[0-9A-Fa-f]+):")
+RDEVENT_LR = "ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);"
+ACK_LR = "spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[28]);"
+RDEVENT_DISPQ = "ctx->gpr[2] = spu_rdch(ctx, SPU_RdEventStat);"
+ACK_DISPQ = "spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[5]);"
+IL_PUTLLC_RE = re.compile(r"^\s*ctx->gpr\[6\] = spu_il\((180|0xB4|0xb4)\);\s*$")
+WR_MFC_CMD = "spu_wrch(ctx, MFC_Cmd, ctx->gpr[6]);"
+RDATOMIC = "ctx->gpr[2] = spu_rdch(ctx, MFC_RdAtomicStat);"
+DISPQ_FN_RE = re.compile(r"^void \w*spu_func_00005120\(spu_context\* ctx\) \{$")
+DISPQ_LABEL_RE = re.compile(r"^loc_00005120:")
+RAMP_LABEL_RE = re.compile(r"^loc_00002C20:")
+MIX_LABEL_RE = re.compile(r"^loc_000063C8:")
+RAMP_FN_RE = re.compile(r"^void \w*spu_func_00002C20\(spu_context\* ctx\) \{$")
+MIX_FN_RE = re.compile(r"^void \w*spu_func_000063C8\(spu_context\* ctx\) \{$")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"')
+HELPERS_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"spu_helpers\.h"')
 CONTEXT_INCLUDE_RE = re.compile(r'#\s*include\s+"([^"]*)spu_context\.h"')
-
-DISPQ_LABEL = "00005120"
-MIX_LABEL = "000063C8"
-RAMP_LABEL = "00002C20"
 
 LR_PROTO = "u128 spu_rdch_lr_wait(spu_context* ctx, int site);"
 DISPQ_PROTO = "u128 spu_rdch_dispq_wait(spu_context* ctx);"
 LIGHT_PROTO = "void spu_wrch_light(spu_context* ctx, uint32_t channel, u128 value);"
+RAMP_CALL = "spu_synth2_ramp_passes(ctx);"
+MIX_CALL = "spu_synth2_mix_passes(ctx);"
 
 
-def image_role(name):
-    """Return (role, site) for a lifted image directory name, or (None, 0)."""
-    m = re.fullmatch(r"spu_(\d{4})(?:_at_[0-9A-Fa-f]+)?", name)
-    if not m:
-        return None, 0
-    num = int(m.group(1))
-    if 6 <= num <= 9:
-        return "lr_wait", num - 6
-    if num == 1:
-        return "dispatch", 0
-    if num == 10:
-        return "synth2", 0
-    return None, 0
+def _indent(line):
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _is(line, text):
+    return line.strip() == text
 
 
 def copy_tree(src: Path, dst: Path):
@@ -97,6 +113,24 @@ def _remove_tree(path: Path):
     path.rmdir()
 
 
+def registry_dirs(root: Path):
+    """Read every spu_workloads.c under root. Returns (synth2 dir names, dispatcher dir names)."""
+    synth2, dispatch = set(), set()
+    for registry in sorted(root.rglob("spu_workloads.c")):
+        for line in registry.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not REGISTER_RE.search(line):
+                continue
+            quoted = QUOTED_RE.findall(line)
+            if not quoted:
+                continue
+            name = quoted[-1]
+            if SYNTH2_KEY_RE.search(line):
+                synth2.add(name)
+            if DISPATCH_KEY_RE.search(line):
+                dispatch.add(name)
+    return synth2, dispatch
+
+
 def runtime_prefix(image_dir: Path):
     """Include prefix used for spu_context.h in this image, so the new header resolves the same way."""
     for candidate in sorted(image_dir.glob("*.[ch]")):
@@ -106,89 +140,115 @@ def runtime_prefix(image_dir: Path):
     return RUNTIME_INCLUDE_DEFAULT
 
 
-def insert_after_includes(lines, new_line):
-    """Insert new_line after the last leading #include, or at the top when there is none."""
+def insert_include(lines, include_line):
+    """After #include "spu_helpers.h" when present, else after the last #include, else at the top."""
+    for i, line in enumerate(lines):
+        if HELPERS_INCLUDE_RE.match(line):
+            lines.insert(i + 1, include_line)
+            return
     last = -1
     for i, line in enumerate(lines):
         if INCLUDE_RE.match(line):
             last = i
-    lines.insert(last + 1, new_line)
+    lines.insert(last + 1, include_line)
 
 
 def ensure_proto(lines, proto):
     if proto not in lines:
-        insert_after_includes(lines, proto)
+        last = -1
+        for i, line in enumerate(lines):
+            if INCLUDE_RE.match(line):
+                last = i
+        lines.insert(last + 1, proto)
 
 
-def pass_lr_wait(lines, site, budget):
-    """Rewrite MFC_RdAtomicStat reads in one Havok image. Returns (replacements, budget_left)."""
+def pass_lr_wait(lines, site):
+    """Rewrite the Fix 144 semaphore read in one image. Returns the number of replacements."""
     done = 0
-    for i, line in enumerate(lines):
-        if budget <= 0:
-            break
-        m = RDCH_RE.match(line)
-        if m and m.group("ch") in RDATOMIC_CH:
-            lines[i] = f"{m.group('pre')}{m.group('lhs')} = spu_rdch_lr_wait(ctx, {site});{m.group('post')}"
-            done += 1
-            budget -= 1
+    n = len(lines)
+    for i in range(n - 1):
+        if not (_is(lines[i], RDEVENT_LR) and _is(lines[i + 1], ACK_LR)):
+            continue
+        if not any("SPU_DIRECT(" in lines[j] for j in range(i + 1, min(i + 3, n))):
+            continue
+        lines[i] = f"{_indent(lines[i])}ctx->gpr[28] = spu_rdch_lr_wait(ctx, {site});"
+        done += 1
     if done:
         ensure_proto(lines, LR_PROTO)
-    return done, budget
+    return done
 
 
-def pass_dispatch(lines):
-    """Fix 145 at the loc_00005120 block, and Fix 111 light wrch for MFC_Cmd. Returns (dispq, wrch_light)."""
-    dispq = 0
+def _dispq_sites(lines):
+    """Indices of the Fix 145 rdch: inside the 00005120 function, or within 6 lines after its label."""
+    n = len(lines)
+    spans = []
     for i, line in enumerate(lines):
-        lm = LABEL_RE.match(line)
-        if not lm or lm.group("addr").upper() != DISPQ_LABEL:
+        if DISPQ_FN_RE.match(line):
+            end = next((j for j in range(i + 1, n) if lines[j] == "}"), n)
+            spans.append((i, end))
+    labels = [k for k, line in enumerate(lines) if DISPQ_LABEL_RE.match(line)]
+    sites = []
+    for i in range(n - 1):
+        if not (_is(lines[i], RDEVENT_DISPQ) and _is(lines[i + 1], ACK_DISPQ)):
             continue
-        for j in range(i, min(i + 4, len(lines))):
-            m = RDCH_RE.match(lines[j])
-            if m and m.group("ch") in RDEVENT_CH:
-                lines[j] = f"{m.group('pre')}{m.group('lhs')} = spu_rdch_dispq_wait(ctx);{m.group('post')}"
-                dispq += 1
-                break
-    light = 0
-    for i, line in enumerate(lines):
-        def sub(m):
-            nonlocal light
-            if m.group("ch") not in MFCCMD_CH:
-                return m.group(0)
-            light += 1
-            return f"spu_wrch_light(ctx, {m.group('ch')}, "
-        new = WRCH_RE.sub(sub, line)
-        lines[i] = new
-    if dispq:
+        in_fn = any(a < i < b for a, b in spans)
+        after_label = any(k < i <= k + 6 for k in labels)
+        if in_fn or after_label:
+            sites.append(i)
+    return sites
+
+
+def pass_dispq(lines):
+    """Fix 145 in one image. Returns the number of replacements."""
+    sites = _dispq_sites(lines)
+    for i in sites:
+        lines[i] = f"{_indent(lines[i])}ctx->gpr[2] = spu_rdch_dispq_wait(ctx);"
+    if sites:
         ensure_proto(lines, DISPQ_PROTO)
-    if light:
+    return len(sites)
+
+
+def pass_wrch_light(lines):
+    """Fix 111 in one dispatcher image. Returns the number of replacements."""
+    n = len(lines)
+    done = 0
+    for i in range(n - 1):
+        if not (IL_PUTLLC_RE.match(lines[i]) and _is(lines[i + 1], WR_MFC_CMD)):
+            continue
+        if not any(_is(lines[j], RDATOMIC) for j in range(i + 2, min(i + 4, n))):
+            continue
+        lines[i + 1] = f"{_indent(lines[i + 1])}spu_wrch_light(ctx, MFC_Cmd, ctx->gpr[6]);"
+        done += 1
+    if done:
         ensure_proto(lines, LIGHT_PROTO)
-    return dispq, light
+    return done
+
+
+def _insert_call_before_label_or_after_fn(lines, label_re, fn_re, call):
+    """One call per image: before the loop label when present, else after the function header. Returns 0 or 1."""
+    call_line = f"    {call}"
+    for i, line in enumerate(lines):
+        if label_re.match(line):
+            if i > 0 and _is(lines[i - 1], call):
+                return 0
+            lines.insert(i, call_line)
+            return 1
+    for i, line in enumerate(lines):
+        if fn_re.match(line):
+            if i + 1 < len(lines) and _is(lines[i + 1], call):
+                return 0
+            lines.insert(i + 1, call_line)
+            return 1
+    return 0
 
 
 def pass_synth2(lines, include_line):
-    """Include plus one call before each Fix 152 loop label. Returns (ramp, mix)."""
-    if not any(INCLUDE_RE.match(line) and "spu_synth2_fast.h" in line for line in lines):
-        insert_after_includes(lines, include_line)
-    counts = {}
-    for label, call in ((RAMP_LABEL, "spu_synth2_ramp_passes(ctx);"),
-                        (MIX_LABEL, "spu_synth2_mix_passes(ctx);")):
-        idx = None
-        for i, line in enumerate(lines):
-            lm = LABEL_RE.match(line)
-            if lm and lm.group("addr").upper() == label:
-                idx = i
-                break
-        if idx is None:
-            counts[label] = 0
-            continue
-        already = idx > 0 and lines[idx - 1].strip() == call
-        if already:
-            counts[label] = 0
-            continue
-        lines.insert(idx, f"    {call}")
-        counts[label] = 1
-    return counts[RAMP_LABEL], counts[MIX_LABEL]
+    """Include plus the ramp and mixer calls in the synth2 image. Returns (ramp, mix)."""
+    if not any("spu_synth2_fast.h" in line and INCLUDE_RE.match(line) for line in lines):
+        insert_include(lines, include_line)
+    ramp = _insert_call_before_label_or_after_fn(lines, RAMP_LABEL_RE, RAMP_FN_RE, RAMP_CALL)
+    mix = _insert_call_before_label_or_after_fn(lines, MIX_LABEL_RE, MIX_FN_RE, MIX_CALL)
+    return ramp, mix
 
 
 def optimize(src: Path, dst: Path):
@@ -196,32 +256,68 @@ def optimize(src: Path, dst: Path):
     copied = copy_tree(src, dst)
     counts = {"files": len(copied), "lr_wait": 0, "dispq_wait": 0, "wrch_light": 0,
               "synth2_ramp": 0, "synth2_mix": 0}
-    budget = LR_WAIT_BUDGET
-    for image in sorted(p for p in dst.iterdir() if p.is_dir()):
-        role, site = image_role(image.name)
-        if role is None:
-            continue
+    synth2_keys, dispatch_keys = registry_dirs(dst)
+    images = sorted(p.parent for p in dst.glob("*/spu_recomp.c"))
+
+    # synth2: registry key first, then directory names (synthetic trees without a registry).
+    if synth2_keys:
+        synth2_images = [d for d in images if d.name in synth2_keys]
+    else:
+        synth2_images = [d for d in images if FALLBACK_SYNTH2_NAME_RE.fullmatch(d.name)]
+    for image in synth2_images:
         source = image / "spu_recomp.c"
-        if not source.is_file():
-            continue
         text = source.read_text(encoding="utf-8")
         lines = text.split("\n")
-        if role == "lr_wait":
-            done, budget = pass_lr_wait(lines, site, budget)
+        include = f'#include "{runtime_prefix(image)}spu_synth2_fast.h"'
+        ramp, mix = pass_synth2(lines, include)
+        counts["synth2_ramp"] += ramp
+        counts["synth2_mix"] += mix
+        _write_if_changed(source, text, lines)
+
+    # lr_wait: any image, at most LR_WAIT_MAX_IMAGES images; site = order among the matched images.
+    used = 0
+    for image in images:
+        if used >= LR_WAIT_MAX_IMAGES:
+            break
+        source = image / "spu_recomp.c"
+        text = source.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        done = pass_lr_wait(lines, used)
+        if done:
             counts["lr_wait"] += done
-        elif role == "dispatch":
-            dispq, light = pass_dispatch(lines)
-            counts["dispq_wait"] += dispq
-            counts["wrch_light"] += light
-        elif role == "synth2":
-            include = f'#include "{runtime_prefix(image)}spu_synth2_fast.h"'
-            ramp, mix = pass_synth2(lines, include)
-            counts["synth2_ramp"] += ramp
-            counts["synth2_mix"] += mix
-        new_text = "\n".join(lines)
-        if new_text != text:
-            source.write_text(new_text, encoding="utf-8")
+            used += 1
+            _write_if_changed(source, text, lines)
+
+    # dispq (Fix 145) in any image; Fix 111 in the dispatcher images (Fix 145 matches, or registry key 526173636).
+    dispatch_images = []
+    for image in images:
+        source = image / "spu_recomp.c"
+        text = source.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        done = pass_dispq(lines)
+        if done:
+            counts["dispq_wait"] += done
+            dispatch_images.append(image)
+            _write_if_changed(source, text, lines)
+    for image in images:
+        if image.name not in dispatch_keys or image in dispatch_images:
+            continue
+        dispatch_images.append(image)
+    for image in dispatch_images:
+        source = image / "spu_recomp.c"
+        text = source.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        done = pass_wrch_light(lines)
+        if done:
+            counts["wrch_light"] += done
+            _write_if_changed(source, text, lines)
     return counts
+
+
+def _write_if_changed(path, text, lines):
+    new_text = "\n".join(lines)
+    if new_text != text:
+        path.write_text(new_text, encoding="utf-8")
 
 
 def main(argv=None):

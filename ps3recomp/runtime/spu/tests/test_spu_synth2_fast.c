@@ -58,7 +58,7 @@ static void ref_ramp_pass(spu_context* ctx)
     ctx->gpr[5] = spu_selb(T, C, spu_fcgt(T, C));
     const uint32_t a = ctx->gpr[7]._u32[0] & SPU_LS_MASK & ~3u;
     const uint32_t v = spu_ls_read32(ctx, a);
-    spu_ls_write32(ctx, a, spu__fm_any(v, ctx->gpr[5]._u32[0]));
+    spu_ls_write32(ctx, a, spu_fm(spu_splat_u32(v), spu_splat_u32(ctx->gpr[5]._u32[0]))._u32[0]);
     for (int j = 0; j < 4; j++) { ctx->gpr[7]._u32[j] += 4u; ctx->gpr[8]._u32[j] -= 1u; }
 }
 
@@ -73,9 +73,9 @@ static void ref_mix_pass(spu_context* ctx)
 {
     const u128 s = spu_splat_u32(spu_ls_read32(ctx, ctx->gpr[7]._u32[0]));
     const uint32_t pa = (ctx->gpr[6]._u32[0] + 0x1000u) & SPU_SYNTH2_LS_QUAD_MASK;
-    spu_ls_write128(ctx, pa, spu_fma(s, ctx->gpr[9], spu_ls_read128(ctx, pa)));
+    spu_ls_write128(ctx, pa, spu_fma_ref(s, ctx->gpr[9], spu_ls_read128(ctx, pa)));
     const uint32_t pb = (ctx->gpr[6]._u32[0] + 0xC00u) & SPU_SYNTH2_LS_QUAD_MASK;
-    spu_ls_write128(ctx, pb, spu_fma(s, ctx->gpr[10], spu_ls_read128(ctx, pb)));
+    spu_ls_write128(ctx, pb, spu_fma_ref(s, ctx->gpr[10], spu_ls_read128(ctx, pb)));
     for (int j = 0; j < 4; j++) { ctx->gpr[6]._u32[j] += 16u; ctx->gpr[7]._u32[j] += 4u; ctx->gpr[8]._u32[j] += 1u; }
 }
 
@@ -351,12 +351,19 @@ int main(int argc, char** argv)
         free(F); free(snap);
     }
 
-    printf("test_spu_synth2_fast: %s (%d checks, %d failures; %d ramp cases, %d mix cases%s)\n",
-           fails ? "FAIL" : "PASS", checks, fails, nramp, nmix,
-#ifdef SPU_SYNTH2_NATIVE_X86
-           spu_synth2_avx2_fma() ? ", native x86 AVX2+FMA variant checked" : ", no AVX2+FMA: native variant not run");
+    /* The first line is matched verbatim by xbox/ci_check.py ("test_spu_synth2_fast: PASS"); keep its format. */
+    printf("test_spu_synth2_fast: %s (%d checks, %d failures; %d ramp cases, %d mix cases)\n",
+           fails ? "FAIL" : "PASS", checks, fails, nramp, nmix);
+    printf("  mode: %s, %s\n",
+#ifdef SPU_FAST_AUDIO_FLOAT
+           "fast-float",
 #else
-           ", portable only");
+           "exact",
+#endif
+#ifdef SPU_SYNTH2_NATIVE_X86
+           spu_synth2_avx2_fma() ? "native x86 AVX2+FMA variant checked" : "no AVX2+FMA: native variant not run");
+#else
+           "portable only");
 #endif
     free(base);
     release_ctxs();

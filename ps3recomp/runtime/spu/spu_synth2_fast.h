@@ -8,21 +8,23 @@
  * those passes, so the lifted code that follows runs the final pass and the loop exit unchanged. Any input the
  * fast path does not cover returns with no state change, and the lifted loop runs everything itself.
  *
- *   SYNTH2_RAMP=0 / SYNTH2_MIX=0 turn each off (default on). The inputs must be word aligned and the LS
- *   diagnostics must be off (g_spu_ls_rdiag / g_spu_ls_wdiag == 0).
+ *   SYNTH2_RAMP=0 / SYNTH2_MIX=0 turn each off (default on). SYNTH2_MIX_NATIVE=0 selects the portable mixer.
+ *   The inputs must be word aligned and the LS diagnostics must be off (g_spu_ls_rdiag / g_spu_ls_wdiag == 0).
  *
  * The diagnostic gates start at -1 and the first quadword LS access settles them. Until then the fast path
  * stays off (the lifted loop runs), so the first pass is never skipped on an unknown diagnostic state.
  *
- * Exactness. The reference for every operation is the spu_helpers.h helper the lifted code calls (spu_fa, spu_fm,
- * spu_fma, spu_selb, spu_fcgt), so the fast path follows whatever mode that TU is built in.
- *   - Ramp: pass k's gain depends only on the previous gain. Once a pass returns the gain it was given (all four
- *     lanes), every later pass multiplies by that same value, so the remaining words are multiplied in one run.
- *   - Mix: the x86-64 AVX2+FMA version uses round-toward-zero fused multiply-adds with MXCSR set to RZ|FTZ|DAZ.
- *     That matches spu_fma (one truncation, denormal inputs and results read as zero), but only when the reference
- *     is the exact helper, so it is compiled out of SPU_FAST_AUDIO_FLOAT builds. Overflow, NaN and Inf results go
- *     back to spu_fma with the default MXCSR; a zero result is returned as +0 (the helper's zero sign).
- *     Off x86-64, or without AVX2+FMA at run time, the portable loop calls spu_fma.
+ * Reference semantics.
+ *   - Ramp: the ops the lifted code calls (spu_fa, spu_fm, spu_fcgt, spu_selb). In SPU_FAST_AUDIO_FLOAT builds
+ *     those are the fast SSE ops, and the ramp uses the same ones, so it matches its TU exactly.
+ *   - Mix: the exact helper spu_fma_ref in both build modes. The x86-64 AVX2+FMA path uses round-toward-zero
+ *     fused multiply-adds (one truncation; denormal inputs and results read as zero under MXCSR FTZ|DAZ), so it
+ *     equals spu_fma_ref. In SPU_FAST_AUDIO_FLOAT builds that is the exact result, which can differ by an ulp
+ *     from the plain-SSE spu_fma the lifted loop would otherwise run; the output is 16-bit PCM.
+ *
+ * Mixer, x86-64 AVX2+FMA: both buses (0x1000 and 0xC00) go through one 8-lane fused multiply-add per pass.
+ * The LS bytes are big-endian; _mm256_shuffle_epi8 byte-swaps them in place. Overflow, NaN and Inf in any lane
+ * send the whole pass to spu_fma_ref with the default MXCSR. Exponent-0 results are returned as +0.
  */
 
 #ifndef SPU_SYNTH2_FAST_H
@@ -117,94 +119,135 @@ static inline void spu_synth2_ramp_passes(spu_context* ctx)
  * -------------------------------------------------------------------------------------------------------------*/
 #define SPU_SYNTH2_LS_QUAD_MASK (SPU_LS_MASK & ~0xFu)
 
-/* The portable loop: exact helpers, in the order the lifted code runs them. */
+/* One pass with the exact helper: the two quadwords in the order the lifted code runs them. */
+static inline void spu_synth2_mix_exact_pass(spu_context* ctx, uint32_t pa, uint32_t pb, uint32_t sbits)
+{
+    const u128 s = spu_splat_u32(sbits);
+    spu_ls_write128(ctx, pa, spu_fma_ref(s, ctx->gpr[9], spu_ls_read128(ctx, pa)));
+    spu_ls_write128(ctx, pb, spu_fma_ref(s, ctx->gpr[10], spu_ls_read128(ctx, pb)));
+}
+
+/* The portable loop (any host): exact helper, one pass at a time. */
 static inline void spu_synth2_mix_portable(spu_context* ctx, uint32_t a6, uint32_t a7, uint32_t k)
 {
-    const u128 g9 = ctx->gpr[9], g10 = ctx->gpr[10];
     for (uint32_t p = 0; p < k; p++) {
-        const u128 s = spu_splat_u32(spu_ls_read32(ctx, a7));
+        const uint32_t sbits = spu_ls_read32(ctx, a7);
         const uint32_t pa = (a6 + 0x1000u) & SPU_SYNTH2_LS_QUAD_MASK;
-        spu_ls_write128(ctx, pa, spu_fma(s, g9, spu_ls_read128(ctx, pa)));
         const uint32_t pb = (a6 + 0xC00u) & SPU_SYNTH2_LS_QUAD_MASK;
-        spu_ls_write128(ctx, pb, spu_fma(s, g10, spu_ls_read128(ctx, pb)));
+        spu_synth2_mix_exact_pass(ctx, pa, pb, sbits);
         a6 += 16u;
         a7 += 4u;
     }
 }
 
-/* x86-64 AVX2 + FMA with round-toward-zero MXCSR. Compiled only when the reference is the exact helper
- * (SPU_FAST_AUDIO_FLOAT replaces spu_fma with plain mul+add, which this does not reproduce). */
-#if !defined(SPU_FAST_AUDIO_FLOAT) && (defined(__x86_64__) || defined(_M_X64)) && \
-    (defined(__clang__) || defined(__GNUC__))
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
 #define SPU_SYNTH2_NATIVE_X86 1
 #include <immintrin.h>
 #include <xmmintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 
 /* RZ 0x6000 | FTZ 0x8000 | DAZ 0x0040 | all exceptions masked 0x1F80. */
 #define SPU_SYNTH2_MXCSR_FAST 0xFFC0u
 
-/* One quadword: r = fma(s, g, a) in round-toward-zero. Returns 0 when every lane is a finite, non-overflowing
- * result; otherwise the caller redoes the quadword with the exact helper. Exponent-0 lanes become +0. */
-static __attribute__((always_inline, target("avx2,fma"))) inline int spu_synth2_fma_quad_rz(__m128 sv, __m128 gv, __m128 av, __m128* out)
+/* Byte swap of each 32-bit word inside both 128-bit halves (the LS is big-endian; this is its own inverse). */
+#define SPU_SYNTH2_BSWAP256()                                                                                      \
+    _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,                                         \
+                     3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)
+
+/* AVX2 and FMA usable: CPUID bits, and the OS saves the YMM state (XCR0 bits 1 and 2). No __builtin_cpu_supports,
+ * so no __cpu_model reference (clang-cl UWP links without it). */
+static inline int spu_synth2_avx2_fma(void)
 {
-    const __m128 r = _mm_fmadd_ps(sv, gv, av);
-    const __m128i bits = _mm_castps_si128(r);
-    const __m128i absb = _mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF));
-    /* |r| > 0x7F7FFFFE: overflow (>= FLT_MAX), Inf or NaN. */
-    const __m128i bad = _mm_cmpgt_epi32(absb, _mm_set1_epi32(0x7F7FFFFE));
-    if (_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0) return 0;
-    /* Exponent 0 (zero or denormal result): +0. FTZ already flushed denormals; this clears the sign. */
-    const __m128i expz = _mm_cmpeq_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
-    *out = _mm_castsi128_ps(_mm_andnot_si128(expz, bits));
-    return 1;
+    static int have = -1;
+    if (have < 0) {
+        int ok = 0;
+#if defined(_MSC_VER)
+        int r0[4], r1[4], r7[4];
+        __cpuid(r0, 0);
+        if (r0[0] >= 7) {
+            __cpuid(r1, 1);
+            __cpuidex(r7, 7, 0);
+            const unsigned c1 = (unsigned)r1[2];
+            const int osxsave = (c1 >> 27) & 1, avx = (c1 >> 28) & 1, fma = (c1 >> 12) & 1;
+            const int avx2 = ((unsigned)r7[1] >> 5) & 1;
+            if (osxsave && avx && fma && avx2) {
+#if defined(__clang__)
+                unsigned lo, hi;
+                __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+                ok = ((lo & 6u) == 6u);
+#else
+                ok = ((_xgetbv(0) & 6ull) == 6ull);
+#endif
+            }
+        }
+#else
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (__get_cpuid_max(0, 0) >= 7u && __get_cpuid(1, &a, &b, &c, &d)) {
+            const int osxsave = (c >> 27) & 1, avx = (c >> 28) & 1, fma = (c >> 12) & 1;
+            unsigned a7 = 0, b7 = 0, c7 = 0, d7 = 0;
+            __cpuid_count(7, 0, a7, b7, c7, d7);
+            const int avx2 = (b7 >> 5) & 1;
+            if (osxsave && avx && fma && avx2) {
+                unsigned lo, hi;
+                __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+                ok = ((lo & 6u) == 6u);
+            }
+        }
+#endif
+        have = ok;
+    }
+    return have;
 }
 
+/* One pass, both buses in 8 lanes. Lanes 0..3 are the 0x1000 quad (gain gpr[9]), lanes 4..7 the 0xC00 quad
+ * (gain gpr[10]). Both quads are read before either is written: they never overlap (the bases differ by
+ * 0x400 mod the LS size), so this matches the lifted order. Returns 0 when any lane overflows, is NaN or Inf,
+ * and then the pass is redone with spu_fma_ref. */
 __attribute__((noinline, target("avx2,fma"))) static void spu_synth2_mix_native(spu_context* ctx, uint32_t a6,
-                                                                              uint32_t a7, uint32_t k)
+                                                                                uint32_t a7, uint32_t k)
 {
     const unsigned int saved = _mm_getcsr();
-    const __m128 g9 = _mm_loadu_ps(ctx->gpr[9]._f32);
-    const __m128 g10 = _mm_loadu_ps(ctx->gpr[10]._f32);
+    const __m256 g = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(ctx->gpr[9]._f32)),
+                                          _mm_loadu_ps(ctx->gpr[10]._f32), 1);
+    const __m256i bs = SPU_SYNTH2_BSWAP256();
+    uint8_t* const ls = ctx->ls;
     _mm_setcsr(SPU_SYNTH2_MXCSR_FAST);
     for (uint32_t p = 0; p < k; p++) {
         const uint32_t sbits = spu_ls_read32(ctx, a7);
         float sf;
         memcpy(&sf, &sbits, 4);
-        const __m128 sv = _mm_set1_ps(sf);
-        const u128 s128 = spu_splat_u32(sbits);
         const uint32_t pa = (a6 + 0x1000u) & SPU_SYNTH2_LS_QUAD_MASK;
-        const u128 qa = spu_ls_read128(ctx, pa);
-        __m128 ra = _mm_setzero_ps();
-        if (spu_synth2_fma_quad_rz(sv, g9, _mm_loadu_ps(qa._f32), &ra)) {
-            u128 o; _mm_storeu_ps(o._f32, ra);
-            spu_ls_write128(ctx, pa, o);
-        } else {
-            _mm_setcsr(saved);
-            spu_ls_write128(ctx, pa, spu_fma(s128, ctx->gpr[9], qa));
-            _mm_setcsr(SPU_SYNTH2_MXCSR_FAST);
-        }
         const uint32_t pb = (a6 + 0xC00u) & SPU_SYNTH2_LS_QUAD_MASK;
-        const u128 qb = spu_ls_read128(ctx, pb);
-        __m128 rb = _mm_setzero_ps();
-        if (spu_synth2_fma_quad_rz(sv, g10, _mm_loadu_ps(qb._f32), &rb)) {
-            u128 o; _mm_storeu_ps(o._f32, rb);
-            spu_ls_write128(ctx, pb, o);
+        const __m256i raw = _mm256_inserti128_si256(
+            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(ls + pa))),
+            _mm_loadu_si128((const __m128i*)(ls + pb)), 1);
+        const __m256 av = _mm256_castsi256_ps(_mm256_shuffle_epi8(raw, bs));
+        const __m256 rv = _mm256_fmadd_ps(_mm256_set1_ps(sf), g, av);
+        __m256i bits = _mm256_castps_si256(rv);
+        /* |r| > 0x7F7FFFFE: overflow (>= FLT_MAX), Inf or NaN in some lane. */
+        const __m256i absb = _mm256_and_si256(bits, _mm256_set1_epi32(0x7FFFFFFF));
+        const __m256i bad = _mm256_cmpgt_epi32(absb, _mm256_set1_epi32(0x7F7FFFFE));
+        if (_mm256_movemask_ps(_mm256_castsi256_ps(bad)) == 0) {
+            /* Exponent 0 (zero or denormal result): +0. */
+            const __m256i expz = _mm256_cmpeq_epi32(_mm256_and_si256(bits, _mm256_set1_epi32(0x7F800000)),
+                                                    _mm256_setzero_si256());
+            bits = _mm256_andnot_si256(expz, bits);
+            const __m256i out = _mm256_shuffle_epi8(bits, bs);
+            _mm_storeu_si128((__m128i*)(ls + pa), _mm256_castsi256_si128(out));
+            _mm_storeu_si128((__m128i*)(ls + pb), _mm256_extracti128_si256(out, 1));
         } else {
             _mm_setcsr(saved);
-            spu_ls_write128(ctx, pb, spu_fma(s128, ctx->gpr[10], qb));
+            spu_synth2_mix_exact_pass(ctx, pa, pb, sbits);   /* the LS is not yet written for this pass */
             _mm_setcsr(SPU_SYNTH2_MXCSR_FAST);
         }
         a6 += 16u;
         a7 += 4u;
     }
     _mm_setcsr(saved);
-}
-
-static inline int spu_synth2_avx2_fma(void)
-{
-    static int have = -1;
-    if (have < 0) have = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    return have;
 }
 #endif /* x86-64 native */
 
@@ -229,7 +272,7 @@ static inline void spu_synth2_mix_passes(spu_context* ctx)
     if (ctx->ls != ctx->ls_store) return;
     const uint32_t n = ctx->gpr[82]._u32[0] - ctx->gpr[8]._u32[0];
     if (n < 2u || n > 4096u) return;
-    if ((ctx->gpr[7]._u32[0] & 3u) != 0) return;
+    if ((ctx->gpr[7]._u32[0] & 3) != 0) return;
     for (int j = 0; j < 4; j++)
         if (ctx->gpr[11]._u32[j] != 0x00010203u) return;
 
