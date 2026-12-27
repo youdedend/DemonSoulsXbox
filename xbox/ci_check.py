@@ -1194,6 +1194,32 @@ else:
               "dedup, corrupt and truncated records rejected (" + (_pr_r.stdout.strip() or _pr_r.stderr.strip()[-300:]) + ")")
     _sh.rmtree(_pr_out, ignore_errors=True)
 print()
+print("== Round 44: fence-tracked retire queue (DES_GPU_PIPELINE) host gate ==")
+check(exists("ps3recomp/libs/video/rsx_retire_queue.h") and exists("ps3recomp/libs/video/tests/test_retire_queue.c"),
+      "rsx_retire_queue.h and its host test are present")
+check("#include \"rsx_retire_queue.h\"" in read(os.path.join(ROOT, "ps3recomp", "libs", "video", "rsx_d3d12_backend.c")),
+      "rsx_d3d12_backend.c includes the retire queue")
+check("#define HUD_VB_SLOTS 3" in read(os.path.join(ROOT, "ps3recomp", "libs", "video", "rsx_hud.c")),
+      "rsx_hud.c vertex buffer is triple-buffered (HUD_VB_SLOTS 3)")
+_rq_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _rq_cc is None:
+    print("  skip no host C compiler; test_retire_queue not run")
+else:
+    _rq_dir = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests")
+    _rq_out = _tf.mkdtemp(prefix="retire_queue_")
+    _rq_exe = os.path.join(_rq_out, "test_retire_queue")
+    _rq_b = subprocess.run([_rq_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        os.path.join(_rq_dir, "test_retire_queue.c"), "-o", _rq_exe, "-lm"], capture_output=True, text=True)
+    if _rq_b.returncode != 0:
+        check(False, "test_retire_queue did not compile: " + _rq_b.stderr.strip()[:500])
+    else:
+        _rq_r = subprocess.run([_rq_exe], capture_output=True, text=True, timeout=300)
+        check(_rq_r.returncode == 0, "test_retire_queue: FIFO release order, fence gating, pending entries held until "
+              "stamped, ring-full reporting, stable compaction (" + (_rq_r.stdout.strip()[-300:] or _rq_r.stderr.strip()[-300:]) + ")")
+    _sh.rmtree(_rq_out, ignore_errors=True)
+print()
 print("== VP vertex strides (4/8/16 slots) and VCACHE byte hash: host gates ==")
 _vtx_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 _vtx_inc = os.path.join(ROOT, "ps3recomp", "libs", "video")

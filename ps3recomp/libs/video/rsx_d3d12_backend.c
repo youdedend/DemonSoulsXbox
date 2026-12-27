@@ -26,6 +26,7 @@
 #include "rsx_render_pipe.h"
 #include "rsx_res_scale.h"
 #include "rsx_zpass_ring.h"   /* ZPASS occlusion bookkeeping (DES_OCCLUSION) */
+#include "rsx_retire_queue.h"   /* Round 44: fence-tracked deferred COM release */
 #include "rsx_vc_slab.h"      /* VCACHE slab decisions (Round 26) */
 #include "rsx_post.h"
 #include "rsx_samp_table.h"   /* Round 29B: batched 16-sampler tables (slot bookkeeping) */
@@ -2606,9 +2607,11 @@ static void move_to_next_frame(void)
      * same value when the index did not change, i.e. no Present this frame). */
     const u32 old = s_d3d.frame_index;
     const u64 mine = gpu_fence_signal();
+    /* Round 44: stamp the old buffer BEFORE reading the new one's value. With no Present this frame (old == new)
+     * the wait then covers this frame's own work, not the stale value of the previous frame. */
+    s_d3d.fence_values[old] = mine;
     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
     const u64 want = s_d3d.fence_values[s_d3d.frame_index];
-    s_d3d.fence_values[old] = mine;
     if (!fence_completed(&completed)) return;
     if (completed < want) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, want, s_d3d.fence_event);
@@ -2620,6 +2623,125 @@ static void move_to_next_frame(void)
                    (unsigned long long)want, (unsigned long long)completed, (unsigned long)rr);
         }
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * Round 44: GPU pipelining. DES_GPU_PIPELINE (default 1). With it on, render_frame_body() does not drain the whole GPU
+ * every frame. It waits only for the fences of what it reuses, and any COM object the GPU may still read is retired
+ * through the fence-tracked queue below instead of released at once. DES_GPU_PIPELINE=0 keeps the full drain (A/B).
+ * -----------------------------------------------------------------------*/
+static int gpu_pipeline_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("DES_GPU_PIPELINE"); v = e ? (atoi(e) != 0) : 1; }
+    return v;
+}
+
+/* Waits until the fence reaches `want`. Same pattern as move_to_next_frame(): no new Signal(), 2 s per try. */
+static void gpu_wait_fence(u64 want)
+{
+    u64 completed;
+    if (!want) return;
+    if (!fence_completed(&completed)) return;
+    if (completed >= want) return;
+    for (int tries = 0; tries < 3; tries++) {
+        s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, want, s_d3d.fence_event);
+        DWORD result = WaitForSingleObject(s_d3d.fence_event, 2000);
+        if (!fence_completed(&completed)) return;   /* device lost */
+        if (completed >= want) return;
+        if (result != WAIT_TIMEOUT) return;
+        HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
+        printf("[D3D12] gpu_wait_fence STUCK %ds: want %llu got %llu removed=0x%08lX\n",
+               2 * (tries + 1), (unsigned long long)want, (unsigned long long)completed, (unsigned long)rr);
+        fflush(stdout);
+        if (rr != 0) return;
+    }
+}
+
+/* Retired COM objects. Entries stay pending until the command list that may use them is stamped with the fence of
+ * its execute signal (retire_stamp); a pending entry is never released early. s_retire_lock guards the queue: the
+ * producer thread and the render thread both reach it. */
+static SRWLOCK s_retire_lock;
+static RsxRetireQueue s_retire_q;
+static u32 s_rf_retired_win;   /* entries released by drains in the current [RF-SPLIT] window */
+
+static void retire_release_cb(void* obj)
+{
+    ((IUnknown*)obj)->lpVtbl->Release((IUnknown*)obj);
+}
+
+/* Releases every retired object whose fence has completed. */
+static void retire_drain_completed(void)
+{
+    u64 completed;
+    if (!fence_completed(&completed)) return;
+    AcquireSRWLockExclusive(&s_retire_lock);
+    s_rf_retired_win += rsx_retire_drain(&s_retire_q, completed, retire_release_cb);
+    ReleaseSRWLockExclusive(&s_retire_lock);
+}
+
+/* Stamps the pending entries with the value of the signal that covers their command list. */
+static void retire_stamp(u64 fence)
+{
+    AcquireSRWLockExclusive(&s_retire_lock);
+    rsx_retire_stamp_pending(&s_retire_q, fence);
+    ReleaseSRWLockExclusive(&s_retire_lock);
+}
+
+/* Releases a COM object once the GPU can no longer use it. Pipeline off: released at once (the frame-start drain
+ * already made that safe). Pipeline on: queued pending, released after the frame's execute signal completes. */
+static void retire_com(void* com)
+{
+    if (!com) return;
+    if (!gpu_pipeline_on()) { retire_release_cb(com); return; }
+    AcquireSRWLockExclusive(&s_retire_lock);
+    int ok = rsx_retire_push(&s_retire_q, com, RSX_RETIRE_PENDING);
+    ReleaseSRWLockExclusive(&s_retire_lock);
+    if (ok) return;
+    /* Ring full: wait for everything submitted so far, then release what completed. Pending entries belong to
+     * the open command list and are never released here. If the ring is still full after that, keep this one
+     * reference alive (a leak, but never an early release) and log it. */
+    wait_for_gpu();
+    retire_drain_completed();
+    AcquireSRWLockExclusive(&s_retire_lock);
+    ok = rsx_retire_push(&s_retire_q, com, RSX_RETIRE_PENDING);
+    ReleaseSRWLockExclusive(&s_retire_lock);
+    if (!ok) {
+        static int s_logged;
+        if (PS3_LOG_FIRST(s_logged, 8))
+            printf("[RETIRE] ring full of open-frame objects: one COM reference kept alive (no unsafe release)\n");
+    }
+}
+
+/* Shutdown: release everything (the caller has idled the GPU, or the device is gone). */
+static void retire_drain_all_now(void)
+{
+    AcquireSRWLockExclusive(&s_retire_lock);
+    rsx_retire_drain_all(&s_retire_q, retire_release_cb);
+    ReleaseSRWLockExclusive(&s_retire_lock);
+}
+
+/* [RF-SPLIT]: per-stage ms/frame over one 5 s window (denominator: frames completed in the window). */
+static struct { double gpu, pre, exe, post, pres, total; u32 frames; double t_win; } s_rfsplit;
+
+static void rf_split_account(double gpu, double pre, double exe, double post, double pres, double total)
+{
+    s_rfsplit.gpu += gpu; s_rfsplit.pre += pre; s_rfsplit.exe += exe;
+    s_rfsplit.post += post; s_rfsplit.pres += pres; s_rfsplit.total += total;
+    s_rfsplit.frames++;
+    const double now = perf_now();
+    if (s_rfsplit.t_win == 0.0) s_rfsplit.t_win = now;
+    if (now - s_rfsplit.t_win < 5.0) return;
+    const double n = (double)s_rfsplit.frames;
+    fprintf(stderr, "[RF-SPLIT] 5s frames=%u gpu_wait=%.2f prepass=%.2f execute=%.2f post_hud_ovi=%.2f "
+            "present=%.2f total=%.2f ms/frame retired=%u\n",
+            (unsigned)s_rfsplit.frames, 1000.0 * s_rfsplit.gpu / n, 1000.0 * s_rfsplit.pre / n,
+            1000.0 * s_rfsplit.exe / n, 1000.0 * s_rfsplit.post / n, 1000.0 * s_rfsplit.pres / n,
+            1000.0 * s_rfsplit.total / n, (unsigned)s_rf_retired_win);
+    fflush(stderr);
+    memset(&s_rfsplit, 0, sizeof s_rfsplit);
+    s_rfsplit.t_win = now;
+    s_rf_retired_win = 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -5341,7 +5463,7 @@ store:   /* fail paths arrive with pso == NULL; the entry below still gets
         u32 oldest = s_d3d.vp_fp[0].last; int oi = 0;
         for (int i = 1; i < VP_FP_CACHE; i++)
             if (s_d3d.vp_fp[i].last < oldest) { oldest = s_d3d.vp_fp[i].last; oi = i; }
-        if (s_d3d.vp_fp[oi].pso) s_d3d.vp_fp[oi].pso->lpVtbl->Release(s_d3d.vp_fp[oi].pso);
+        if (s_d3d.vp_fp[oi].pso) retire_com(s_d3d.vp_fp[oi].pso);
         if (oi) memmove(&s_d3d.vp_fp[0], &s_d3d.vp_fp[1], sizeof(VPFPEntry) * oi);
         s_d3d.vp_fp_n = VP_FP_CACHE - 1;
     }
@@ -5901,8 +6023,8 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
      * crashes. */
     if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube
                    || t->rw != rw || t->rh != rh || t->rfmt != dxfmt)) {
-        t->res->lpVtbl->Release(t->res); t->res = NULL;
-        if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
+        retire_com(t->res); t->res = NULL;
+        if (t->up) { retire_com(t->up); t->up = NULL; }
     }
     if (!t->res) {
         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -5951,6 +6073,7 @@ static int vp_upload_tex_slot_body(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         up_base = (u64)fi * TEX_RING_PART + ring_at;
         s_d3d.tex_ring_used[fi] = ring_at + up_bytes;
     } else {
+        if (t->up && gpu_pipeline_on()) { retire_com(t->up); t->up = NULL; }   /* Round 44: never Map over an in-flight copy */
         if (!t->up) {
             D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC bd = {0};
@@ -7238,7 +7361,7 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
         s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
         s_srv_writes++;
         if (res) res->lpVtbl->AddRef(res);
-        if (c->valid && c->res) c->res->lpVtbl->Release(c->res);
+        if (c->valid && c->res) retire_com(c->res);
         c->res = res; c->fmt = fmt; c->mapping = mapping; c->cube = cube; c->valid = 1;
         return;
     }
@@ -7595,8 +7718,8 @@ static char s_post_ps_src[16384];         /* composed pixel shader text, reused 
 
 static void post_release_mid(void)
 {
-    if (s_d3d.post_mid) s_d3d.post_mid->lpVtbl->Release(s_d3d.post_mid);
-    if (s_d3d.post_mid_rtv) s_d3d.post_mid_rtv->lpVtbl->Release(s_d3d.post_mid_rtv);
+    if (s_d3d.post_mid) retire_com(s_d3d.post_mid);
+    if (s_d3d.post_mid_rtv) retire_com(s_d3d.post_mid_rtv);
     s_d3d.post_mid = NULL; s_d3d.post_mid_rtv = NULL;
 }
 
@@ -7605,7 +7728,7 @@ static void post_release(void)
     post_release_mid();
     for (int i = 0; i < 8; i++)
         if (s_d3d.post_pso[i]) { s_d3d.post_pso[i]->lpVtbl->Release(s_d3d.post_pso[i]); s_d3d.post_pso[i] = NULL; }
-    if (s_d3d.post_src) s_d3d.post_src->lpVtbl->Release(s_d3d.post_src);
+    if (s_d3d.post_src) retire_com(s_d3d.post_src);
     if (s_d3d.post_srv) s_d3d.post_srv->lpVtbl->Release(s_d3d.post_srv);
     if (s_d3d.post_rs)  s_d3d.post_rs->lpVtbl->Release(s_d3d.post_rs);
     s_d3d.post_src = NULL; s_d3d.post_srv = NULL; s_d3d.post_rs = NULL;
@@ -7749,7 +7872,7 @@ static int post_ensure(u32 w, u32 h, int two)
     if (!post_init()) return 0;
     if (s_d3d.post_src && (s_d3d.post_w != w || s_d3d.post_h != h)) {
         post_release_mid();
-        s_d3d.post_src->lpVtbl->Release(s_d3d.post_src);
+        retire_com(s_d3d.post_src);
         s_d3d.post_src = NULL;
     }
     if (!s_d3d.post_src) {
@@ -8212,7 +8335,8 @@ int rsx_d3d12_resync_swapchain(void)
 static struct {
     ID3D12Resource* buf;
     u64  size;
-    int  pending;
+    int  pending;        /* 0 free, 2 recorded in the open command list, 1 stamped with `fence` (store when complete) */
+    u64  fence;
     u32  off, dxgi, w, h, bpp, gpitch, fpitch;
 } s_floatrb[FLOATRB_MAX];
 
@@ -8230,7 +8354,7 @@ static void float_rb_store_done(void)
     extern u32 cellGcmResolveOffset(u32);
     static int s_logged;
     for (int i = 0; i < FLOATRB_MAX; i++) {
-        if (!s_floatrb[i].pending) continue;
+        if (s_floatrb[i].pending != 1 || completed < s_floatrb[i].fence) continue;   /* newer slots wait for the next flip */
         D3D12_RANGE rr = {0, (SIZE_T)s_floatrb[i].size};
         void* mp = NULL;
         if (FAILED(s_floatrb[i].buf->lpVtbl->Map(s_floatrb[i].buf, 0, &rr, &mp)) || !mp) {
@@ -8311,7 +8435,7 @@ static void float_rb_record_copies(void)
         const u64 need = (u64)fpitch * r->h;
         if (!s_floatrb[slot].buf || s_floatrb[slot].size < need) {
             if (s_floatrb[slot].buf) {
-                s_floatrb[slot].buf->lpVtbl->Release(s_floatrb[slot].buf);
+                retire_com(s_floatrb[slot].buf);
                 s_floatrb[slot].buf = NULL;
             }
             D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
@@ -8350,7 +8474,7 @@ static void float_rb_record_copies(void)
         s_floatrb[slot].bpp = bpp;
         s_floatrb[slot].gpitch = r->gpitch;
         s_floatrb[slot].fpitch = fpitch;
-        s_floatrb[slot].pending = 1;
+        s_floatrb[slot].pending = 2;   /* recorded now; stamped with the frame's execute fence */
         r->dirty = 0;
     }
 }
@@ -8607,9 +8731,19 @@ static int render_frame_body(void)
      * (gcm/cube: triangles mixing stale and new vertices -> missing/sliver
      * polygons). These workloads are a few draws/frame, so full serialisation
      * costs little. */
-    wait_for_gpu();
-    /* Float-RT readback store phase (NOTES fix 301): wait_for_gpu() above
-     * drained the GPU, so last flip's recorded copies are complete. */
+    double _rf_g0 = perf_on() ? perf_now() : 0.0;   /* [RF-SPLIT] gpu_wait starts */
+    if (gpu_pipeline_on()) {
+        /* Round 44: no full drain. cmd_allocators[fi] and tex_ring[fi] are idle once the fence of the frame that last
+         * used this buffer has completed; the bank's parity fence covers srv_heap bank s_frame_bank and vp_* bank. */
+        gpu_wait_fence(s_d3d.fence_values[fi]);
+        gpu_wait_fence(s_parity_fence[s_frame_bank % NBANK]);
+        retire_drain_completed();
+    } else {
+        wait_for_gpu();
+        retire_drain_all_now();   /* legacy A/B: everything is idle after the full drain */
+    }
+    double _rf_t1 = perf_on() ? perf_now() : 0.0;   /* [RF-SPLIT] gpu_wait ends */
+    /* Float-RT readback store phase (NOTES fix 301): the stamped copies whose fence completed are stored. */
     float_rb_store_done();
     rdoc_frame_begin(BK->draw_count);
 
@@ -8663,8 +8797,8 @@ static int render_frame_body(void)
         u32 w = s_cons_tex.w, h = s_cons_tex.h;
         u32 pitch = (w + 255) & ~255u;   /* D3D12 requires 256-byte row pitch */
 
-        if (s_d3d.tex_resource) { s_d3d.tex_resource->lpVtbl->Release(s_d3d.tex_resource); s_d3d.tex_resource = NULL; }
-        if (s_d3d.tex_upload)   { s_d3d.tex_upload->lpVtbl->Release(s_d3d.tex_upload);     s_d3d.tex_upload = NULL; }
+        if (s_d3d.tex_resource) { retire_com(s_d3d.tex_resource); s_d3d.tex_resource = NULL; }
+        if (s_d3d.tex_upload)   { retire_com(s_d3d.tex_upload);   s_d3d.tex_upload = NULL; }
 
         D3D12_HEAP_PROPERTIES hp_def = {0}; hp_def.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC td = {0};
@@ -9338,6 +9472,7 @@ prep_reuse_done:
     s_d3d.dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.dsv_heap, &dsv_handle);
 
     if (perf_on()) s_perf_pre += perf_now() - _pre0;
+    double _rf_t2 = perf_on() ? perf_now() : 0.0;   /* [RF-SPLIT] prepass ends */
     /* Set render target + depth */
     dl_reset();
     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_handle, FALSE, &dsv_handle);
@@ -10371,6 +10506,7 @@ skip_dump_consider: ;
           hrtv.ptr += (unsigned long long)fi * s_d3d.rtv_descriptor_size;
           rsx_hud_pass(s_d3d.device, s_d3d.cmd_list, hrtv, s_d3d.width, s_d3d.height);
       } }
+    double _rf_t3 = perf_on() ? perf_now() : 0.0;   /* [RF-SPLIT] execute ends, post/hud/ovi starts */
     /* Image overlay (ps3_overlay_image): drawn after the HUD, same target. Does nothing
      * until a picture has been posted. */
     if (s_d3d.rtv_heap && s_d3d.cmd_list && s_d3d.cmd_queue) {
@@ -10444,6 +10580,13 @@ skip_dump_consider: ;
      * on their own). */
     s_parity_fence[s_frame_bank % NBANK] = gpu_fence_signal();
     zp_frame_submitted(s_parity_fence[s_frame_bank % NBANK]);
+    /* Round 44: the command list just executed is covered by this signal. Stamp what it may use. */
+    {
+        const u64 pfv = s_parity_fence[s_frame_bank % NBANK];
+        for (int i = 0; i < FLOATRB_MAX; i++)
+            if (s_floatrb[i].pending == 2) { s_floatrb[i].fence = pfv; s_floatrb[i].pending = 1; }
+        retire_stamp(pfv);
+    }
     s_parity_fence_done = 1;
 
     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
@@ -10643,6 +10786,7 @@ skip_dump_consider: ;
 
     /* Present, on the vblank unless D3D12_VSYNC=0: that one is for measuring a
      * title past the display's rate. Skipped for an offscreen-only batch. */
+    double _rf_t4 = perf_on() ? perf_now() : 0.0;   /* [RF-SPLIT] submit done, present starts */
     if (BK->present_this_frame) {
         if (!d3d12_vsync_off())
             s_test_present_result = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
@@ -10655,6 +10799,7 @@ skip_dump_consider: ;
           cellGcm_des60_on_present(); }
     }
     rdoc_frame_end();
+    double _rf_t5 = perf_on() ? perf_now() : 0.0;   /* [RF-SPLIT] present ends */
 
     move_to_next_frame();
 
@@ -10696,6 +10841,11 @@ skip_dump_consider: ;
             s_tframes = 0;
             s_tt0 = tnow;
         }
+    }
+    if (perf_on()) {
+        const double _rf_end = perf_now();
+        rf_split_account(_rf_t1 - _rf_g0, _rf_t2 - _rf_t1, _rf_t3 - _rf_t2, _rf_t4 - _rf_t3,
+                         _rf_t5 - _rf_t4, _rf_end - _rf0);
     }
     return 1;   /* batch completed: the producer may retire the bank */
 }
@@ -10883,6 +11033,7 @@ static void rt_submit(int present, int mark)
 static int d3d12_init(void* ud, u32 width, u32 height)
 {
     (void)ud;
+    rsx_retire_init(&s_retire_q);   /* Round 44 */
     printf("[D3D12] Backend init(%ux%u)\n", width, height);
     /* No env reads here: DES_RES / DES_TEXPACK* come from des.ini, which loads after this (rsx_d3d12_on_game_launch). */
     return 0;
@@ -14224,6 +14375,7 @@ void rsx_d3d12_backend_shutdown(void)
     s_rt_seq = 0; s_rt_applied = 0; s_prod_bk = &s_banks[0]; s_rt_legacy_guard = 0;
     s_last_submitted_flip = 0;
     if (drain_before_release) wait_for_gpu();
+    retire_drain_all_now();   /* Round 44: the GPU is idle (or the device is gone): release every retired object */
 
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
@@ -14277,6 +14429,7 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);
 #endif
 
+    retire_drain_all_now();   /* objects retired during the teardown above */
     rsx_set_backend(NULL);
     s_d3d.initialized = 0;
 

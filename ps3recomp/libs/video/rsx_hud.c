@@ -29,6 +29,9 @@
 #include "rsx_menu.h"   /* L3+R3 overlay state (owned by cellPad.c) */
 
 #define HUD_MAX_VERTS 1536                 /* 6 verts/quad: glass slabs + glyphs */
+/* Round 44: triple-buffered vertex slots. A pass writes slot N while the GPU may still read slot N-1 or N-2;
+ * the slot is reused 3 passes later, after the frame that used it has retired (NBANK=3). */
+#define HUD_VB_SLOTS 3
 #define HUD_LINE_H    26.0f                /* baked glyph height + padding       */
 #define HUD_X0        36.0f                /* TV-friendly inset from corner      */
 #define HUD_Y0        28.0f
@@ -43,6 +46,7 @@ static struct {
     ID3D12Resource*              atlas;    /* DEFAULT, R8_UNORM glyph coverage */
     ID3D12Resource*              vb;       /* UPLOAD, persistently mapped     */
     void*                        vb_ptr;
+    UINT                         vb_slot;  /* advanced once per rsx_hud_pass() */
     UINT                         srv_inc;
 } hud;
 
@@ -306,7 +310,7 @@ static int hud_init(ID3D12Device* dev)
         hp.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC bd = {0};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = (UINT64)HUD_MAX_VERTS * 32;
+        bd.Width = (UINT64)HUD_MAX_VERTS * 32 * HUD_VB_SLOTS;
         bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
         bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -419,7 +423,9 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
     }
     if (!hud.vb_ptr) return;
 
-    hud_vert* v = (hud_vert*)hud.vb_ptr;
+    hud.vb_slot = (hud.vb_slot + 1) % HUD_VB_SLOTS;
+    const UINT vb_off = hud.vb_slot * HUD_MAX_VERTS * (UINT)sizeof(hud_vert);
+    hud_vert* v = (hud_vert*)((char*)hud.vb_ptr + vb_off);
     int n = 0;
     char l0[64], l1[64], l2[64], l3[64];
     if (g_rsx_hud.fps > 0.0)
@@ -547,7 +553,7 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
 
     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VERTEX_BUFFER_VIEW vbv = {0};
-    vbv.BufferLocation = hud.vb->lpVtbl->GetGPUVirtualAddress(hud.vb);
+    vbv.BufferLocation = hud.vb->lpVtbl->GetGPUVirtualAddress(hud.vb) + vb_off;
     vbv.SizeInBytes = (UINT)(n * sizeof(hud_vert));
     vbv.StrideInBytes = sizeof(hud_vert);
     cl->lpVtbl->IASetVertexBuffers(cl, 0, 1, &vbv);
