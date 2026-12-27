@@ -6,7 +6,7 @@ reads that tree and writes an optimised copy of it to another directory (project
 DS_LIFT_OPT builds from the copy), so the patches never see the rewritten text and
 patch_sync.py's in-place update of port/recompiled keeps working.
 
-Passes this tree runs by default: drain,cs,cr (DEFAULT_PASSES). Anything else is refused by main() with the
+Passes this tree runs by default: drain,mem,cs,cr,vscr,vbyte,nan (DEFAULT_PASSES). Anything else is refused by main() with the
 reason in REJECT_REASON; the upstream text transforms stay in the file for their own tests.
 
   drain  DRAIN_TRAMPOLINE after a call is one test of the thread-local trampoline pointer, with the
@@ -57,21 +57,17 @@ import glob
 import os
 import re
 import sys
+import functools
 from multiprocessing import Pool
 
 ALL_PASSES = ('drain', 'mem', 'so', 'cs', 'cr', 'noalias', 'vscr', 'vbyte', 'nan', 'tail')
 
 # What this tree may run. Everything else is refused by main() with the reason given here.
-DEFAULT_PASSES = ('drain', 'cs', 'cr')
+DEFAULT_PASSES = ('drain', 'mem', 'cs', 'cr', 'vscr', 'vbyte', 'nan')
 ALLOWED_PASSES = frozenset(DEFAULT_PASSES)
 REJECT_REASON = {
     'noalias': 'hangs clang-cl boot (never enabled)',
-    'mem': 'needs runtime table ppu_pgcls, which this tree lacks, and it replaces the whole ppu_mm block '
-           '(span, watch and SPU-reservation checks)',
     'so': 'XER.SO is set by overflow ops and mtxer in this tree (ppu_context.h, lifter), so dropping the term is unsound',
-    'vscr': 'not validated against this tree',
-    'vbyte': 'not validated against this tree',
-    'nan': 'not validated against this tree',
     'tail': 'needs PPU_TAIL and lift_opt_tail.h, not validated against this tree',
 }
 
@@ -103,14 +99,18 @@ static inline ppu_mm ppu_mm_take(void)
     m.vb = vm_base;
     return m;
 }
+/* Fast path only for naturally aligned accesses: an unaligned one takes the out-of-line accessor, which
+ * handles it byte by byte. The page class (bit 0 loads, bit 1 stores) covers everything else. */
 static inline int vm_mm_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
 {
-    (void)m; (void)n;
+    (void)m;
+    if (n > 1u && (ea & (n - 1u))) return 0;
     return !(ppu_pgcls[ea >> 12] & 1u);
 }
 static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
 {
-    (void)m; (void)n;
+    (void)m;
+    if (n > 1u && (ea & (n - 1u))) return 0;
     return !(ppu_pgcls[ea >> 12] & 2u);
 }
 static inline uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
@@ -179,6 +179,12 @@ static inline void vm_raw_st16_mm(const ppu_mm* m, uint64_t ea, const void* src)
 {
     uint64_t lo, hi;
     memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
+    if (__builtin_expect(ppu_pgcls[(uint32_t)ea >> 12] & 2u, 0)) {   /* watched or reserved page: out of line */
+        /* memory holds the bytes of src in order; vm_write64 takes the value whose big-endian bytes they are */
+        vm_write64(ea, __builtin_bswap64(lo));
+        vm_write64(ea + 8, __builtin_bswap64(hi));
+        return;
+    }
     uint64_t* p = (uint64_t*)(m->vb + (uint32_t)ea);
     __atomic_store_n(p, lo, __ATOMIC_RELAXED); __atomic_store_n(p + 1, hi, __ATOMIC_RELAXED);
 }
@@ -920,6 +926,41 @@ LO_VB void ppu_vadduhm_x(void* d, const void* a, const void* b) {
     const uint16x8_t x = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)a)));
     const uint16x8_t y = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)b)));
     vst1q_u8((uint8_t*)d, vrev16q_u8(vreinterpretq_u8_u16(vaddq_u16(x, y)))); }
+#elif (defined(__SSSE3__) || defined(__AVX2__)) && !defined(PPU_NO_SIMD_VBYTE)
+#include <tmmintrin.h>
+/* pshufb writes zero for a control byte with its top bit set; every control below is built so that the
+ * bytes the scalar loop writes as 0 (or from the other operand) have that bit set. */
+#define LO_VB static inline
+LO_VB __m128i lo_iota16(void) { return _mm_setr_epi8(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15); }
+LO_VB void ppu_vperm_x(void* d, const void* a, const void* b, const void* c) {
+    const __m128i ctl = _mm_and_si128(_mm_loadu_si128((const __m128i*)c), _mm_set1_epi8(0x1F));
+    const __m128i ca = _mm_or_si128(ctl, _mm_cmpgt_epi8(ctl, _mm_set1_epi8(15)));  /* sel >= 16: zero from a */
+    const __m128i cb = _mm_sub_epi8(ctl, _mm_set1_epi8(16));                       /* sel < 16: negative, zero from b */
+    const __m128i r = _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)a), ca),
+                                   _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b), cb));
+    _mm_storeu_si128((__m128i*)d, r); }
+LO_VB void ppu_lvlx_x(void* d, uint64_t ea) {
+    const __m128i v = _mm_loadu_si128((const __m128i*)(vm_base + (uint32_t)(ea & ~0xFULL)));
+    __m128i ctl = _mm_add_epi8(lo_iota16(), _mm_set1_epi8((char)(ea & 0xF)));      /* sh + i, 0..30 */
+    ctl = _mm_or_si128(ctl, _mm_cmpgt_epi8(ctl, _mm_set1_epi8(15)));               /* sh + i >= 16: zero */
+    _mm_storeu_si128((__m128i*)d, _mm_shuffle_epi8(v, ctl)); }
+LO_VB void ppu_lvrx_x(void* d, uint64_t ea) {
+    if (!(ea & 0xF)) { _mm_storeu_si128((__m128i*)d, _mm_setzero_si128()); return; }   /* loads nothing, as the loop */
+    const __m128i v = _mm_loadu_si128((const __m128i*)(vm_base + (uint32_t)(ea & ~0xFULL)));
+    /* i + sh - 16: negative (top bit set, zero) for i < 16 - sh, else the source byte */
+    const __m128i ctl = _mm_add_epi8(lo_iota16(), _mm_set1_epi8((char)((int)(ea & 0xF) - 16)));
+    _mm_storeu_si128((__m128i*)d, _mm_shuffle_epi8(v, ctl)); }
+LO_VB void ppu_lvsl_x(void* d, uint8_t b) { _mm_storeu_si128((__m128i*)d, _mm_add_epi8(lo_iota16(), _mm_set1_epi8((char)b))); }
+LO_VB void ppu_vadduwm_x(void* d, const void* a, const void* b) {
+    const __m128i rev = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);   /* big-endian words */
+    const __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)a), rev);
+    const __m128i y = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b), rev);
+    _mm_storeu_si128((__m128i*)d, _mm_shuffle_epi8(_mm_add_epi32(x, y), rev)); }
+LO_VB void ppu_vadduhm_x(void* d, const void* a, const void* b) {
+    const __m128i rev = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);   /* big-endian halfwords */
+    const __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)a), rev);
+    const __m128i y = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b), rev);
+    _mm_storeu_si128((__m128i*)d, _mm_shuffle_epi8(_mm_add_epi16(x, y), rev)); }
 #else
 #define LO_VB static inline
 LO_VB void ppu_vperm_x(void* d_, const void* a_, const void* b_, const void* c_) {
@@ -1134,6 +1175,15 @@ def do_file(args):
             left, drain_sites, removed)
 
 
+def _guarded_call(fn, arg):
+    """Run one pool job. A SystemExit (or any BaseException) raised in a pool worker kills the worker silently and
+    leaves Pool.imap waiting for ever; re-raising it as an ordinary error makes the run fail instead of hang."""
+    try:
+        return fn(arg)
+    except BaseException as e:
+        raise RuntimeError('lift_opt worker: %s' % (e,)) from None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('src')
@@ -1153,6 +1203,13 @@ def main():
     files = sorted(glob.glob(os.path.join(a.src, '*')))
     files = [f for f in files if os.path.isfile(f)]
     exposed = frozenset()
+    if 'mem' in passes:
+        # mem rewrites the ppu_mm block of ppu_recomp.h. Without one (the CI stub, or an older lifter) there is
+        # nothing to rewrite: the header's own accessors stay, and no chunk may use the mem-only macros.
+        hdr = [f for f in files if os.path.basename(f) == 'ppu_recomp.h']
+        if not any(MEM_START in read_lifted(f) for f in hdr):
+            passes.discard('mem')
+            print('lift_opt: mem pass off, ppu_recomp.h has no ppu_mm block to replace')
     if 'vscr' in passes:
         w = [f for f in files if is_chunk(os.path.basename(f)) and vscr_written(read_lifted(f))]
         if w:
@@ -1166,7 +1223,7 @@ def main():
     try:
         if 'cr' in passes:
             ex = set()
-            for r in imap(exposed_of, [f for f in files if is_chunk(os.path.basename(f))]):
+            for r in imap(functools.partial(_guarded_call, exposed_of), [f for f in files if is_chunk(os.path.basename(f))]):
                 ex |= r
             exposed = frozenset(ex)
             # names are guest identifiers: not printed (CI logs); the count is enough
@@ -1175,7 +1232,7 @@ def main():
         left = {}
         drain_sites = 0
         removed = 0
-        for n, c, k, d, r in imap(do_file, [(f, a.dst, passes, exposed) for f in files]):
+        for n, c, k, d, r in imap(functools.partial(_guarded_call, do_file), [(f, a.dst, passes, exposed) for f in files]):
             changed += bool(c)
             drain_sites += d
             removed += r

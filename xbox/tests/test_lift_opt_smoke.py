@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Smoke test for tools/lift_opt.py as this tree runs it (drain,cs,cr).
+"""Smoke test for tools/lift_opt.py as this tree runs it (drain,mem,cs,cr,vscr,vbyte,nan).
 
 Input is the lifter's real SOURCE_PREAMBLE and HEADER_PREAMBLE (ps3recomp/tools/ppu_lifter.py) plus two functions in its
 output format: a compare feeding a branch with a DRAIN_TRAMPOLINE call, and a _cs_ register-save frame. Checks:
-  * the default pass set excludes noalias (hangs clang-cl boot), and so/mem are refused on the command line
+  * the default pass set excludes noalias (hangs clang-cl boot), and noalias/so are refused on the command line
   * the transforms land (drain rewrite, cr fusion, cs save removal) and the summary line is printed
   * the output is byte-identical across runs and across -j values (sccache needs that)
   * the output compiles with -fsyntax-only (clang++ or g++; the chunks are C++ because of extern "C")
@@ -98,12 +98,12 @@ class LiftOptSmokeTest(unittest.TestCase):
     # --- defaults and refusals -------------------------------------------------------------------------------
 
     def test_default_passes_are_drain_cs_cr_and_never_noalias(self):
-        self.assertEqual(tuple(self.lo.DEFAULT_PASSES), ('drain', 'cs', 'cr'))
+        self.assertEqual(tuple(self.lo.DEFAULT_PASSES), ('drain', 'mem', 'cs', 'cr', 'vscr', 'vbyte', 'nan'))
         self.assertNotIn('noalias', self.lo.DEFAULT_PASSES)
         self.assertNotIn('noalias', self.lo.ALLOWED_PASSES)
 
-    def test_noalias_so_and_mem_are_refused(self):
-        for p in ('noalias', 'so', 'mem'):
+    def test_noalias_and_so_are_refused(self):
+        for p in ('noalias', 'so'):
             with self.subTest(pass_=p):
                 r = self.run_lift(os.path.join(self.td, 'dst_' + p), ['--passes', p])
                 self.assertNotEqual(r.returncode, 0)
@@ -120,7 +120,7 @@ class LiftOptSmokeTest(unittest.TestCase):
                       r'cs/cr: (\d+) lines removed', r.stdout)
         self.assertIsNotNone(m, r.stdout)
         self.assertEqual(m.group(1), '3')
-        self.assertEqual(m.group(3), 'cr,cs,drain')
+        self.assertEqual(m.group(3), 'cr,cs,drain,mem,nan,vbyte,vscr')
         self.assertEqual(m.group(4), '1')
         self.assertGreater(int(m.group(5)), 0)
         with open(os.path.join(dst, 'ppu_recomp_000.cpp')) as f:

@@ -36,6 +36,13 @@
 #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
 #include "ppu_recomp.h"
 #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
+#include "ppu_pgcls.h"            /* the page-class table: classifier shared with the host test */
+
+/* ppu_pgcls: the page-class table lifted code reads (lift_opt.py mem pass). Filled with 3 (every
+ * access out of line) before the VM exists; ppu_pgcls_rebuild() classifies it once the VM is
+ * allocated and whenever an input of the classifier changes. */
+extern "C" uint8_t ppu_pgcls[PPU_PGCLS_PAGES];
+extern "C" void ppu_pgcls_rebuild(void);
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 #include "ps3emu/boot_log.h"
@@ -1460,7 +1467,7 @@ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
     if (!en) return 0;                                    /* let it land */
     { static int sweep = -1;
       if (sweep < 0) { const char* e = getenv("PS3_NULL_SWEEP"); sweep = e ? 1 : 0; }
-      if (sweep) { g_null_sweep_hi = 1; g_null_sweep_last = a;
+      if (sweep) { if (!g_null_sweep_hi) { g_null_sweep_hi = 1; ppu_pgcls_rebuild(); } g_null_sweep_last = a;
                    g_null_sweep_tid = g_active_ctx
                                     ? (unsigned)g_active_ctx->thread_id : 0u; } }
     { static long n = 0;
@@ -1522,6 +1529,7 @@ static int vm_null_sweep(uint32_t a)
         return 1;                       /* still the same sweep: drop */
     }
     g_null_sweep_hi = 0;                /* pattern broken: it is over */
+    ppu_pgcls_rebuild();
     { static int said = 0;
       if (!said) { said = 1;
           fprintf(stderr, "[null-write] sweep contained, ended at 0x%08X\n",
@@ -1735,6 +1743,44 @@ static struct VmInlineInit {
         vm_inline_st_ok = !sd;
     }
 } s_vm_inline_init;
+
+extern "C" uint32_t g_barrier_sync_watch;   /* defined below, with the write-watch */
+
+extern "C" {
+uint8_t ppu_pgcls[PPU_PGCLS_PAGES];
+}
+/* Static fill, before any constructor can touch guest memory: every access out of line until the VM is classified. */
+static struct PpuPgclsInit {
+    PpuPgclsInit() { memset(ppu_pgcls, (int)PPU_PGCLS_ALL, sizeof ppu_pgcls); }
+} s_ppu_pgcls_init;
+
+/* Reclassify every page from the current inputs. Each byte is stored atomically, and the reservation
+ * bits are read again after the store: a reservation that lands during the rebuild either shows up in
+ * that read or its own ppu_pgcls_mark_line runs after the store, so no reserved page stays open. */
+extern "C" void ppu_pgcls_rebuild(void)
+{
+    ppu_pgcls_in in;
+    in.vm_size = ppu_vm_size;
+    in.hle_base = ppu_hle_inject_base;
+    in.ld_inline_ok = vm_inline_ok != 0;
+    in.st_inline_ok = vm_inline_st_ok != 0;
+    in.barrier_watch = g_barrier_sync_watch;
+    in.null_sweep = g_null_sweep_hi;
+    in.coh_bits = g_spu_coh_bits;
+    for (uint32_t page = 0; page < PPU_PGCLS_PAGES; ++page) {
+        const uint8_t v = ppu_pgcls_value(&in, page);
+        __atomic_store_n(&ppu_pgcls[page], v, __ATOMIC_SEQ_CST);
+        if (!(v & PPU_PGCLS_ST) && ppu_pgcls_page_reserved(g_spu_coh_bits, page))
+            __atomic_fetch_or(&ppu_pgcls[page], (uint8_t)PPU_PGCLS_ST, __ATOMIC_SEQ_CST);
+    }
+}
+
+/* Called by spu_coherency.c when a line of this page is first reserved by an SPU. Only ever adds
+ * the store bit, so it is safe from any SPU thread at any time. */
+extern "C" void ppu_pgcls_mark_line(uint32_t ea)
+{
+    __atomic_fetch_or(&ppu_pgcls[ea >> 12], (uint8_t)PPU_PGCLS_ST, __ATOMIC_SEQ_CST);
+}
 
 uint8_t  vm_read8 (uint64_t a) { if (vm_oob((uint32_t)a,1)) return 0; vm_hotmap((uint32_t)a,1);
     if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 1, __builtin_return_address(0));

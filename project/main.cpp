@@ -344,6 +344,7 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 }
 #endif
 
+extern "C" void ppu_pgcls_rebuild(void);   /* ppu_loader.cpp */
 static bool alloc_guest_vm(void)
 {
 #if defined(_WIN32) && !defined(PS3RECOMP_UWP)
@@ -402,6 +403,7 @@ static bool alloc_guest_vm(void)
     vm_base = (p == MAP_FAILED) ? nullptr : (uint8_t*)p;
     ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */
 #endif
+    if (vm_base) ppu_pgcls_rebuild();   /* classify the page table now that the VM is laid out */
     return vm_base != nullptr;
 }
 

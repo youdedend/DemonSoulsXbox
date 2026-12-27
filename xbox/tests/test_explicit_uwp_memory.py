@@ -56,6 +56,8 @@ constexpr unsigned MEM_RESERVE=1,MEM_COMMIT=2,MEM_RELEASE=4,PAGE_NOACCESS=1,PAGE
 static uint8_t* vm_base=nullptr;
 static uint32_t ppu_vm_size=0;
 extern "C" { uint32_t ppu_hle_inject_base=0x20000000; }
+static int pgclsRebuilds=0;   /* ppu_loader.cpp classifies the page table: counted here */
+extern "C" void ppu_pgcls_rebuild(void){ pgclsRebuilds++; }
 #define VM_READY (vm_base!=nullptr)
 #define VM_SIZE 0x100010000ull
 #define VM_ALIGN_UP(v,a) (((v)+(a)-1)&~((a)-1))
@@ -116,7 +118,7 @@ static void inaccessible(uint64_t ea) {
 }
 int main() {
     failReserve=1;assert(!alloc_guest_vm() && !vm_base && reservations.empty());reset();
-    assert(alloc_guest_vm());check_windows();
+    assert(alloc_guest_vm());check_windows();assert(pgclsRebuilds==1);
     const int chunks=commitCalls;assert(chunks==14);
     inaccessible(0x40000000u);inaccessible(0x100000000ull);
     // Allocation beyond the initial stack window must still commit explicitly.

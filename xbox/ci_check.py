@@ -1107,6 +1107,36 @@ else:
         os.remove(_vp_exe)
     except OSError:
         pass
+# ppu_pgcls + VBYTE host test (ASan+UBSan, x86_64 SSSE3): the lift_opt mem model and vbyte helpers
+# compiled from tools/lift_opt.py, against an independent scalar reference, plus the page classifier.
+import platform as _pf
+import shutil as _sh
+import subprocess as _sp
+import tempfile as _tf
+_pg_cxx = _sh.which("c++") or _sh.which("g++") or _sh.which("clang++")
+if _pg_cxx is None or _pf.machine() not in ("x86_64", "AMD64"):
+    print("  skip no host C++ compiler or not x86_64; ppu_pgcls test not run")
+else:
+    _pg_dir = os.path.join(ROOT, "ps3recomp", "tests", "ppu_pgcls")
+    _pg_out = _tf.mkdtemp(prefix="ppu_pgcls_")
+    _pg_exe = os.path.join(_pg_out, "test_ppu_pgcls")
+    _pg_gen = _sp.run([sys.executable, os.path.join(_pg_dir, "gen_inc.py"), os.path.join(_pg_out, "inc")],
+                      capture_output=True, text=True)
+    if _pg_gen.returncode != 0:
+        check(False, "ppu_pgcls: gen_inc.py failed: " + _pg_gen.stderr.strip()[:500])
+    else:
+        _pg_b = _sp.run([_pg_cxx, "-std=gnu++17", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-msse4.1",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+            "-I" + os.path.join(_pg_out, "inc"), "-I" + os.path.join(ROOT, "ps3recomp", "runtime", "ppu"),
+            os.path.join(_pg_dir, "test_ppu_pgcls.cpp"), "-o", _pg_exe, "-lm"], capture_output=True, text=True)
+        if _pg_b.returncode != 0:
+            check(False, "ppu_pgcls test did not compile: " + _pg_b.stderr.strip()[:500])
+        else:
+            _pg_r = _sp.run([_pg_exe], capture_output=True, text=True, timeout=300)
+            check(_pg_r.returncode == 0, "ppu_pgcls: page classifier boundaries, lifted memory model fast path "
+                  "iff aligned and allowed, raw quadword guard, SSSE3 VBYTE helpers bit-identical to the scalar loops "
+                  "(" + (_pg_r.stdout.strip() or _pg_r.stderr.strip()[-300:]) + ")")
+    _sh.rmtree(_pg_out, ignore_errors=True)
 print()
 print("== VP vertex strides (4/8/16 slots) and VCACHE byte hash: host gates ==")
 _vtx_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")

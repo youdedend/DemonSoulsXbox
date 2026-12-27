@@ -4620,3 +4620,10 @@ Next: find what the 99th-open stall waits on (likely the dir=0 SPURS queue the g
 QueuePopBody, or another SPU workload), using the RPCS3 log as the reference.
 Unresolved NIDs still seen: cellAudioSetPortLevel, cellSpursLFQueueDetachLv2EventQueue,
 cellSpursTaskAttributeSetExitCodeContainer, sceNpBasicGetMatchingInvitationEntryCount.
+
+### Round 40 (ppu_pgcls, lift_opt mem/vscr/vbyte/nan, SPU_DISPQ_WAIT=2)
+- `SPU_DISPQ_WAIT` default is 2 (adaptive) on Xbox. The reader's thresholds are unchanged: above 85% idle it sleeps, below 70% it never sleeps.
+- lift_opt DEFAULT_PASSES is now drain,mem,cs,cr,vscr,vbyte,nan (also `prepare_recomp.py --passes`). noalias, so and tail stay refused.
+- `ppu_pgcls` (one byte per 4 KB page) is classified by `runtime/ppu/ppu_pgcls.h` (pure function, shared with the host test). It starts at 3 (every access out of line) and is rebuilt once the VM is allocated (`project/main.cpp`), when the NULL-sweep flag goes 0->1 or back, and when SPU_ATOM_EA arms the barrier watch. A reservation ORs bit 2 into its page (`ppu_pgcls_mark_line`, called from spu_coherency.c). The SPU-side calls are weak, so host tests that link those files without the loader still build; the table then stays conservative.
+- Known gap: hosts that never call the rebuild (`host_posix.c`, `wave/`, templates) keep the all-slow table, which is correct but slow. Anything that changes `ppu_vm_size` after `alloc_guest_vm` must call `ppu_pgcls_rebuild()`.
+- SSSE3 VBYTE helpers (`__SSSE3__`/`__AVX2__`, `PPU_NO_SIMD_VBYTE` to opt out) are checked bit-identical against the scalar loops by `ps3recomp/tests/ppu_pgcls/` (ASan+UBSan, run from `ci_check.py`).

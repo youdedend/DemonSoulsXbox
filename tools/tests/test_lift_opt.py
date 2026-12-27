@@ -1311,9 +1311,13 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn('ppu_drain_slow', got)
             self.assertNotIn('cr_val', got)
             self.assertEqual(len([l for l in got.split('\n') if L.CS_SAVE_RE.match(l)]), 0)
-            # this tree's default is drain,cs,cr: the mem pass (ppu_mm rewrite) is not run, so the header is copied as is
+            # this tree's default includes mem: the ppu_mm block is replaced by the page-class memory model
             with open(os.path.join(dst, 'ppu_recomp.h')) as f:
-                self.assertIn('typedef struct ppu_mm { old };', f.read())
+                hdr = f.read()
+            self.assertNotIn('typedef struct ppu_mm { old };', hdr)
+            self.assertIn('ppu_pgcls', hdr)
+            self.assertTrue(hdr.startswith('x\n'))
+            self.assertTrue(hdr.endswith(L.MEM_END + '\ny\n'))
             with open(os.path.join(dst, 'ppu_recomp_table.cpp')) as f:
                 self.assertEqual(f.read(), 'table\n')
             self.assertTrue(os.path.exists(os.path.join(dst, 'ppu_opt_rt.cpp')))
