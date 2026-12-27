@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "rsx_vc_policy.h"
+#include "rsx_vp_const_range.h"
 #include "rsx_gcm_acts.h"
 
 static int g_checks = 0, g_fail = 0;
@@ -42,11 +43,11 @@ static uint64_t rng(void)
 /* Two signatures that land in the same ring slot, with `b` different from `a`. */
 static uint64_t same_slot_partner(uint64_t a)
 {
-    const uint32_t ia = (uint32_t)((a * 0x9e3779b97f4a7c15ull) >> 53);
+    const uint32_t ia = rsx_vc_sight_index(a);
     for (;;) {
         const uint64_t b = rsx_vc_sight_sig(rng(), rng(), (uint32_t)(rng() & 3), (uint32_t)rng(),
                                             (uint32_t)(rng() & 0xFFFF), (uint32_t)rng(), (uint32_t)rng());
-        if (b != a && (uint32_t)((b * 0x9e3779b97f4a7c15ull) >> 53) == ia) return b;
+        if (b != a && rsx_vc_sight_index(b) == ia) return b;
     }
 }
 
@@ -73,6 +74,26 @@ static void test_eviction_by_same_slot(void)
     CHECK(rsx_vc_sight_admit(r, b) == 0);   /* b evicts a's record */
     CHECK(rsx_vc_sight_admit(r, a) == 0);   /* a is a first sighting again */
     CHECK(rsx_vc_sight_admit(r, a) == 1);
+    free(r);
+}
+
+/* Round 39: a 4,000-key frame (the Nexus draw count) keeps its sightings in a 16384-slot ring. Each key
+ * is sighted once, then again the next frame. Count the second-frame admissions: the ring must keep most
+ * of them (2048 slots kept ~14%: the thrash that cost 12 ms/frame). */
+static void test_frame_of_4000_keys_survives_ring(void)
+{
+    enum { NKEYS = 4000 };
+    rsx_vc_sight_ring* r = calloc(1, sizeof *r);
+    uint64_t* keys = calloc(NKEYS, sizeof *keys);
+    CHECK(r != NULL && keys != NULL);
+    if (!r || !keys) { free(r); free(keys); return; }
+    for (uint32_t i = 0; i < NKEYS; i++)
+        keys[i] = rsx_vc_sight_sig(0x100000u + i * 0x40u, i, 1, i * 3u, 120u, 0, 119u);
+    for (uint32_t i = 0; i < NKEYS; i++) CHECK(rsx_vc_sight_admit(r, keys[i]) == 0);   /* frame 1: all first */
+    int admitted = 0;
+    for (uint32_t i = 0; i < NKEYS; i++) admitted += rsx_vc_sight_admit(r, keys[i]);   /* frame 2 */
+    CHECK(admitted >= 3000);     /* measured 3143 at 16384 slots; the 2048-slot ring gives 566 */
+    free(keys);
     free(r);
 }
 
@@ -167,11 +188,35 @@ static void test_acts_table_exhaustive(void)
     CHECK(rsx_gcm_acts_lookup(0xFFFFFFFCu) == -1);
 }
 
+
+/* Round 39 (Task 2): the constant slots a program reads, from its HLSL. The cbuffer declaration is not a read. */
+static void test_vp_const_slots(void)
+{
+    static const char decl_only[] =
+        "cbuffer VPConst : register(b0) {\n    float4 vp_c[512];\n    float4 vp_posscale;\n}\n"
+        "float4 _p = float4(dot(vp_c[0], input.a0), 0, 0, 0);\n";
+    CHECK(rsx_vp_const_slots_needed(decl_only) == 4);          /* reads c0 only: floor of 4 */
+    static const char rd_high[] = "float4 r = vp_c[300] + vp_c[17];\n float4 q = vp_c[260];";
+    CHECK(rsx_vp_const_slots_needed(rd_high) == 301);          /* highest literal 300 */
+    static const char rd_last[] = "x = vp_c[511];";
+    CHECK(rsx_vp_const_slots_needed(rd_last) == 512);
+    static const char rd_rel[] = "x = vp_c[(12u + a0.x) & 511u] + vp_c[2];";
+    CHECK(rsx_vp_const_slots_needed(rd_rel) == 512);           /* relative: the whole bank */
+    static const char rd_idx[] = "x = vp_c[5]; y = vp_c[ 9 ];";
+    CHECK(rsx_vp_const_slots_needed(rd_idx) == 512);           /* space after the bracket: not classified, copy all */
+    CHECK(rsx_vp_const_slots_needed("") == 4);
+    CHECK(rsx_vp_const_slots_needed(NULL) == 512);
+    static const char rd_dup[] = "vp_c[3] vp_c[3] vp_c[7] vp_c[7]";
+    CHECK(rsx_vp_const_slots_needed(rd_dup) == 8);
+}
+
 int main(void)
 {
     test_admit_second_sighting();
     test_eviction_by_same_slot();
     test_one_shot_flood_admits_nothing();
+    test_frame_of_4000_keys_survives_ring();
+    test_vp_const_slots();
     test_immediate_repeat_admitted();
     test_epoch_rules();
     test_epoch_skip_and_invalidation();

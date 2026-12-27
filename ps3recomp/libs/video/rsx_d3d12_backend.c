@@ -32,6 +32,13 @@
 #include "rsx_vtx_stride.h"    /* Round 30: compact VP vertex strides */
 #include "rsx_vc_hash.h"
 #include "rsx_vc_policy.h"   /* Round 38: VCACHE_ADMIT2 sighting ring, VC_SKIPHASH epoch */
+#include "rsx_vp_const_range.h"   /* Round 39: VP constant slots a program reads (VP_CONST_RUNS) */
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define RSX_PF_T0(p) _mm_prefetch((const char*)(p), _MM_HINT_T0)   /* Round 39: lookahead prefetch */
+#else
+#define RSX_PF_T0(p) ((void)0)
+#endif
 #include "rsx_raw_strip.h"   /* Round 32: raw-byte strip key, span contiguity */      /* Round 30: VCACHE byte hash */        /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR: shaders, parsers, plan */
 #include "rsx_sampler_policy.h"
 #include "rsx_dds.h"
@@ -476,6 +483,7 @@ typedef struct {
     u32 hash;               /* FNV-1a of the ucode */
     ID3DBlob* vs;
     int uses_c03;
+    int const_n;            /* Round 39 VP_CONST_RUNS: constant slots the VS reads (0 = unknown, copy all) */
 } VPVSEntry;
 #define VP_VS_CACHE 256   /* was 128: an eviction memmoves every index, see [HUDDIAG] vs_evict */ /* wave uses 5+ distinct VPs; at 4 the cache
                          * thrashed every frame and eviction shifted slots
@@ -790,11 +798,12 @@ static u32 s_vc_inval_seen = 0;
 extern volatile u32 g_rsx_vtx_invalidate_seq;
 static rsx_vc_sight_ring* s_vc_sight;   /* VCACHE_ADMIT2 ring, calloc'd on the first new-key store */
 static u64 s_dvc_rej_sight = 0;         /* first sightings rejected by VCACHE_ADMIT2 (window) */
-/* DES_VCACHE_ADMIT2 (default 1; =0 stores every miss, as before). DES_VCACHE_SKIPHASH likewise. */
+/* DES_VCACHE_ADMIT2 (Round 39: default OFF; opt-in =1 stores a new key only on its second sighting).
+ * DES_VCACHE_SKIPHASH (default 1; =0 hashes every hit). */
 static int vc_admit2_on(void)
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("DES_VCACHE_ADMIT2"); v = !(e && e[0] == '0'); }
+    if (v < 0) { const char* e = getenv("DES_VCACHE_ADMIT2"); v = (e && e[0] == '1'); }
     return v;
 }
 static int vc_skiphash_on(void)
@@ -1206,12 +1215,21 @@ static double s_gpx_l_lsleep = 0.0, s_gpx_l_lpump = 0.0;
 static int s_gp_in_rf = 0;
 static u32 g_gp_frames = 0;
 static double s_perf_gpu = 0.0, s_perf_pre = 0.0, s_perf_srv = 0.0, s_perf_pso = 0.0;
-/* Round 35: [FIFO-TIME] window state. Ticks are TSC; the rate is taken per window in the print. draw_rec is the draw
- * call time minus its vertex-expand (s_ft_draw_vtx_s, QPC seconds, g_gp_vtx delta) and minus tex_bind (the per-draw
- * texture capture, s_ft_tex_tsc): the four buckets are disjoint. */
+/* Round 35: [FIFO-TIME] window state. Ticks are TSC; the rate is taken per window in the print.
+ * Round 39: fifo_walk (cellGcm_gpx_read) is the walk MINUS every nested_add: vertex expand (gp_vtx_add),
+ * fence waits (g_gp_fence) and flip waits. The draw shell and tex_bind must therefore drop the same nested
+ * time, not only the vertex-expand delta, or a fence inside a draw is removed twice and other_walk goes
+ * negative. s_ft_draw_nest / s_ft_tex_nest hold that nested time (seconds) measured over each window:
+ *   draw_rec = draw_wall - tex_wall - (draw_nest - tex_nest),  tex_bind = tex_wall - tex_nest. */
 extern uint64_t cellGcm_fifo_vp_tsc_take(void);
 static uint64_t s_ft_draw_tsc = 0, s_ft_tex_tsc = 0, s_ft_tsc0 = 0;
-static double   s_ft_draw_vtx_s = 0.0, s_ft_q0 = 0.0;
+static double   s_ft_draw_nest = 0.0, s_ft_tex_nest = 0.0, s_ft_q0 = 0.0;
+static double ft_nested_now(void)
+{
+    double n = 0.0, f = 0.0, w = 0.0;
+    cellGcm_gpx_read(&n, &f, &w);
+    return n;
+}
 /* [FIFO-SPLIT] window: ms accumulated in vp_record_cb (all of it, and its FP-constant part). */
 static double s_fs_vpcb = 0.0, s_fs_fpcb = 0.0;
 static int s_perf_pso_calls = 0, s_perf_pso_miss = 0, s_perf_pso_hashbytes = 0;
@@ -3467,6 +3485,7 @@ static int vp_get_vs_uncached(const rsx_state* st)
     s_d3d.vp_vs[slot].uses_c03 =
         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
          strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;
+    s_d3d.vp_vs[slot].const_n = rsx_vp_const_slots_needed(hlsl);   /* Round 39 VP_CONST_RUNS */
     { static int _n=0; if (PS3_LOG_FIRST(_n, 6)) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
     /* Build the base VP pipeline here if it does not exist yet. render_frame's
      * trigger reads CUR_RST, which by frame end no longer has
@@ -6052,6 +6071,20 @@ static int vp_cb_gen_on(void)
     return on;
 }
 
+/* Round 39 VP_CONST_RUNS (DES_VP_CONST_RUNS, default 1; =0 copies all 512 slots, as before). Returns how many
+ * constant slots this draw copies into vp_cb. Anything unknown copies the whole bank: no VS entry (vs_idx out of
+ * range), an entry without a count, or a debug dump that reads the bank (VP_MVP, RSX_DBG_CB). */
+static int vp_copy_slots(int vs_idx)
+{
+    static int on = -1, dbg = -1;
+    if (on < 0)  { const char* e = getenv("DES_VP_CONST_RUNS"); on = !(e && e[0] == '0'); }
+    if (dbg < 0) { dbg = (getenv("VP_MVP") || getenv("RSX_DBG_CB")) ? 1 : 0; }
+    if (!on || dbg) return RSX_MAX_VERTEX_CONSTANTS;
+    if (vs_idx < 0 || vs_idx >= s_d3d.vp_vs_n) return RSX_MAX_VERTEX_CONSTANTS;
+    const int n = s_d3d.vp_vs[vs_idx].const_n;
+    return (n > 0 && n <= RSX_MAX_VERTEX_CONSTANTS) ? n : RSX_MAX_VERTEX_CONSTANTS;
+}
+
 static void vp_record_cb_body(u32 slot, int vs_idx, D3D12DrawRecord* dr);
 static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
@@ -6243,7 +6276,9 @@ static void vp_record_cb_body(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     if (!vpg_hit) {
     char* dst = cbd_on ? (char*)s_cbd_vp_stage
         : (char*)s_d3d.vp_cb_mapped + ((u64)BK->vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;
-    memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
+    /* Round 39 VP_CONST_RUNS: copy only the slots this program reads. The viewport tail below is at fixed
+     * slots 512..515 and is written regardless, so a trimmed bank never leaves it stale. */
+    memcpy(dst, st->vertex_constants, (size_t)vp_copy_slots(vs_idx) * 16);
     /* VP_MVP=<N>: the constant bank as the shader will see it, for the first N
      * draws. A snapshot taken from a stale rsx_state looks exactly like a broken
      * vertex program from the outside -- both give zero fragments. */
@@ -9740,13 +9775,14 @@ prep_reuse_done:
                 if (s_ft_tsc0 && _ftn > s_ft_tsc0 && now > s_ft_q0) {
                     const double rate = (now - s_ft_q0) / (double)(_ftn - s_ft_tsc0);   /* s per tick */
                     const double vp_s  = (double)_vp * rate;
-                    const double tex_s = (double)s_ft_tex_tsc * rate;
-                    const double draw_s = (double)s_ft_draw_tsc * rate - tex_s - s_ft_draw_vtx_s;
+                    const double tex_s = (double)s_ft_tex_tsc * rate - s_ft_tex_nest;
+                    const double draw_s = (double)s_ft_draw_tsc * rate - (double)s_ft_tex_tsc * rate
+                                        - (s_ft_draw_nest - s_ft_tex_nest);
                     const double other_s = fifo_w - vp_s - draw_s - tex_s;
                     fprintf(stderr, "[FIFO-TIME] per frame: vp_run %.2f | draw_rec %.2f | tex_bind %.2f | other_walk %.2f ms%c",
                             1000.0 * vp_s / nfr, 1000.0 * draw_s / nfr, 1000.0 * tex_s / nfr, 1000.0 * other_s / nfr, 10);
                 }
-                s_ft_draw_tsc = s_ft_tex_tsc = 0; s_ft_draw_vtx_s = 0.0;
+                s_ft_draw_tsc = s_ft_tex_tsc = 0; s_ft_draw_nest = s_ft_tex_nest = 0.0;
                 s_ft_tsc0 = _ftn; s_ft_q0 = now;
             }
             fprintf(stderr, "[GUEST-PROF] loop split per frame: main-loop-sleep %.2f ms | window-pump %.2f ms%c",
@@ -11119,6 +11155,24 @@ static u32 fp_sample_mask(u32 fp_addr)
     return mk;
 }
 
+/* Round 39: prefetch the attribute-0 vertex of index vi, when its page is already resolved in the active-attr
+ * cache (so no cellGcmResolveLocated call and no fault is possible: a prefetch never faults). x86_64 only. */
+static void vf_prefetch_vertex(u32 vi)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    extern uint8_t* vm_base;
+    if (!vm_base || s_vf.nactive == 0) return;
+    const VFActiveAttr* e = &s_vf.active[0];
+    if (s_vf.has_freq && e->freq_mode != 0) return;
+    const u32 off = e->off_base + vi * e->stride;
+    const u32 key = ((u32)e->dma_main << 12) | (off >> 20);
+    if (e->page_key != key) return;
+    RSX_PF_T0((uintptr_t)vm_base + e->page_base + (off & 0xFFFFFu));
+#else
+    (void)vi;
+#endif
+}
+
 static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     extern uint8_t* vm_base;
@@ -11898,7 +11952,7 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     VCEntry* e = NULL;
     for (u32 w = 0; w < VC_WAYS && !e; w++)
         if (vc_same_key(&s_vct[base + w], kind, st, ix, first, count)) e = &s_vct[base + w];
-    /* Round 38 VCACHE_ADMIT2: a key with no entry is stored on its second sighting only. A key that
+    /* Round 38 VCACHE_ADMIT2 (opt-in since Round 39): a key with no entry is stored on its second sighting only. A key that
      * already has an entry (a rebuild after a content change) is always stored. */
     if (!e && vc_admit2_on()) {
         if (!s_vc_sight) s_vc_sight = (rsx_vc_sight_ring*)calloc(1, sizeof *s_vc_sight);
@@ -12326,6 +12380,19 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     { double _tv = perf_on() ? perf_now() : 0.0;
     for (u32 k = 0; k < count; k++) {
         const u32 kk = first + k;
+        /* Round 39: lookahead k+4. The index four slots ahead is read here (the array is sequential), and its
+         * stamp, slot and attribute-0 vertex are prefetched. A prefetch never changes a result. */
+        if (k + 4 < count) {
+            const u32 kf = kk + 4;
+            const u32 ia = sixteen ? (((u32)ip[kf * 2] << 8) | ip[kf * 2 + 1])
+                                   : (((u32)ip[kf * 4] << 24) | ((u32)ip[kf * 4 + 1] << 16) |
+                                      ((u32)ip[kf * 4 + 2] << 8) | ip[kf * 4 + 3]);
+            if (ia < (1u << 20)) {
+                RSX_PF_T0(&s_ix_stamp[ia]);
+                RSX_PF_T0(&s_ix_slot[ia]);
+                vf_prefetch_vertex(ia);
+            }
+        }
         const u32 ix = sixteen ? (((u32)ip[kk * 2] << 8) | ip[kk * 2 + 1])
                                : (((u32)ip[kk * 4] << 24) | ((u32)ip[kk * 4 + 1] << 16) |
                                   ((u32)ip[kk * 4 + 2] << 8) | ip[kk * 4 + 3]);
@@ -12374,6 +12441,7 @@ static u32 vc_fill_indexed(const rsx_state* state, u32 first, u32 in_count, int 
     u32 kept = 0, vmin = 0xFFFFFFFFu, vmax = 0;
     for (u32 k = 0; k < in_count; k++) {
         u32 ix = s_rst_ix[k];
+        if (k + 4 < in_count && s_rst_ix[k + 4] < (1u << 20)) vf_prefetch_vertex(s_rst_ix[k + 4]);   /* Round 39 */
         if (rst && ix == state->restart_index) continue;
         read_vp_vertex_cached(state, ix, &dst[kept*16]);
         if (ix < vmin) vmin = ix;
@@ -12857,10 +12925,10 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
     if (!perf_on()) { d3d12_draw_arrays_body(ud, primitive, first, count); return; }
     const uint64_t _t0 = vt_tsc();
-    const double _v0 = g_gp_vtx;
+    const double _n0 = ft_nested_now();
     d3d12_draw_arrays_body(ud, primitive, first, count);
     s_ft_draw_tsc += vt_tsc() - _t0;
-    s_ft_draw_vtx_s += g_gp_vtx - _v0;
+    s_ft_draw_nest += ft_nested_now() - _n0;
 }
 static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count)
 {
@@ -12947,10 +13015,10 @@ static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count
                                                                  : (u32)_st->po_fill_en;
                     if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
                 }
-                { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0;   /* Round 35: tex_bind timer */
+                { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
                   memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
                   memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
-                  if (_tt0) s_ft_tex_tsc += vt_tsc() - _tt0; }
+                  if (_tt0) { s_ft_tex_tsc += vt_tsc() - _tt0; s_ft_tex_nest += ft_nested_now() - _tn0; } }
                 dr->tex_slot = -1;
                 dr->vs_idx = vp_get_vs(CUR_RST);
                 dr->is_clear = 0;
@@ -13092,10 +13160,10 @@ static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count
                                                              : (u32)_st->po_fill_en;
                 if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
             }
-            { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0;   /* Round 35: tex_bind timer */
+            { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
               memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
               memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
-              if (_tt0) s_ft_tex_tsc += vt_tsc() - _tt0; }
+              if (_tt0) { s_ft_tex_tsc += vt_tsc() - _tt0; s_ft_tex_nest += ft_nested_now() - _tn0; } }
             dr->tex_slot = -1;
             dr->vs_idx = vp_get_vs(CUR_RST);
             dr->is_clear = 0;
@@ -13166,10 +13234,10 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
     if (!perf_on()) { d3d12_draw_indexed_body(ud, primitive, first, count); return; }
     const uint64_t _t0 = vt_tsc();
-    const double _v0 = g_gp_vtx;
+    const double _n0 = ft_nested_now();
     d3d12_draw_indexed_body(ud, primitive, first, count);
     s_ft_draw_tsc += vt_tsc() - _t0;
-    s_ft_draw_vtx_s += g_gp_vtx - _v0;
+    s_ft_draw_nest += ft_nested_now() - _n0;
 }
 static void d3d12_draw_indexed_body(void* ud, u32 primitive, u32 first, u32 count)
 {
@@ -13307,10 +13375,10 @@ static void d3d12_draw_indexed_body(void* ud, u32 primitive, u32 first, u32 coun
                                                          : (u32)_st->po_fill_en;
             if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
         }
-        { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0;   /* Round 35: tex_bind timer */
+        { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
           memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
           memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
-          if (_tt0) s_ft_tex_tsc += vt_tsc() - _tt0; }
+          if (_tt0) { s_ft_tex_tsc += vt_tsc() - _tt0; s_ft_tex_nest += ft_nested_now() - _tn0; } }
         dr->tex_slot = -1;
         dr->vs_idx = vp_get_vs(CUR_RST);
         dr->is_clear = 0;

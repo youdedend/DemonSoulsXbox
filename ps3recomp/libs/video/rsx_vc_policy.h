@@ -2,8 +2,10 @@
  * No D3D, no globals, no getenv: the backend holds the state and the switches, and the host test
  * (tests/vp_index/test_vc_policy.c) drives these functions directly.
  *
- * VCACHE_ADMIT2 (DES_VCACHE_ADMIT2, default 1): a miss on a new key is stored only on its second
- * sighting. A direct-mapped ring of 2048 64-bit signatures remembers the first sighting. A mesh drawn
+ * VCACHE_ADMIT2 (DES_VCACHE_ADMIT2, default 0, opt-in =1): a miss on a new key is stored only on its
+ * second sighting. A direct-mapped ring of 16384 64-bit signatures remembers the first sighting.
+ * Round 39: 2048 slots thrashed on a 4,000-draw frame (survival ~e^-2 per frame, most first sightings
+ * were lost before their second), so vertex fills rose 40x. 16384 keeps ~78% of a 4,000-key frame. A mesh drawn
  * once (a transient, a one-shot particle or UI quad) then never reaches the 32 slabs, so it cannot
  * evict a mesh that is drawn every frame.
  *
@@ -15,7 +17,8 @@
 
 #include <stdint.h>
 
-#define RSX_VC_SIGHT_SLOTS 2048u   /* direct-mapped: index = top 11 bits of the mixed signature */
+#define RSX_VC_SIGHT_BITS  14
+#define RSX_VC_SIGHT_SLOTS (1u << RSX_VC_SIGHT_BITS)   /* direct-mapped: index = top bits of the mixed signature */
 
 typedef struct rsx_vc_sight_ring {
     uint64_t sig[RSX_VC_SIGHT_SLOTS];   /* 0 = empty; a real signature is never 0 */
@@ -37,9 +40,14 @@ static inline uint64_t rsx_vc_sight_sig(uint64_t st, uint64_t ix, uint32_t kind,
 
 /* Returns 1 when the draw has been seen before (admit it), 0 on its first sighting (record it and
  * reject). A later sighting of a different key in the same slot evicts the old record. */
+static inline uint32_t rsx_vc_sight_index(uint64_t sig)
+{
+    return (uint32_t)((sig * 0x9e3779b97f4a7c15ull) >> (64 - RSX_VC_SIGHT_BITS));
+}
+
 static inline int rsx_vc_sight_admit(rsx_vc_sight_ring* r, uint64_t sig)
 {
-    const uint32_t idx = (uint32_t)((sig * 0x9e3779b97f4a7c15ull) >> 53);   /* 11 bits */
+    const uint32_t idx = rsx_vc_sight_index(sig);
     if (r->sig[idx] == sig) return 1;
     r->sig[idx] = sig;
     return 0;
