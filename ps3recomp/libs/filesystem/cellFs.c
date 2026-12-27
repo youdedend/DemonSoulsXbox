@@ -749,7 +749,7 @@ s32 cellFsFtruncate(CellFsFd fd, u64 size)
 {
     /* Round 42: was unconditional; the guest truncates on every save and the console I/O stalled the frame. */
     static int s_ftrunc_log = 0;
-    if (PS3_LOG_FIRST(s_ftrunc_log, 8) || ps3_log_verbose())
+    if (PS3_LOG_FIRST(s_ftrunc_log, 8))   /* Round 43: no ps3_log_verbose() here, UI Verbose must not flood */
         printf("[cellFs] Ftruncate(fd=%d, size=%llu)\n", fd, (unsigned long long)size);
 
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)

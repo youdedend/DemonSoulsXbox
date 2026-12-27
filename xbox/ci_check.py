@@ -1137,6 +1137,38 @@ else:
                   "iff aligned and allowed, raw quadword guard, SSSE3 VBYTE helpers bit-identical to the scalar loops "
                   "(" + (_pg_r.stdout.strip() or _pg_r.stderr.strip()[-300:]) + ")")
     _sh.rmtree(_pg_out, ignore_errors=True)
+# Round 43: DES_SPU_MAX_ACTIVE token limiter (runtime/spu/spu_active_cap.h). Its host test runs 16 threads under
+# ASan+UBSan with -Werror: the peak never exceeds the cap, a parked waiter never holds a token (the chain deadlocks
+# without that), and nested or repeated suspend/resume/leave are idempotent.
+check(exists("ps3recomp/runtime/spu/spu_active_cap.h") and exists("ps3recomp/runtime/spu/tests/test_spu_active_cap.c"),
+      "spu_active_cap.h and its host test are present")
+_ac_src = read(os.path.join(ROOT, "ps3recomp", "runtime", "spu", "spu_workload.c"))
+check("spu_active_enter();" in _ac_src and "spu_active_suspend_for_wait();" in _ac_src
+      and "spu_active_resume_after_wait();" in _ac_src,
+      "spu_workload.c wraps the async SPU task and the taskset wait with the active-cap token")
+_ac_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _ac_cc is None:
+    print("  skip no host C compiler; test_spu_active_cap not run")
+else:
+    _ac_dir = os.path.join(ROOT, "ps3recomp", "runtime", "spu", "tests")
+    _ac_out = _tf.mkdtemp(prefix="spu_active_cap_")
+    _ac_exe = os.path.join(_ac_out, "test_spu_active_cap")
+    _ac_b = subprocess.run([_ac_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+        "-I" + os.path.join(ROOT, "ps3recomp", "runtime", "platform"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "runtime", "spu"),
+        os.path.join(_ac_dir, "test_spu_active_cap.c"),
+        os.path.join(ROOT, "ps3recomp", "runtime", "platform", "win32_compat.c"),
+        "-o", _ac_exe, "-lpthread", "-lm"], capture_output=True, text=True)
+    if _ac_b.returncode != 0:
+        check(False, "test_spu_active_cap did not compile: " + _ac_b.stderr.strip()[:500])
+    else:
+        _ac_r = subprocess.run([_ac_exe], capture_output=True, text=True, timeout=120)
+        check(_ac_r.returncode == 0, "test_spu_active_cap: peak holders <= cap over 16 threads, a full cap blocks, "
+              "a 16-thread signal chain at cap 2 completes with waiters parked off-token, nested/repeated calls "
+              "idempotent (" + (_ac_r.stdout.strip().splitlines()[-1] if _ac_r.stdout.strip() else _ac_r.stderr.strip()[-300:]) + ")")
+    _sh.rmtree(_ac_out, ignore_errors=True)
+print()
 # Round 42: the guest-FP PSO recipe codec (libs/video/rsx_pso_recipe.h) is pure C. Its host test runs under
 # ASan+UBSan with -Werror, and the backend must actually use the header (the prewarm and the dedup file rely on it).
 check(exists("ps3recomp/libs/video/rsx_pso_recipe.h") and exists("ps3recomp/libs/video/tests/test_pso_recipe.c"),

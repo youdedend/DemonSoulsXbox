@@ -1959,6 +1959,8 @@ static std::string find_side_folder(std::string const& gameRoot, char const* sub
     return {};
 }
 
+extern "C" void rsx_d3d12_start_pso_prewarm(void);   /* rsx_d3d12_backend.c, Round 43 */
+
 int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     persist_preferences();
     /* LocalState is always available and is the final storage fallback. The
@@ -2098,7 +2100,8 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     def("HITCH_MS", "100");
     def("AUDIO_RATE", "1");
     def("DES_DISPQ_BATCH", "1");
-    def("SPU_DISPQ_WAIT", "2");   // Round 42: back to adaptive "2" now that spu-job[6] runs at NORMAL priority (Round 41 had "1")
+    def("SPU_DISPQ_WAIT", "1");   // Round 43: "1" again. 3 physical Zen 2 cores (6 SMT): adaptive "2" spun spu-job[6] flat-out
+    def("SPU_DISPQ_SPIN_US", "80");   // Round 43: spin 80 us before sleeping (the 3-core Series S optimum)
     def("PS3_VERBOSE", m_ui.settings().verboseLogging ? "1" : "0");
 
     if (eboot_path.empty()) {
@@ -2106,6 +2109,9 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
         return 1;
     }
     bootlog("ds_boot: game image -> %s", eboot_path.c_str());
+    /* Round 43: the cache dir is set above, so the PSO recipe prewarm can start now (across the apso workers, in
+     * parallel with the ELF boot). Before this, init_d3d12 ran with no dir and the prewarm never started. */
+    rsx_d3d12_start_pso_prewarm();
     return 0;
 }
 

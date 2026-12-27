@@ -16,6 +16,7 @@
 #  define _GNU_SOURCE
 #endif
 #include "spu_workload.h"
+#include "spu_active_cap.h"   /* Round 43: DES_SPU_MAX_ACTIVE token around each SPU task and parked wait */
 #include "../../libs/spurs/spurs_taskset.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
@@ -1263,6 +1264,7 @@ static void spu_async_run_inner(spu_async_job* j)
                 }
                 #undef RDBE32
             }
+            spu_active_enter();         /* Round 43: take an active-cap token BEFORE the serial lock (never hold serial while blocked) */
             spu_serial_acquire();       /* one SPU task runs at a time (LBP_SPU_SERIAL) */
             int32_t rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
                                                 1, j->have_r3 ? j->r3 : 0, 0);
@@ -1320,6 +1322,7 @@ static void spu_async_run_inner(spu_async_job* j)
                     "(job ran to completion, did not loop) taskset=0x%08X task=%u\n",
                     j->image_id, rc, j->taskset_ea, j->taskid);
             spu_serial_release();
+            spu_active_leave();
             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
         }
         /* Persistent LS is retained in its taskset slot for the next task; a
@@ -2094,6 +2097,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     /* Release the global SPU-serial lock while parked so another SPU task can
      * run (and possibly signal us); re-acquired before returning to resume. */
     spu_serial_release();
+    spu_active_suspend_for_wait();   /* Round 43: a task parked in WAIT_SIGNAL gives its token back */
     spu_coh_watch watch;
     spu_lockline_lock();
     spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
@@ -2126,6 +2130,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
         DES_VLOG( "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
+    spu_active_resume_after_wait();   /* Round 43: token back before the serial lock, never the other way round */
     spu_serial_acquire();       /* resume: re-take the serial lock */
     if (verbose) { extern unsigned long long ps3_ms_now(void);
       s_wait_exit_ms = ps3_ms_now(); }   /* stamp for the next entry's ran= */

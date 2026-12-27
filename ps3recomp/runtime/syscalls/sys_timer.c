@@ -388,15 +388,31 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
          * (SwitchToThread) so a sibling host thread the guest may be waiting on
          * still gets the core. Mirrors RPCS3's "Usleep Only" TSC busy-tail. */
         ensure_qpc_init();
+        /* Round 43: Havok's usleep(1) spin on 3 physical cores. A SwitchToThread() per iteration evicted the thread
+         * from its quantum (9,277 calls per 10 s). Now: YieldProcessor() only for the first 15 us of a wait. A
+         * thread-local streak of short back-to-back waits lets one SwitchToThread() through every 16th wait, and a
+         * wait that runs past 15 us calls SwitchToThread() every 32 iterations. */
+        static _Thread_local int64_t tls_last_end;
+        static _Thread_local uint32_t tls_streak;
         LARGE_INTEGER qpc_start, qpc_now;
         QueryPerformanceCounter(&qpc_start);
+        const int64_t qpc_freq = s_qpc_freq.QuadPart;
+        if (qpc_start.QuadPart - tls_last_end < qpc_freq / 20000) tls_streak++;
+        else tls_streak = 0;
         const int64_t qpc_deadline = qpc_start.QuadPart +
-            (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
-        do {
-            YieldProcessor();   /* Round 42: pause the spin, then hand the core to a waiting sibling */
-            SwitchToThread();
+            (int64_t)((usec * (uint64_t)qpc_freq) / 1000000ULL);
+        const int64_t qpc_pure_spin = qpc_freq / 66667;   /* 15 us */
+        if (tls_streak > 0 && (tls_streak % 16u) == 0u) SwitchToThread();
+        uint32_t late_iters = 0;
+        for (;;) {
             QueryPerformanceCounter(&qpc_now);
-        } while (qpc_now.QuadPart < qpc_deadline);
+            if (qpc_now.QuadPart >= qpc_deadline) break;
+            YieldProcessor();
+            if (qpc_now.QuadPart - qpc_start.QuadPart >= qpc_pure_spin) {
+                if ((++late_iters & 31u) == 0u) SwitchToThread();
+            }
+        }
+        tls_last_end = qpc_now.QuadPart;
     }
 #else
     if (usec > 0) {

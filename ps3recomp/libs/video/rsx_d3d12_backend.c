@@ -3192,10 +3192,12 @@ static void vp_fb_make_variants(ID3D12PipelineState** out, const D3D12_GRAPHICS_
 }
 
 static u64 s_vp_primary_vs_key;   /* Round 42: DXBC key of vp_vs_blob (the primary VS) */
+static int s_recipe_dir_set;   /* Round 43: tentative; defined with the recipe table below */
 static void compile_vp(void)
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
     const rsx_state* st = CUR_RST;
+    if (!s_recipe_dir_set) pso_prewarm_start();   /* Round 43: lazy, no-op once latched */
     if (!st || st->vp_ucode_bytes < 16 || !s_d3d.vp_root_sig) return;
 
     static char hlsl[64 * 1024];
@@ -4265,9 +4267,12 @@ static DWORD WINAPI apso_worker(LPVOID arg)
 }
 
 /* Called on the render thread before every lookup. Starts the worker pool once. */
-static void apso_init_once(void)
+/* Round 43: INIT_ONCE, not a flag. The shell thread (rsx_d3d12_start_pso_prewarm) and the render thread can both reach
+ * here; the second caller waits until the lock and condition variables exist. */
+static INIT_ONCE s_apso_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK apso_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx)
 {
-    if (s_apso_started) return;
+    (void)once; (void)param; (void)ctx;
     s_apso_started = 1;
     InitializeSRWLock(&s_vpfp_lock);
     InitializeConditionVariable(&s_apso_cv);
@@ -4285,6 +4290,12 @@ static void apso_init_once(void)
         fprintf(stderr, "[PSO-ASYNC] %d worker(s) %s\n", s_apso_nthreads,
                 s_apso_nthreads ? "started" : "failed");
     }
+    return TRUE;
+}
+
+static void apso_init_once(void)
+{
+    InitOnceExecuteOnce(&s_apso_once, apso_init_cb, NULL, NULL);
 }
 
 /* Enqueue under s_vpfp_lock. */
@@ -4332,10 +4343,8 @@ static void apso_shutdown(void)
 /* Round 42: at backend init, once vp_root_sig exists. Reads <DES_SHADER_CACHE_DIR>/pso_recipes.bin (at most
  * RSX_PSO_RECIPE_CAP recipes) and queues one prewarm job per recipe on the worker pool. The file is written from
  * now on, whether or not the prewarm runs. DES_PSO_PREWARM=0 turns the prewarm off (default on with a cache dir). */
-static void pso_prewarm_start(void)
+static void pso_prewarm_body(const char* dir)
 {
-    const char* dir = getenv("DES_SHADER_CACHE_DIR");
-    if (!dir || !*dir) return;   /* no cache dir: no file, no prewarm */
     snprintf(s_recipe_dir, sizeof s_recipe_dir, "%s", dir);
     s_recipe_dir_set = 1;
     const char* pe = getenv("DES_PSO_PREWARM");
@@ -4387,6 +4396,26 @@ static void pso_prewarm_start(void)
     free(list);
 }
 
+/* Round 43: latched entry. The body runs once, and only once BOTH vp_root_sig exists AND DES_SHADER_CACHE_DIR is set.
+ * On UWP init_d3d12() runs before the shell sets the cache dir, so that early call is a no-op and stays unlatched
+ * (the real call comes from rsx_d3d12_start_pso_prewarm() at launch, or lazily from compile_vp/vp_get_fp_pso_slow). */
+static volatile LONG s_prewarm_latch;   /* 0 idle, 1 running, 2 done */
+static void pso_prewarm_start(void)
+{
+    const char* dir = getenv("DES_SHADER_CACHE_DIR");
+    if (!dir || !*dir || !s_d3d.vp_root_sig) return;
+    if (InterlockedCompareExchange(&s_prewarm_latch, 1, 0) != 0) return;
+    pso_prewarm_body(dir);
+    InterlockedExchange(&s_prewarm_latch, 2);
+}
+
+/* C entry for the UWP shell: call once the cache dir is set (XboxShell::setup_filesystem_and_env). */
+void rsx_d3d12_start_pso_prewarm(void);
+void rsx_d3d12_start_pso_prewarm(void)
+{
+    pso_prewarm_start();
+}
+
 /* Round 42: before execute, a frame gives the guest-FP PSOs still compiling a bounded wait (DES_APSO_WAIT_MS,
  * default 8 ms), so a draw whose shader was requested this frame is drawn with it, not skipped. The wait ends as
  * soon as no guest-FP job is in flight. */
@@ -4396,7 +4425,12 @@ static void apso_wait_frame(void)
     if (!budget || !s_apso_started || !apso_enabled()) return;
     AcquireSRWLockExclusive(&s_vpfp_lock);
     if (s_apso_inflight > 0) {
-        const double end = perf_now() + (double)budget / 1000.0;
+        /* Round 43: a few jobs in flight (a small gameplay trickle) get up to 2x the budget, capped at 25 ms, so they
+         * finish on this frame; a long queue (> 6) waits the plain budget. */
+        const int few = (s_apso_inflight >= 1 && s_apso_inflight <= 6);
+        u32 wait_ms = few ? 2u * budget : budget;
+        if (few && wait_ms > 25u) wait_ms = 25u;
+        const double end = perf_now() + (double)wait_ms / 1000.0;
         for (;;) {
             const double left = end - perf_now();
             if (s_apso_inflight <= 0 || left <= 0.0) break;
@@ -4569,6 +4603,7 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
                                                u32 cube_mask, u64 zs, int force,
                                                const D3D12DrawRecord* dr)
 {
+    if (!s_recipe_dir_set) pso_prewarm_start();   /* Round 43: lazy, no-op once latched */
     const double pso_t0 = perf_now();   /* [PSO-TIME] (diagnostic): MISS compile vs create split */
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;

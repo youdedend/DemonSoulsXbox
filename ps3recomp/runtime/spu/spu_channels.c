@@ -44,6 +44,13 @@
 #include <time.h>
 #include "../platform/win32_compat.h"
 #include "ps3emu/log_first.h"
+#include "spu_active_cap.h"   /* DES_SPU_MAX_ACTIVE: the token limiter; state is defined right below */
+
+/* Shared state of the SPU active-task limiter (spu_active_cap.h). Defined here, once, for the whole runtime. */
+spu_active_state g_spu_active;
+_Thread_local int g_spu_active_depth;
+_Thread_local int g_spu_active_held;
+_Thread_local int g_spu_active_suspended;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1781,11 +1788,13 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
 
     ctx->status = SPU_STATUS_WAITING_CHANNEL;
     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
+    spu_active_suspend_for_wait();         /* Round 43: a parked SPU gives its active-cap token back */
     {
         unsigned long long start = GetTickCount64(), next_hb = 2000;
         while (!spu_ch_ready(ctx, channel)) {
             if (ctx->stop_request) {
                 yz_lockstep_block_end(ctx);
+                spu_active_resume_after_wait();   /* the halt longjmps out: resume first */
                 spu_honour_stop_request(ctx);
             }
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
@@ -1804,6 +1813,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
             }
         }
     }
+    spu_active_resume_after_wait();        /* Round 43: take the active-cap token back before rejoining */
     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
     if (ft_t0) spu_ft_wait_span(ctx, channel, ft_t0);
     ctx->status = SPU_STATUS_RUNNING;
@@ -1995,6 +2005,7 @@ u128 spu_rdch_lr_wait(spu_context* ctx, int site)
         if (how < 0) {   /* sleep */
             int bumped = 0;
             uint64_t ts = 0;
+            spu_active_suspend_for_wait();   /* Round 43: no active-cap token while parked */
             __atomic_store_n(&ctx->lr_waiting, 1, __ATOMIC_SEQ_CST);
             for (;;) {
                 const long seq = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST);
@@ -2005,6 +2016,7 @@ u128 spu_rdch_lr_wait(spu_context* ctx, int site)
                 bumped = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST) != seq;
             }
             __atomic_store_n(&ctx->lr_waiting, 0, __ATOMIC_SEQ_CST);
+            spu_active_resume_after_wait();
             if (s_lrw_stats) {
                 /* notify = woken by a bump during this wait's last sleep; its latency only from that bump's stamp */
                 const uint64_t now = spu_host_ns(), nt = __atomic_load_n(&ctx->lr_notify_ns, __ATOMIC_ACQUIRE);
@@ -2125,6 +2137,7 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
         if (how < 0) {   /* sleep */
             int bumped = 0;
             uint64_t ts = 0;
+            spu_active_suspend_for_wait();   /* Round 43: no active-cap token while parked */
             __atomic_store_n(&ctx->lr_waiting, 1, __ATOMIC_SEQ_CST);
             for (;;) {
                 const long seq = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST);
@@ -2135,6 +2148,7 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
                 bumped = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST) != seq;
             }
             __atomic_store_n(&ctx->lr_waiting, 0, __ATOMIC_SEQ_CST);
+            spu_active_resume_after_wait();
             if (s_lrw_stats) {
                 const uint64_t now = spu_host_ns(), nt = __atomic_load_n(&ctx->lr_notify_ns, __ATOMIC_ACQUIRE);
                 const int changed = !ctx->resv_valid || memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0;
