@@ -16,6 +16,7 @@
 void ioprof_note(int is_write, unsigned long long bytes);  /* ppu_fs.cpp */
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 #include "ps3emu/log_first.h"
+#include "../../runtime/ps3_log.h"   /* ps3_log_verbose (Round 42: Ftruncate log gate) */
 
 /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros that expand
  * to st_atim.tv_sec etc.  They collide with the identically named members of the
@@ -746,7 +747,10 @@ s32 cellFsTruncate(const char* path, u64 size)
 /* NID: 0x0E2939E5 */
 s32 cellFsFtruncate(CellFsFd fd, u64 size)
 {
-    printf("[cellFs] Ftruncate(fd=%d, size=%llu)\n", fd, (unsigned long long)size);
+    /* Round 42: was unconditional; the guest truncates on every save and the console I/O stalled the frame. */
+    static int s_ftrunc_log = 0;
+    if (PS3_LOG_FIRST(s_ftrunc_log, 8) || ps3_log_verbose())
+        printf("[cellFs] Ftruncate(fd=%d, size=%llu)\n", fd, (unsigned long long)size);
 
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
         return CELL_FS_ERROR_EBADF;

@@ -158,4 +158,7 @@ unsigned spu_workload_count(void);
 }
 #endif
 
+/* Round 42: async SPU jobs running right now (always counted). For [STALL-DIAG]. */
+long spu_workload_live_jobs(void);
+
 #endif /* SPU_WORKLOAD_H */

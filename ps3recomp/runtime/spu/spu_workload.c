@@ -927,7 +927,19 @@ static void spu_job_stats_end(int image, LONG64 us)
     }
 }
 #endif
+/* Round 42: async SPU jobs executing right now, always counted (not only under SPU_JOB_STATS). Read by the
+ * [STALL-DIAG] line in cellGcmSys.c through spu_workload_live_jobs(). */
+static volatile LONG s_async_live;
+long spu_workload_live_jobs(void) { return (long)s_async_live; }
+
+static void spu_async_run_body(spu_async_job* j);
 static void spu_async_run(spu_async_job* j)
+{
+    InterlockedIncrement(&s_async_live);
+    spu_async_run_body(j);
+    InterlockedDecrement(&s_async_live);
+}
+static void spu_async_run_body(spu_async_job* j)
 {
     const uint32_t ts = j->taskset_ea;
     /* Counted before thread creation, including time waiting for a host core. */
@@ -1387,9 +1399,14 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
     spu_fp_env_enter_spu_thread();   /* Round 37: FTZ/DAZ, SPU worker only */
     const int prof_slot = spu_prof_register("spu-job", -1);   /* [SPU-PROF] CPU% row */
 #ifdef PS3RECOMP_UWP
-    /* Keep pooled SPU workers below the UI and audio mixer. Applies to every
-     * job handed to this host thread, including reused pool threads. */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    /* Round 42: NORMAL by default. A BELOW_NORMAL SPU worker that holds a lock a NORMAL-priority PPU thread waits
+     * on (Havok spins usleep(1) at prio=100) is a priority inversion: on Series S the stall lasted until Windows'
+     * balance-set boost (4.7-5.7 s freezes). DES_SPU_BELOW_NORMAL=1 restores the old demotion. */
+    {
+        const char* bn = getenv("DES_SPU_BELOW_NORMAL");
+        if (bn && bn[0] == '1')
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 #endif
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter

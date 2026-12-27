@@ -393,6 +393,7 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
         const int64_t qpc_deadline = qpc_start.QuadPart +
             (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
         do {
+            YieldProcessor();   /* Round 42: pause the spin, then hand the core to a waiting sibling */
             SwitchToThread();
             QueryPerformanceCounter(&qpc_now);
         } while (qpc_now.QuadPart < qpc_deadline);

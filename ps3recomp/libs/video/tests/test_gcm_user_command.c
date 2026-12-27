@@ -3,6 +3,10 @@
  *   -o /tmp/test_gcm_user_command && /tmp/test_gcm_user_command
  */
 #include "../cellGcmSys.c"
+
+/* Round 42: cellGcmSys.c reads the live async SPU job count for [STALL-DIAG]. A harness that has no SPU
+ * workers gets 0; weak, so a harness that links the real spu_workload.c keeps its own. */
+__attribute__((weak)) long spu_workload_live_jobs(void) { return 0; }
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>

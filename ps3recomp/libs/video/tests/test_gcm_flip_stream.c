@@ -28,6 +28,10 @@
  *   -o /tmp/test_gcm_flip_stream        (clang on macOS: -Wl,-dead_strip)
  */
 #include "../cellGcmSys.c"
+
+/* Round 42: cellGcmSys.c reads the live async SPU job count for [STALL-DIAG]. A harness that has no SPU
+ * workers gets 0; weak, so a harness that links the real spu_workload.c keeps its own. */
+__attribute__((weak)) long spu_workload_live_jobs(void) { return 0; }
 #include <stdio.h>
 #include <stdlib.h>
 uint8_t* vm_base;

@@ -2024,6 +2024,7 @@ static int des60_enabled(void)
 /* Swapchain present (render_frame, rsx_d3d12_backend.c). Only the [STALL] check
  * and the presented-frame count live here; the step does not. Runs in both
  * 30 and 60 fps modes. */
+long spu_workload_live_jobs(void);   /* runtime/spu/spu_workload.c (Round 42) */
 void cellGcm_des60_on_present(void)
 {
     const unsigned long long now = ps3_qpc_us();
@@ -2036,6 +2037,13 @@ void cellGcm_des60_on_present(void)
         if (stall_lines++ < 200)
             fprintf(stderr, "[STALL] flip gap %.1f ms at t=%.1f ms\n",
                     (double)(now - prev) / 1000.0, (double)now / 1000.0);
+        /* Round 42: a gap of 500 ms or more also records how many async SPU jobs were running (32 lines). */
+        if (now - prev >= 500000ull) {
+            static int diag_lines = 0;
+            if (diag_lines++ < 32)
+                fprintf(stderr, "[STALL-DIAG] gap=%.1fms spu_live=%ld\n",
+                        (double)(now - prev) / 1000.0, spu_workload_live_jobs());
+        }
     }
     s_des60_win_pres++;
 }

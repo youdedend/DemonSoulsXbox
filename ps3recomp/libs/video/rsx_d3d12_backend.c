@@ -484,6 +484,7 @@ typedef struct {
     ID3DBlob* vs;
     int uses_c03;
     int const_n;            /* Round 39 VP_CONST_RUNS: constant slots the VS reads (0 = unknown, copy all) */
+    u64 vs_dxbc_key;        /* Round 42: sc_key_of("vs_5_0", hlsl): names this VS in a PSO recipe */
 } VPVSEntry;
 #define VP_VS_CACHE 256   /* was 128: an eviction memmoves every index, see [HUDDIAG] vs_evict */ /* wave uses 5+ distinct VPs; at 4 the cache
                          * thrashed every frame and eviction shifted slots
@@ -745,6 +746,8 @@ static void mark_flip_presented(unsigned fc)
 static void rt_sync_flow(void);
 static void rt_submit(int present, int mark);
 
+#include "rsx_pso_recipe.h"   /* Round 42: pure PSO recipe record codec (host-tested) */
+
 /* ---- Persistent DXBC cache for the guest VP/FP compiles -------------------------
  * DES_SHADER_CACHE_DIR (XboxShell sets LocalState\shader_cache) holds <key16>.dxbc:
  * header {u32 'DSSC', u32 version, u64 key, u32 size, u64 check (FNV-1a of the DXBC)}
@@ -887,16 +890,31 @@ static u64 sc_fnv(const void* p, size_t n, u64 h)
     return h;
 }
 
-static int sc_make_path(char* out, size_t cap, const char* dir, const char* target,
-                        const char* src, size_t len, u64* key)
+/* Round 42: the cache key of a compile, without a path. Taken whether or not the cache dir is set: a PSO
+ * recipe names its shaders by this key. */
+static u64 sc_key_of(const char* target, const char* src, size_t len)
 {
     const u32 ver = SC_VERSION;
     u64 h = 14695981039346656037ull;
     h = sc_fnv(&ver, sizeof ver, h);
     h = sc_fnv(target, strlen(target) + 1, h);
     h = sc_fnv(src, len, h);
+    return h;
+}
+
+static int sc_make_path(char* out, size_t cap, const char* dir, const char* target,
+                        const char* src, size_t len, u64* key)
+{
+    const u64 h = sc_key_of(target, src, len);
     *key = h;
     const int n = snprintf(out, cap, "%s\\%016llx.dxbc", dir, (unsigned long long)h);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Round 42: the file of a known key (the recipe prewarm loads by key). */
+static int sc_path_for_key(char* out, size_t cap, const char* dir, u64 key)
+{
+    const int n = snprintf(out, cap, "%s\\%016llx.dxbc", dir, (unsigned long long)key);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -1624,6 +1642,9 @@ static void d3d_log(const char* fmt, ...)
 }
 #define D3D_LOG(...)    d3d_log(__VA_ARGS__)
 #define D3D_ERRLOG(...) d3d_log(__VA_ARGS__)
+
+static void pso_prewarm_start(void);   /* Round 42: defined with the PSO worker pool */
+static void apso_wait_frame(void);
 
 static int init_d3d12(u32 width, u32 height)
 {
@@ -2487,6 +2508,8 @@ static int init_d3d12(u32 width, u32 height)
         D3D_LOG("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
                (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
     }
+    /* Round 42: recreate the guest-FP PSOs of the previous run from <cache>/pso_recipes.bin. Needs vp_root_sig. */
+    if (s_d3d.vp_root_sig) pso_prewarm_start();
 
 #ifdef PS3RECOMP_UWP
 guest_init_unavailable:
@@ -3168,6 +3191,7 @@ static void vp_fb_make_variants(ID3D12PipelineState** out, const D3D12_GRAPHICS_
     }
 }
 
+static u64 s_vp_primary_vs_key;   /* Round 42: DXBC key of vp_vs_blob (the primary VS) */
 static void compile_vp(void)
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
@@ -3218,6 +3242,7 @@ static void compile_vp(void)
     }
     ID3DBlob *vb=NULL,*pb=NULL,*e=NULL;
     HRESULT hr = sc_compile(hlsl, strlen(hlsl), "vp", "vs_5_0", &vb, &e);
+    if (SUCCEEDED(hr)) s_vp_primary_vs_key = sc_key_of("vs_5_0", hlsl, strlen(hlsl));   /* Round 42 */
     if (FAILED(hr)) { printf("[VP] VS compile FAIL: %s\n", e?(const char*)e->lpVtbl->GetBufferPointer(e):"?"); if(e)e->lpVtbl->Release(e); s_d3d.vp_compiled_bytes=st->vp_ucode_bytes; return; }
     hr = sc_compile(ps, sizeof(ps)-1, "vpps", "ps_5_0", &pb, &e);
     if (FAILED(hr)) { printf("[VP] PS compile FAIL: %s\n", e?(const char*)e->lpVtbl->GetBufferPointer(e):"?"); if(e)e->lpVtbl->Release(e); if(vb)vb->lpVtbl->Release(vb); s_d3d.vp_compiled_bytes=st->vp_ucode_bytes; return; }
@@ -3486,6 +3511,7 @@ static int vp_get_vs_uncached(const rsx_state* st)
         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
          strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;
     s_d3d.vp_vs[slot].const_n = rsx_vp_const_slots_needed(hlsl);   /* Round 39 VP_CONST_RUNS */
+    s_d3d.vp_vs[slot].vs_dxbc_key = sc_key_of("vs_5_0", hlsl, strlen(hlsl));   /* Round 42 */
     { static int _n=0; if (PS3_LOG_FIRST(_n, 6)) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
     /* Build the base VP pipeline here if it does not exist yet. render_frame's
      * trigger reads CUR_RST, which by frame end no longer has
@@ -3830,12 +3856,17 @@ static int fp_force_want(const D3D12DrawRecord* dr)
  * failed program. The worker fills in pso when it is ready. Default ON under
  * PS3RECOMP_UWP; DES_ASYNC_PSO=0 restores the synchronous create.
  * Shared state (vp_fp[], the job list) is touched only under s_vpfp_lock. */
+typedef enum { APSO_JOB_FP = 0, APSO_JOB_PREWARM = 1 } ApsoJobKind;   /* Round 42 */
+
 typedef struct AsyncPsoJob {
     u32 ticket;
     u32 fp_addr;
+    int kind;            /* ApsoJobKind */
+    int recipe_on;       /* FP job: record the recipe once the PSO exists */
+    RsxPsoRecipe rec;    /* FP: the recipe; PREWARM: what to recreate (the blobs are loaded by key on the worker) */
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;   /* PS is filled in by the worker after sc_compile */
     D3D12_INPUT_ELEMENT_DESC il[16];
-    ID3DBlob* vsb;      /* AddRef'd: the VP vertex-shader cache may drop it */
+    ID3DBlob* vsb;      /* AddRef'd: the VP vertex-shader cache may drop it (FP jobs) */
     char* hlsl;         /* owned: the finished guest FP source (Round 28: sc_compile runs on the worker) */
     size_t hlsl_len;
     struct AsyncPsoJob* next;
@@ -3846,13 +3877,17 @@ static LONG s_apso_submitted = 0, s_apso_done = 0, s_apso_compile_fail = 0;
 
 static SRWLOCK s_vpfp_lock;
 static CONDITION_VARIABLE s_apso_cv;
+static CONDITION_VARIABLE s_apso_done_cv;   /* Round 42: woken whenever a guest-FP job completes */
 static AsyncPsoJob* s_apso_head;
 static AsyncPsoJob* s_apso_tail;
 static u32 s_apso_ticket_next = 1;
 static int s_apso_on = -1;          /* -1 unread, 0 sync, 1 async */
 static int s_apso_started;
 static int s_apso_quit;
-static HANDLE s_apso_thread;
+static int s_apso_inflight;         /* Round 42: guest-FP jobs queued or compiling (under s_vpfp_lock) */
+#define APSO_MAX_WORKERS 4
+static HANDLE s_apso_threads[APSO_MAX_WORKERS];
+static int s_apso_nthreads;
 
 static int apso_enabled(void)
 {
@@ -3868,9 +3903,290 @@ static int apso_enabled(void)
 }
 
 static u32 s_vpfp_mut;   /* defined with its initialiser below; the worker bumps it on publish */
+
+/* Round 42: DES_APSO_WORKERS, worker threads for guest-FP compiles and recipe prewarm (default 3, clamp 1..4). */
+static int apso_worker_count(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char* e = getenv("DES_APSO_WORKERS");
+        int v = e ? atoi(e) : 3;
+        n = v < 1 ? 1 : (v > APSO_MAX_WORKERS ? APSO_MAX_WORKERS : v);
+    }
+    return n;
+}
+
+/* Round 42: DES_APSO_WAIT_MS, how long a frame waits for guest-FP PSOs still compiling before execute (default 8, clamp 0..50). */
+static u32 apso_wait_budget_ms(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("DES_APSO_WAIT_MS");
+        int x = e ? atoi(e) : 8;
+        v = x < 0 ? 0 : (x > 50 ? 50 : x);
+    }
+    return (u32)v;
+}
+
+/* ---- Round 42: guest-FP recipes ----------------------------------------------------------------------------
+ * A recipe is what a guest-FP PSO depends on: the two shader keys plus the descriptor fields. The table maps it to
+ * the PSO (the table holds its own reference). New recipes are appended to <cache>/pso_recipes.bin so the next run
+ * can recreate them before the first frame. Everything here is under s_vpfp_lock. */
+#define RPSO_SLOTS 4096u   /* open addressing; the cap on recipes is RSX_PSO_RECIPE_CAP (2048) */
+typedef struct { RsxPsoRecipe r; ID3D12PipelineState* pso; int used; } RecipeSlot;
+static RecipeSlot s_recipes[RPSO_SLOTS];
+static u32 s_recipe_n;
+static char s_recipe_dir[512];
+static int s_recipe_dir_set;
+static u32 s_pw_total, s_pw_created, s_pw_done;   /* prewarm progress (under s_vpfp_lock) */
+static double s_pw_t0;
+
+static RecipeSlot* recipe_slot_locked(const RsxPsoRecipe* r)
+{
+    const u32 h = (u32)(rsx_pso_recipe_hash(r) & (RPSO_SLOTS - 1u));
+    for (u32 i = 0; i < RPSO_SLOTS; i++) {
+        RecipeSlot* sl = &s_recipes[(h + i) & (RPSO_SLOTS - 1u)];
+        if (!sl->used || rsx_pso_recipe_eq(&sl->r, r)) return sl;
+    }
+    return NULL;
+}
+
+static void recipe_file_path(char* out, size_t cap)
+{
+    snprintf(out, cap, "%s\\pso_recipes.bin", s_recipe_dir);
+}
+
+static void recipe_file_append_locked(const RsxPsoRecipe* r)
+{
+    if (!s_recipe_dir_set) return;
+    char path[640];
+    recipe_file_path(path, sizeof path);
+    FILE* f = fopen(path, "ab");
+    if (!f) return;
+    uint8_t rec[RSX_PSO_RECIPE_BYTES];
+    rsx_pso_recipe_encode(r, rec);
+    fwrite(rec, 1, sizeof rec, f);
+    fclose(f);
+}
+
+/* Startup only, when the file held corrupt or truncated records: rewrite it from the valid recipes (temp file and
+ * MoveFileEx, as sc_save does) so later appends start on a record boundary. */
+static void recipe_file_rewrite(const RsxPsoRecipe* list, u32 n)
+{
+    char path[640], tmp[660];
+    recipe_file_path(path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE* f = fopen(tmp, "wb");
+    if (!f) return;
+    int ok = 1;
+    for (u32 i = 0; i < n && ok; i++) {
+        uint8_t rec[RSX_PSO_RECIPE_BYTES];
+        rsx_pso_recipe_encode(&list[i], rec);
+        ok = fwrite(rec, 1, sizeof rec, f) == sizeof rec;
+    }
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) remove(tmp);
+}
+
+/* A recipe read from the file: known, but not appended again. */
+static void recipe_known_locked(const RsxPsoRecipe* r)
+{
+    RecipeSlot* sl = recipe_slot_locked(r);
+    if (!sl || sl->used || s_recipe_n >= RSX_PSO_RECIPE_CAP) return;
+    sl->used = 1; sl->r = *r; sl->pso = NULL; s_recipe_n++;
+}
+
+/* A recipe the render thread or a worker just built. First sight appends it to the file. The table takes its own
+ * reference on pso (when the slot has none yet); the caller keeps the reference it already owns. */
+static void recipe_record_locked(const RsxPsoRecipe* r, ID3D12PipelineState* pso)
+{
+    RecipeSlot* sl = recipe_slot_locked(r);
+    if (!sl) return;
+    if (!sl->used) {
+        if (s_recipe_n >= RSX_PSO_RECIPE_CAP) return;
+        sl->used = 1; sl->r = *r; sl->pso = NULL; s_recipe_n++;
+        recipe_file_append_locked(r);
+    }
+    if (pso && !sl->pso) { pso->lpVtbl->AddRef(pso); sl->pso = pso; }
+}
+
+/* Returns the recipe's PSO with a new reference, or NULL. Works under either lock mode. */
+static ID3D12PipelineState* recipe_lookup_addref_locked(const RsxPsoRecipe* r)
+{
+    RecipeSlot* sl = recipe_slot_locked(r);
+    if (!sl || !sl->used || !sl->pso) return NULL;
+    sl->pso->lpVtbl->AddRef(sl->pso);
+    return sl->pso;
+}
+
+static void recipe_table_release_locked(void)
+{
+    for (u32 i = 0; i < RPSO_SLOTS; i++) {
+        if (s_recipes[i].pso) s_recipes[i].pso->lpVtbl->Release(s_recipes[i].pso);
+        s_recipes[i].pso = NULL;
+        s_recipes[i].used = 0;
+    }
+    s_recipe_n = 0;
+}
+
+/* The descriptor of a guest-FP PSO, from the recipe fields alone. The draw path and the prewarm both build their
+ * PSOs here, so a recreated pipeline is the one a draw would have built. Called with pdp->VS/PS already set. */
+static void vp_fp_fill_pd(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pdp, D3D12_INPUT_ELEMENT_DESC* il,
+                          const RsxPsoRecipe* rp)
+{
+    const u32 vbkt = rp->vbkt, blend = rp->blend, cull = rp->cull, cmask = rp->cmask;
+    const int nrt = rp->nrt;
+    const DXGI_FORMAT rtfmt = (DXGI_FORMAT)rp->rtfmt;
+    const u64 zs = rp->zs, po_key = rp->po;
+    for (int _i = 0; _i < 16; _i++) {
+        il[_i].SemanticName = "ATTR"; il[_i].SemanticIndex = _i;
+        il[_i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT; il[_i].InputSlot = 0;
+        il[_i].AlignedByteOffset = (UINT)(_i * 16);
+        il[_i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+        il[_i].InstanceDataStepRate = 0;
+    }
+    pdp->InputLayout.pInputElementDescs = il; pdp->InputLayout.NumElements = rsx_vtx_slots(vbkt);   /* Round 30 */
+    pdp->RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    /* Guest face culling. CULL_OFF=1 forces double-sided, the old
+     * unconditional behaviour -- geometry that vanishes under culling is a
+     * winding/front-face problem, not a missing draw. */
+    { static int _co = -1; if (_co < 0) _co = getenv("CULL_OFF") ? 1 : 0;
+      pdp->RasterizerState.CullMode = (!_co && (cull & 1u))
+          ? ((cull & 2u) ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK)
+          : D3D12_CULL_MODE_NONE;
+      /* Front-face sense, proven on Xbox (6bb058c: without CULL_OFF the
+       * corridor's side walls AND floor vanish together; CULL_OFF restores
+       * them -- a global winding mirror, not per-primitive damage). The VP
+       * epilogue hands D3D an UNFLIPPED NDC (vp_posscale y = +1, positive
+       * viewport height: NDC +1 = screen top), so screen-space winding is
+       * the MIRROR of the guest's y-up authored winding: a face the game
+       * winds CCW arrives CW on screen, so D3D must be told front = CW
+       * (FrontCounterClockwise = FALSE) for a guest front_face of CCW.
+       * rsx_live_draw.c:1680 takes the sense STRAIGHT only because its
+       * epilogue Y-negates ("mirrors winding" -- same result, other sign);
+       * RPCS3 evaluates facing in its y-up window behind a y-negating
+       * viewport, likewise equivalent. CULL_FLIP=1 restores the old
+       * inverted sense for A/B. */
+      static int _cfl = -1; if (_cfl < 0) _cfl = getenv("CULL_FLIP") ? 1 : 0;
+      pdp->RasterizerState.FrontCounterClockwise =
+          (((cull & 4u) ? 1 : 0) ^ _cfl) ? FALSE : TRUE; }
+    /* Polygon offset -> rasterizer (shadow acne / coplanar decal z-fight).
+     * D3D12's integer DepthBias counts the depth format's own smallest
+     * resolvable step -- the same unit RSX/GCM bias is written in (Z24), so
+     * the guest's units cast straight across; the factor becomes
+     * SlopeScaledDepthBias as a full float (no quantisation, unlike packing
+     * into a narrow key). po_key==0 = the topology's enable was off: both
+     * fields keep their zero-init = offset disabled, byte-identical PSO.
+     * NaN terms read0, matching the draw engine (rsx_draw_engine.c:4853). */
+    if (po_key) {
+        u32 _fw = (u32)(po_key >> 32), _bw = (u32)po_key;
+        float _f, _b;
+        memcpy(&_f, &_fw, sizeof _f);
+        memcpy(&_b, &_bw, sizeof _b);
+        if (_f != _f) _f = 0.0f;
+        if (_b != _b) _b = 0.0f;
+        pdp->RasterizerState.DepthBias = (INT)_b;
+        pdp->RasterizerState.SlopeScaledDepthBias = _f;
+    }
+    /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
+     * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
+     * light accumulation is additive ONE,ONE. */
+    pdp->BlendState.RenderTarget[0].BlendEnable    = (blend & 1) ? TRUE : FALSE;
+    pdp->BlendState.RenderTarget[0].SrcBlend       = (blend & 1) ? (D3D12_BLEND)((blend >> 1)  & 0x1F) : D3D12_BLEND_ONE;
+    pdp->BlendState.RenderTarget[0].DestBlend      = (blend & 1) ? (D3D12_BLEND)((blend >> 6)  & 0x1F) : D3D12_BLEND_ZERO;
+    pdp->BlendState.RenderTarget[0].BlendOp        = (blend & 1) ? (D3D12_BLEND_OP)((blend >> 21) & 0x7) : D3D12_BLEND_OP_ADD;
+    pdp->BlendState.RenderTarget[0].SrcBlendAlpha  = (blend & 1) ? (D3D12_BLEND)((blend >> 11) & 0x1F) : D3D12_BLEND_ONE;
+    pdp->BlendState.RenderTarget[0].DestBlendAlpha = (blend & 1) ? (D3D12_BLEND)((blend >> 16) & 0x1F) : D3D12_BLEND_ZERO;
+    pdp->BlendState.RenderTarget[0].BlendOpAlpha   = (blend & 1) ? (D3D12_BLEND_OP)((blend >> 24) & 0x7) : D3D12_BLEND_OP_ADD;
+    pdp->BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pdp->SampleMask = UINT_MAX;
+    pdp->PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pdp->NumRenderTargets = (UINT)nrt;
+    for (int _r = 0; _r < nrt; _r++) {
+        pdp->RTVFormats[_r] = rtfmt;
+        /* Zero-init leaves RenderTargetWriteMask 0 on secondary targets --
+         * every MRT-B write would be masked off. Mirror RT0's blend state. */
+        pdp->BlendState.RenderTarget[_r] = pdp->BlendState.RenderTarget[0];
+    }
+    for (int _r = 0; _r < nrt; _r++)
+        pdp->BlendState.RenderTarget[_r].RenderTargetWriteMask = (UINT8)(cmask & 0xF);
+    pdp->DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    /* Guest depth/stencil state (rsx_zs_key). This was a fixed LESS_EQUAL
+     * depth test with writes and no stencil, whatever the title set: God of
+     * War HD's stencil shadow volumes then marked nothing and its shadow pass,
+     * a full-screen reverse-subtract quad meant only for the marked pixels,
+     * darkened the whole frame. */
+    {
+        D3D12_DEPTH_STENCIL_DESC* ds = &pdp->DepthStencilState;
+        ds->DepthEnable    = (zs & 1u) ? TRUE : FALSE;
+        ds->DepthWriteMask = (zs & 2u) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        ds->DepthFunc      = (D3D12_COMPARISON_FUNC)(((zs >> 2) & 7u) + 1u);
+        ds->StencilEnable  = (zs & (1u << 5)) ? TRUE : FALSE;
+        ds->StencilReadMask  = (UINT8)(zs >> 32);
+        ds->StencilWriteMask = (UINT8)(zs >> 40);
+        ds->FrontFace.StencilFunc        = (D3D12_COMPARISON_FUNC)(((zs >> 6) & 7u) + 1u);
+        ds->FrontFace.StencilFailOp      = (D3D12_STENCIL_OP)(((zs >> 9) & 7u) + 1u);
+        ds->FrontFace.StencilDepthFailOp = (D3D12_STENCIL_OP)(((zs >> 12) & 7u) + 1u);
+        ds->FrontFace.StencilPassOp      = (D3D12_STENCIL_OP)(((zs >> 15) & 7u) + 1u);
+        ds->BackFace.StencilFunc         = (D3D12_COMPARISON_FUNC)(((zs >> 18) & 7u) + 1u);
+        ds->BackFace.StencilFailOp       = (D3D12_STENCIL_OP)(((zs >> 21) & 7u) + 1u);
+        ds->BackFace.StencilDepthFailOp  = (D3D12_STENCIL_OP)(((zs >> 24) & 7u) + 1u);
+        ds->BackFace.StencilPassOp       = (D3D12_STENCIL_OP)(((zs >> 27) & 7u) + 1u);
+    }
+    /* DEPTH_OFF=1: drop the depth test for guest-FP draws, so submission order
+     * alone decides what is on top. Paired with DRAW_LAST_TEX this puts one
+     * object in front of everything and answers "is it merely occluded?" --
+     * which reordering alone cannot, because a relocated draw still fails the
+     * depth test against whatever is already in the buffer. Diagnostic. */
+    { static int doff = -1;
+      if (doff < 0) { const char* e = getenv("DEPTH_OFF"); doff = e ? atoi(e) : 0; }
+      if (doff) { pdp->DepthStencilState.DepthEnable = FALSE;
+                  pdp->DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
+    pdp->SampleDesc.Count = 1;
+}
+
+
+/* One prewarm job: load both DXBC blobs by key, build the descriptor, create the PSO. The table takes the PSO;
+ * a failed load or create leaves the recipe known but without a PSO (the draw path then compiles as before). */
+static void apso_run_prewarm(AsyncPsoJob* j)
+{
+    char path[640];
+    ID3DBlob* vsb = NULL; ID3DBlob* psb = NULL;
+    if (sc_path_for_key(path, sizeof path, s_recipe_dir, j->rec.vs_key))
+        vsb = sc_load(path, j->rec.vs_key);
+    if (sc_path_for_key(path, sizeof path, s_recipe_dir, j->rec.ps_key))
+        psb = sc_load(path, j->rec.ps_key);
+    ID3D12PipelineState* p = NULL;
+    if (vsb && psb) {
+        D3D12_INPUT_ELEMENT_DESC il[16];
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+        memset(&pd, 0, sizeof pd);
+        pd.pRootSignature = s_d3d.vp_root_sig;
+        pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
+        pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
+        pd.PS.pShaderBytecode = psb->lpVtbl->GetBufferPointer(psb);
+        pd.PS.BytecodeLength  = psb->lpVtbl->GetBufferSize(psb);
+        vp_fp_fill_pd(&pd, il, &j->rec);
+        if (FAILED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+                s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&p)))
+            p = NULL;
+    }
+    if (vsb) vsb->lpVtbl->Release(vsb);
+    if (psb) psb->lpVtbl->Release(psb);
+    AcquireSRWLockExclusive(&s_vpfp_lock);
+    if (p) { recipe_record_locked(&j->rec, p); p->lpVtbl->Release(p); }   /* the table keeps its own reference */
+    s_pw_done++;
+    if (p) s_pw_created++;
+    if (s_pw_done == s_pw_total)
+        fprintf(stderr, "[PSO-PREWARM] recipes=%u created=%u ms=%.1f\n",
+                (unsigned)s_pw_total, (unsigned)s_pw_created, (perf_now() - s_pw_t0) * 1000.0);
+    ReleaseSRWLockExclusive(&s_vpfp_lock);
+    free(j);
+}
+
 static DWORD WINAPI apso_worker(LPVOID arg)
 {
-    static int logged = 0;
+    static LONG logged = 0, cfail = 0;
     (void)arg;
     for (;;) {
         AsyncPsoJob* j;
@@ -3882,6 +4198,8 @@ static DWORD WINAPI apso_worker(LPVOID arg)
         s_apso_head = j->next;
         if (!s_apso_head) s_apso_tail = NULL;
         ReleaseSRWLockExclusive(&s_vpfp_lock);
+
+        if (j->kind == APSO_JOB_PREWARM) { apso_run_prewarm(j); continue; }
 
         ID3D12PipelineState* p = NULL;
         HRESULT hr = S_OK;
@@ -3895,9 +4213,7 @@ static DWORD WINAPI apso_worker(LPVOID arg)
             if (FAILED(hr) || !pb) {
                 compile_ok = 0;
                 InterlockedIncrement(&s_apso_compile_fail);
-                static int cfail = 0;
-                if (cfail < 16) {
-                    cfail++;
+                if (InterlockedIncrement(&cfail) <= 16) {
                     const char* msg = "?";
                     int ml = 0;
                     if (e) { msg = (const char*)e->lpVtbl->GetBufferPointer(e); ml = (int)e->lpVtbl->GetBufferSize(e); }
@@ -3917,11 +4233,9 @@ static DWORD WINAPI apso_worker(LPVOID arg)
                     s_d3d.device, &j->pd, &IID_ID3D12PipelineState, (void**)&p);
                 const double ms = (perf_now() - t0) * 1000.0;
                 if (FAILED(hr)) p = NULL;
-                if (logged < 64 && (FAILED(hr) || ms >= 20.0)) {
-                    logged++;
+                if ((FAILED(hr) || ms >= 20.0) && InterlockedIncrement(&logged) <= 64)
                     fprintf(stderr, "[PSO-ASYNC] fp=0x%08X create_ms=%.1f hr=0x%08lX\n",
                             j->fp_addr, ms, (unsigned long)hr);
-                }
             }
             if (pb) pb->lpVtbl->Release(pb);
         }
@@ -3931,6 +4245,7 @@ static DWORD WINAPI apso_worker(LPVOID arg)
         AcquireSRWLockExclusive(&s_vpfp_lock);
         {   /* the entry may have been evicted meanwhile: then nobody wants p */
             int found = 0;
+            if (p && j->recipe_on) recipe_record_locked(&j->rec, p);   /* Round 42: the table's own reference */
             for (int i = 0; i < s_d3d.vp_fp_n; i++) {
                 if (s_d3d.vp_fp[i].job != j->ticket) continue;
                 s_vpfp_mut++;            /* a pending NULL became a PSO: prepass results and memos must re-resolve */
@@ -3941,27 +4256,34 @@ static DWORD WINAPI apso_worker(LPVOID arg)
             }
             if (!found && p) p->lpVtbl->Release(p);
         }
+        if (s_apso_inflight > 0) s_apso_inflight--;
+        WakeAllConditionVariable(&s_apso_done_cv);   /* Round 42: apso_wait_frame may be waiting for this job */
         ReleaseSRWLockExclusive(&s_vpfp_lock);
         free(j);
     }
     return 0;
 }
 
-/* Called on the render thread before every lookup. Starts the worker once. */
+/* Called on the render thread before every lookup. Starts the worker pool once. */
 static void apso_init_once(void)
 {
     if (s_apso_started) return;
     s_apso_started = 1;
     InitializeSRWLock(&s_vpfp_lock);
     InitializeConditionVariable(&s_apso_cv);
+    InitializeConditionVariable(&s_apso_done_cv);
     if (apso_enabled()) {
-        s_apso_thread = CreateThread(NULL, 0, apso_worker, NULL, 0, NULL);
-        if (!s_apso_thread) s_apso_on = 0;   /* no thread: stay synchronous */
-        /* Round 29: the background D3DCompile must never take a core from the SPURS barrier threads, PPU threads
-         * or the render thread. At normal priority, one compile on a 6-core Series S starved the sixth SPURS
-         * peer for ~5 s (the GETLLAR freezes). Below-normal lets Windows run it only on a spare core. */
-        if (s_apso_thread) SetThreadPriority(s_apso_thread, THREAD_PRIORITY_BELOW_NORMAL);
-        fprintf(stderr, "[PSO-ASYNC] worker %s\n", s_apso_thread ? "started" : "failed");
+        /* Round 42: the workers run at NORMAL priority. The Round 29 BELOW_NORMAL demotion let a worker hold a lock
+         * a NORMAL thread waited on (priority inversion); with three workers the compiles finish inside a frame. */
+        const int want = apso_worker_count();
+        for (int i = 0; i < want && s_apso_nthreads < APSO_MAX_WORKERS; i++) {
+            HANDLE th = CreateThread(NULL, 0, apso_worker, NULL, 0, NULL);
+            if (!th) break;
+            s_apso_threads[s_apso_nthreads++] = th;
+        }
+        if (!s_apso_nthreads) s_apso_on = 0;   /* no thread: stay synchronous */
+        fprintf(stderr, "[PSO-ASYNC] %d worker(s) %s\n", s_apso_nthreads,
+                s_apso_nthreads ? "started" : "failed");
     }
 }
 
@@ -3971,26 +4293,32 @@ static void apso_enqueue_locked(AsyncPsoJob* j)
     j->next = NULL;
     if (s_apso_tail) s_apso_tail->next = j; else s_apso_head = j;
     s_apso_tail = j;
+    if (j->kind == APSO_JOB_FP) s_apso_inflight++;
     WakeConditionVariable(&s_apso_cv);
 }
 
-/* Backend shutdown: stop the worker and wait for an in-flight create. Queued
- * jobs are dropped (their blobs leak at process exit, which is acceptable). */
+/* Backend shutdown: stop the workers and wait for in-flight creates. Queued jobs are dropped (their blobs leak at
+ * process exit, which is acceptable). Round 42: all workers are joined, and the recipe table lets go of its PSOs. */
 static void apso_shutdown(void)
 {
-    if (s_apso_thread) {
+    if (s_apso_nthreads) {
         AcquireSRWLockExclusive(&s_vpfp_lock);
         s_apso_quit = 1;
         WakeAllConditionVariable(&s_apso_cv);
         ReleaseSRWLockExclusive(&s_vpfp_lock);
-        WaitForSingleObject(s_apso_thread, INFINITE);
-        CloseHandle(s_apso_thread);
-        s_apso_thread = NULL;
+        for (int i = 0; i < s_apso_nthreads; i++) {
+            WaitForSingleObject(s_apso_threads[i], INFINITE);
+            CloseHandle(s_apso_threads[i]);
+            s_apso_threads[i] = NULL;
+        }
+        s_apso_nthreads = 0;
     }
-    /* The worker has stopped: jobs still queued were never compiled. Release what they own. */
+    /* The workers have stopped: jobs still queued were never compiled. Release what they own. */
     AcquireSRWLockExclusive(&s_vpfp_lock);
     AsyncPsoJob* j = s_apso_head;
     s_apso_head = NULL; s_apso_tail = NULL;
+    s_apso_inflight = 0;
+    recipe_table_release_locked();
     ReleaseSRWLockExclusive(&s_vpfp_lock);
     while (j) {
         AsyncPsoJob* next = j->next;
@@ -3999,6 +4327,83 @@ static void apso_shutdown(void)
         free(j);
         j = next;
     }
+}
+
+/* Round 42: at backend init, once vp_root_sig exists. Reads <DES_SHADER_CACHE_DIR>/pso_recipes.bin (at most
+ * RSX_PSO_RECIPE_CAP recipes) and queues one prewarm job per recipe on the worker pool. The file is written from
+ * now on, whether or not the prewarm runs. DES_PSO_PREWARM=0 turns the prewarm off (default on with a cache dir). */
+static void pso_prewarm_start(void)
+{
+    const char* dir = getenv("DES_SHADER_CACHE_DIR");
+    if (!dir || !*dir) return;   /* no cache dir: no file, no prewarm */
+    snprintf(s_recipe_dir, sizeof s_recipe_dir, "%s", dir);
+    s_recipe_dir_set = 1;
+    const char* pe = getenv("DES_PSO_PREWARM");
+    if (pe ? (atoi(pe) == 0) : 0) return;
+    apso_init_once();
+    if (!apso_enabled()) {
+        fprintf(stderr, "[PSO-PREWARM] off: needs the worker pool (DES_ASYNC_PSO=0)\n");
+        return;
+    }
+    char path[640];
+    recipe_file_path(path, sizeof path);
+    RsxPsoRecipe* list = (RsxPsoRecipe*)malloc(sizeof(RsxPsoRecipe) * RSX_PSO_RECIPE_CAP);
+    uint8_t* buf = NULL;
+    size_t len = 0, rej = 0;
+    u32 n = 0;
+    FILE* f = fopen(path, "rb");
+    if (f) {
+        if (fseek(f, 0, SEEK_END) == 0) {
+            const long sz = ftell(f);
+            if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
+                buf = (uint8_t*)malloc((size_t)sz);
+                if (buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz) len = (size_t)sz;
+                else { free(buf); buf = NULL; }
+            }
+        }
+        fclose(f);
+    }
+    if (list && buf) n = (u32)rsx_pso_recipe_stream_load(buf, len, list, RSX_PSO_RECIPE_CAP, &rej);
+    if (!list) { free(buf); return; }
+    fprintf(stderr, "[PSO-PREWARM] file: %u recipe(s), %u rejected record(s)\n", (unsigned)n, (unsigned)rej);
+
+    AcquireSRWLockExclusive(&s_vpfp_lock);
+    if (rej) recipe_file_rewrite(list, n);
+    u32 queued = 0;
+    for (u32 i = 0; i < n; i++) {
+        recipe_known_locked(&list[i]);
+        AsyncPsoJob* j = (AsyncPsoJob*)calloc(1, sizeof *j);
+        if (!j) continue;
+        j->kind = APSO_JOB_PREWARM;
+        j->rec = list[i];
+        apso_enqueue_locked(j);
+        queued++;
+    }
+    s_pw_total = queued; s_pw_created = 0; s_pw_done = 0; s_pw_t0 = perf_now();
+    if (!queued)
+        fprintf(stderr, "[PSO-PREWARM] recipes=0 created=0 ms=0.0\n");
+    ReleaseSRWLockExclusive(&s_vpfp_lock);
+    free(buf);
+    free(list);
+}
+
+/* Round 42: before execute, a frame gives the guest-FP PSOs still compiling a bounded wait (DES_APSO_WAIT_MS,
+ * default 8 ms), so a draw whose shader was requested this frame is drawn with it, not skipped. The wait ends as
+ * soon as no guest-FP job is in flight. */
+static void apso_wait_frame(void)
+{
+    const u32 budget = apso_wait_budget_ms();
+    if (!budget || !s_apso_started || !apso_enabled()) return;
+    AcquireSRWLockExclusive(&s_vpfp_lock);
+    if (s_apso_inflight > 0) {
+        const double end = perf_now() + (double)budget / 1000.0;
+        for (;;) {
+            const double left = end - perf_now();
+            if (s_apso_inflight <= 0 || left <= 0.0) break;
+            SleepConditionVariableSRW(&s_apso_done_cv, &s_vpfp_lock, (DWORD)(left * 1000.0) + 1u, 0);
+        }
+    }
+    ReleaseSRWLockExclusive(&s_vpfp_lock);
 }
 
 /* Field-for-field key equality of the PSO cache (everything that selects a
@@ -4730,6 +5135,34 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
                         fp_addr, su, shadow[su].func, shadow[su].linear,
                         shadow[su].unnormalized, 10);
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
+    /* Round 42: the pipeline's recipe -- every input the descriptor reads, plus the two shader keys. CMASK_FORCE
+     * is applied before the recipe is taken, so the recipe holds exactly what was built. */
+    /* Guest colour write mask (RGBA nibble, already D3D-ordered). cmask is 0xF
+     * by default (unset colour_mask register decodes to all-on); a literal 0
+     * therefore means the guest EXPLICITLY masked every channel -- a depth-only
+     * pass (e.g. DeferredShading's shadow-map generation). Honour it: forcing 0
+     * back to 0xF splatters the depth pass's fragment colour onto the target. */
+    /* CMASK_FORCE=1: ignore the guest colour mask (write RGBA on every draw).
+     * A mis-decoded mask makes geometry rasterize correctly and write nothing,
+     * which is indistinguishable from "the draw never happened". */
+    { static int _cf = -1; if (_cf < 0) _cf = getenv("CMASK_FORCE") ? 1 : 0;
+      if (_cf) cmask = 0xF; }
+    RsxPsoRecipe rec;
+    memset(&rec, 0, sizeof rec);
+    rec.vs_key = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) ? s_d3d.vp_vs[vs_idx].vs_dxbc_key : s_vp_primary_vs_key;
+    rec.ps_key = sc_key_of("ps_5_0", hlsl, strlen(hlsl));
+    rec.zs = zs; rec.po = po_key; rec.blend = blend; rec.rtfmt = (u32)rtfmt;
+    rec.nrt = (uint8_t)nrt; rec.cmask = (uint8_t)(cmask & 0xFu); rec.cull = (uint8_t)(cull & 7u);
+    rec.vbkt = (uint8_t)vbkt;
+    const int recipe_on = (force == 0 && rec.vs_key != 0);
+    if (recipe_on) {
+        /* A recipe the prewarm (or an earlier compile) already built: hand back its PSO, no compile. */
+        ID3D12PipelineState* known = NULL;
+        AcquireSRWLockShared(&s_vpfp_lock);
+        known = recipe_lookup_addref_locked(&rec);
+        ReleaseSRWLockShared(&s_vpfp_lock);
+        if (known) { pso = known; goto store; }
+    }
     /* DES_ASYNC_PSO: the compile moves to apso_worker (job->hlsl). The render thread keeps the
      * HLSL generation above and the descriptions below, and does no D3DCompile and no disk I/O. */
     const int async_fp = apso_enabled();
@@ -4751,13 +5184,6 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
     }
 
     D3D12_INPUT_ELEMENT_DESC il[16];
-    for (int _i = 0; _i < 16; _i++) {
-        il[_i].SemanticName = "ATTR"; il[_i].SemanticIndex = _i;
-        il[_i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT; il[_i].InputSlot = 0;
-        il[_i].AlignedByteOffset = (UINT)(_i * 16);
-        il[_i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-        il[_i].InstanceDataStepRate = 0;
-    }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
     pd.pRootSignature = s_d3d.vp_root_sig;
     pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
@@ -4766,114 +5192,7 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
         pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
         pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
     }
-    pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = rsx_vtx_slots(vbkt);   /* Round 30 */
-    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    /* Guest face culling. CULL_OFF=1 forces double-sided, the old
-     * unconditional behaviour -- geometry that vanishes under culling is a
-     * winding/front-face problem, not a missing draw. */
-    { static int _co = -1; if (_co < 0) _co = getenv("CULL_OFF") ? 1 : 0;
-      pd.RasterizerState.CullMode = (!_co && (cull & 1u))
-          ? ((cull & 2u) ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK)
-          : D3D12_CULL_MODE_NONE;
-      /* Front-face sense, proven on Xbox (6bb058c: without CULL_OFF the
-       * corridor's side walls AND floor vanish together; CULL_OFF restores
-       * them -- a global winding mirror, not per-primitive damage). The VP
-       * epilogue hands D3D an UNFLIPPED NDC (vp_posscale y = +1, positive
-       * viewport height: NDC +1 = screen top), so screen-space winding is
-       * the MIRROR of the guest's y-up authored winding: a face the game
-       * winds CCW arrives CW on screen, so D3D must be told front = CW
-       * (FrontCounterClockwise = FALSE) for a guest front_face of CCW.
-       * rsx_live_draw.c:1680 takes the sense STRAIGHT only because its
-       * epilogue Y-negates ("mirrors winding" -- same result, other sign);
-       * RPCS3 evaluates facing in its y-up window behind a y-negating
-       * viewport, likewise equivalent. CULL_FLIP=1 restores the old
-       * inverted sense for A/B. */
-      static int _cfl = -1; if (_cfl < 0) _cfl = getenv("CULL_FLIP") ? 1 : 0;
-      pd.RasterizerState.FrontCounterClockwise =
-          (((cull & 4u) ? 1 : 0) ^ _cfl) ? FALSE : TRUE; }
-    /* Polygon offset -> rasterizer (shadow acne / coplanar decal z-fight).
-     * D3D12's integer DepthBias counts the depth format's own smallest
-     * resolvable step -- the same unit RSX/GCM bias is written in (Z24), so
-     * the guest's units cast straight across; the factor becomes
-     * SlopeScaledDepthBias as a full float (no quantisation, unlike packing
-     * into a narrow key). po_key==0 = the topology's enable was off: both
-     * fields keep their zero-init = offset disabled, byte-identical PSO.
-     * NaN terms read0, matching the draw engine (rsx_draw_engine.c:4853). */
-    if (po_key) {
-        u32 _fw = (u32)(po_key >> 32), _bw = (u32)po_key;
-        float _f, _b;
-        memcpy(&_f, &_fw, sizeof _f);
-        memcpy(&_b, &_bw, sizeof _b);
-        if (_f != _f) _f = 0.0f;
-        if (_b != _b) _b = 0.0f;
-        pd.RasterizerState.DepthBias = (INT)_b;
-        pd.RasterizerState.SlopeScaledDepthBias = _f;
-    }
-    /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
-     * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
-     * light accumulation is additive ONE,ONE. */
-    pd.BlendState.RenderTarget[0].BlendEnable    = (blend & 1) ? TRUE : FALSE;
-    pd.BlendState.RenderTarget[0].SrcBlend       = (blend & 1) ? (D3D12_BLEND)((blend >> 1)  & 0x1F) : D3D12_BLEND_ONE;
-    pd.BlendState.RenderTarget[0].DestBlend      = (blend & 1) ? (D3D12_BLEND)((blend >> 6)  & 0x1F) : D3D12_BLEND_ZERO;
-    pd.BlendState.RenderTarget[0].BlendOp        = (blend & 1) ? (D3D12_BLEND_OP)((blend >> 21) & 0x7) : D3D12_BLEND_OP_ADD;
-    pd.BlendState.RenderTarget[0].SrcBlendAlpha  = (blend & 1) ? (D3D12_BLEND)((blend >> 11) & 0x1F) : D3D12_BLEND_ONE;
-    pd.BlendState.RenderTarget[0].DestBlendAlpha = (blend & 1) ? (D3D12_BLEND)((blend >> 16) & 0x1F) : D3D12_BLEND_ZERO;
-    pd.BlendState.RenderTarget[0].BlendOpAlpha   = (blend & 1) ? (D3D12_BLEND_OP)((blend >> 24) & 0x7) : D3D12_BLEND_OP_ADD;
-    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    pd.SampleMask = UINT_MAX;
-    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    pd.NumRenderTargets = (UINT)nrt;
-    for (int _r = 0; _r < nrt; _r++) {
-        pd.RTVFormats[_r] = rtfmt;
-        /* Zero-init leaves RenderTargetWriteMask 0 on secondary targets --
-         * every MRT-B write would be masked off. Mirror RT0's blend state. */
-        pd.BlendState.RenderTarget[_r] = pd.BlendState.RenderTarget[0];
-    }
-    /* Guest colour write mask (RGBA nibble, already D3D-ordered). cmask is 0xF
-     * by default (unset colour_mask register decodes to all-on); a literal 0
-     * therefore means the guest EXPLICITLY masked every channel -- a depth-only
-     * pass (e.g. DeferredShading's shadow-map generation). Honour it: forcing 0
-     * back to 0xF splatters the depth pass's fragment colour onto the target. */
-    /* CMASK_FORCE=1: ignore the guest colour mask (write RGBA on every draw).
-     * A mis-decoded mask makes geometry rasterize correctly and write nothing,
-     * which is indistinguishable from "the draw never happened". */
-    { static int _cf = -1; if (_cf < 0) _cf = getenv("CMASK_FORCE") ? 1 : 0;
-      if (_cf) cmask = 0xF; }
-    for (int _r = 0; _r < nrt; _r++)
-        pd.BlendState.RenderTarget[_r].RenderTargetWriteMask = (UINT8)(cmask & 0xF);
-    pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-    /* Guest depth/stencil state (rsx_zs_key). This was a fixed LESS_EQUAL
-     * depth test with writes and no stencil, whatever the title set: God of
-     * War HD's stencil shadow volumes then marked nothing and its shadow pass,
-     * a full-screen reverse-subtract quad meant only for the marked pixels,
-     * darkened the whole frame. */
-    {
-        D3D12_DEPTH_STENCIL_DESC* ds = &pd.DepthStencilState;
-        ds->DepthEnable    = (zs & 1u) ? TRUE : FALSE;
-        ds->DepthWriteMask = (zs & 2u) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-        ds->DepthFunc      = (D3D12_COMPARISON_FUNC)(((zs >> 2) & 7u) + 1u);
-        ds->StencilEnable  = (zs & (1u << 5)) ? TRUE : FALSE;
-        ds->StencilReadMask  = (UINT8)(zs >> 32);
-        ds->StencilWriteMask = (UINT8)(zs >> 40);
-        ds->FrontFace.StencilFunc        = (D3D12_COMPARISON_FUNC)(((zs >> 6) & 7u) + 1u);
-        ds->FrontFace.StencilFailOp      = (D3D12_STENCIL_OP)(((zs >> 9) & 7u) + 1u);
-        ds->FrontFace.StencilDepthFailOp = (D3D12_STENCIL_OP)(((zs >> 12) & 7u) + 1u);
-        ds->FrontFace.StencilPassOp      = (D3D12_STENCIL_OP)(((zs >> 15) & 7u) + 1u);
-        ds->BackFace.StencilFunc         = (D3D12_COMPARISON_FUNC)(((zs >> 18) & 7u) + 1u);
-        ds->BackFace.StencilFailOp       = (D3D12_STENCIL_OP)(((zs >> 21) & 7u) + 1u);
-        ds->BackFace.StencilDepthFailOp  = (D3D12_STENCIL_OP)(((zs >> 24) & 7u) + 1u);
-        ds->BackFace.StencilPassOp       = (D3D12_STENCIL_OP)(((zs >> 27) & 7u) + 1u);
-    }
-    /* DEPTH_OFF=1: drop the depth test for guest-FP draws, so submission order
-     * alone decides what is on top. Paired with DRAW_LAST_TEX this puts one
-     * object in front of everything and answers "is it merely occluded?" --
-     * which reordering alone cannot, because a relocated draw still fails the
-     * depth test against whatever is already in the buffer. Diagnostic. */
-    { static int doff = -1;
-      if (doff < 0) { const char* e = getenv("DEPTH_OFF"); doff = e ? atoi(e) : 0; }
-      if (doff) { pd.DepthStencilState.DepthEnable = FALSE;
-                  pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
-    pd.SampleDesc.Count = 1;
+    vp_fp_fill_pd(&pd, il, &rec);   /* Round 42: the descriptor, shared with the recipe prewarm */
 
     if (async_fp) {
         /* The job owns a copy of the finished HLSL. On OOM the key is negative-cached (pso == NULL):
@@ -4895,6 +5214,9 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
             aj->hlsl = hcopy;
             aj->hlsl_len = hl;
             aj->next = NULL;
+            aj->kind = APSO_JOB_FP;
+            aj->recipe_on = recipe_on;
+            aj->rec = rec;
             async_job = aj;
             InterlockedIncrement(&s_apso_submitted);
             goto store;
@@ -4965,6 +5287,11 @@ static ID3D12PipelineState* vp_get_fp_pso_slow(int vs_idx, u32 fp_addr, u32 blen
     }
     { static int _ok=0; if (PS3_LOG_FIRST(_ok, 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
     rdoc_name((ID3D12Object*)pso, "pso fp 0x%08X ucode %08X vs %d", fp_addr, uhash, vs_idx);
+    if (recipe_on) {   /* Round 42: the table takes its own reference; the entry below keeps this one */
+        AcquireSRWLockExclusive(&s_vpfp_lock);
+        recipe_record_locked(&rec, pso);
+        ReleaseSRWLockExclusive(&s_vpfp_lock);
+    }
 
 store:   /* fail paths arrive with pso == NULL; the entry below still gets
           * stored, so the next draw with this key hits and returns NULL
@@ -8953,6 +9280,9 @@ prep_reuse_done:
         }
         if (perf_on()) s_perf_pso += perf_now() - _ps0;
     }
+
+    /* Round 42: guest-FP PSOs still compiling get a bounded wait (DES_APSO_WAIT_MS) so their draws are not skipped. */
+    apso_wait_frame();
 
     /* Transition render target to RENDER_TARGET state */
     D3D12_RESOURCE_BARRIER barrier = {0};

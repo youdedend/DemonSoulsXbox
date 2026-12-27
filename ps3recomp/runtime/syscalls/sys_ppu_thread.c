@@ -967,8 +967,23 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * each miss is an audible gap. A mild boost, not TIME_CRITICAL: these
      * threads sleep between polls.
      * ponytail: two host levels only; map the full range if a title needs it. */
+#ifdef PS3RECOMP_UWP
+    /* Round 42: on UWP only the guest's top priority (0) is boosted. A prio 80/100 Havok thread that
+     * ABOVE_NORMAL-boosts and busy-spins usleep(1) starved the SPU workers it waits on (priority inversion,
+     * 4.7-5.7 s freezes on Series S). DES_PPU_PRIO_BOOST=1 restores the < 256 range. */
+    {
+        static int s_boost_all = -1;
+        if (s_boost_all < 0) {
+            const char* pb = getenv("DES_PPU_PRIO_BOOST");
+            s_boost_all = (pb && pb[0] == '1') ? 1 : 0;
+        }
+        if (priority == 0 || (s_boost_all && priority < 256))
+            SetThreadPriority(t->host_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+#else
     if (priority < 256)
         SetThreadPriority(t->host_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
 #else
     /* Same reservation, for the same reason. This is the HOST stack the
      * recompiled C frames run on, not the guest stack (allocated above out of

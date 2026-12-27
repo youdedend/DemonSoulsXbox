@@ -1137,6 +1137,30 @@ else:
                   "iff aligned and allowed, raw quadword guard, SSSE3 VBYTE helpers bit-identical to the scalar loops "
                   "(" + (_pg_r.stdout.strip() or _pg_r.stderr.strip()[-300:]) + ")")
     _sh.rmtree(_pg_out, ignore_errors=True)
+# Round 42: the guest-FP PSO recipe codec (libs/video/rsx_pso_recipe.h) is pure C. Its host test runs under
+# ASan+UBSan with -Werror, and the backend must actually use the header (the prewarm and the dedup file rely on it).
+check(exists("ps3recomp/libs/video/rsx_pso_recipe.h") and exists("ps3recomp/libs/video/tests/test_pso_recipe.c"),
+      "rsx_pso_recipe.h and its host test are present")
+check("#include \"rsx_pso_recipe.h\"" in read(os.path.join(ROOT, "ps3recomp", "libs", "video", "rsx_d3d12_backend.c")),
+      "rsx_d3d12_backend.c includes the PSO recipe codec")
+_pr_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _pr_cc is None:
+    print("  skip no host C compiler; test_pso_recipe not run")
+else:
+    _pr_dir = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests")
+    _pr_out = _tf.mkdtemp(prefix="pso_recipe_")
+    _pr_exe = os.path.join(_pr_out, "test_pso_recipe")
+    _pr_b = subprocess.run([_pr_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        os.path.join(_pr_dir, "test_pso_recipe.c"), "-o", _pr_exe, "-lm"], capture_output=True, text=True)
+    if _pr_b.returncode != 0:
+        check(False, "test_pso_recipe did not compile: " + _pr_b.stderr.strip()[:500])
+    else:
+        _pr_r = subprocess.run([_pr_exe], capture_output=True, text=True, timeout=300)
+        check(_pr_r.returncode == 0, "test_pso_recipe: hash and equality sensitive to every field, codec round trip, "
+              "dedup, corrupt and truncated records rejected (" + (_pr_r.stdout.strip() or _pr_r.stderr.strip()[-300:]) + ")")
+    _sh.rmtree(_pr_out, ignore_errors=True)
 print()
 print("== VP vertex strides (4/8/16 slots) and VCACHE byte hash: host gates ==")
 _vtx_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")

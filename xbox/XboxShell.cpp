@@ -2098,7 +2098,7 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     def("HITCH_MS", "100");
     def("AUDIO_RATE", "1");
     def("DES_DISPQ_BATCH", "1");
-    def("SPU_DISPQ_WAIT", "1");   // Round 41: back to "1". Adaptive "2" let an idle dispatcher hold a core on the 6-core Series S (Round 40 freezes)
+    def("SPU_DISPQ_WAIT", "2");   // Round 42: back to adaptive "2" now that spu-job[6] runs at NORMAL priority (Round 41 had "1")
     def("PS3_VERBOSE", m_ui.settings().verboseLogging ? "1" : "0");
 
     if (eboot_path.empty()) {
