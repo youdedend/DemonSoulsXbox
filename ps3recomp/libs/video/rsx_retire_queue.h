@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define RSX_RETIRE_CAP 512u
+#define RSX_RETIRE_CAP 4096u   /* Round 45: was 512; a 7,000-draw frame could exceed 512 open-frame retirements */
 
 typedef void (*rsx_retire_release_fn)(void* obj);
 

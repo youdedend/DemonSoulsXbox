@@ -12,9 +12,9 @@ static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 /* Log of released objects, in release order. */
-static void* s_log[4096];
+static void* s_log[RSX_RETIRE_CAP];
 static unsigned s_nlog;
-static void rec_release(void* obj) { if (s_nlog < 4096) s_log[s_nlog++] = obj; }
+static void rec_release(void* obj) { if (s_nlog < RSX_RETIRE_CAP) s_log[s_nlog++] = obj; }
 static void reset_log(void) { s_nlog = 0; }
 
 #define OBJ(i) ((void*)(uintptr_t)((i) + 1))   /* distinct non-NULL pointers */
@@ -137,8 +137,29 @@ static void test_pending(void)
     CHECK(s_log[1] == OBJ(1) && s_log[2] == OBJ(3) && q.count == 0);
 }
 
+/* Round 45: the cap covers a 7,000-draw frame. Fill it with pending entries (one open frame), check the full
+ * rejection, stamp, and drain in order. */
+static void test_capacity(void)
+{
+    RsxRetireQueue q; rsx_retire_init(&q);
+    CHECK(RSX_RETIRE_CAP >= 4096u);
+    reset_log();
+    for (unsigned i = 0; i < RSX_RETIRE_CAP; i++)
+        CHECK(rsx_retire_push(&q, OBJ(i), RSX_RETIRE_PENDING) == 1);
+    CHECK(q.count == RSX_RETIRE_CAP);
+    CHECK(rsx_retire_pending_count(&q) == RSX_RETIRE_CAP);
+    CHECK(rsx_retire_push(&q, OBJ(RSX_RETIRE_CAP), 1) == 0);
+    CHECK(rsx_retire_drain(&q, 1000, rec_release) == 0);       /* pending: never released early */
+    CHECK(rsx_retire_stamp_pending(&q, 7) == RSX_RETIRE_CAP);
+    CHECK(rsx_retire_drain(&q, 6, rec_release) == 0);          /* stamped 7: not complete yet */
+    CHECK(rsx_retire_drain(&q, 7, rec_release) == RSX_RETIRE_CAP);
+    CHECK(s_nlog == RSX_RETIRE_CAP && s_log[0] == OBJ(0) && s_log[RSX_RETIRE_CAP - 1] == OBJ(RSX_RETIRE_CAP - 1));
+    CHECK(q.count == 0);
+}
+
 int main(void)
 {
+    test_capacity();
     test_pending();
     test_order_and_partial();
     test_full_ring();

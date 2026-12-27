@@ -8638,6 +8638,7 @@ static void zp_frame_submitted(u64 fence_value)
 
 static int render_frame_body(void)
 {
+    extern int cellGcmOffsetIsDisplay(u32 offset);   /* Round 45: display-buffer match for SCREEN_AS_TEX */
     memset(s_draw_pso_ok, 0, sizeof s_draw_pso_ok);   /* Round 29: no prepass result carries into this frame */
     /* Overlay Present may have advanced the chain an odd number of times.
      * Resync BEFORE choosing the allocator, fence or transition resource. */
@@ -9225,8 +9226,11 @@ static int render_frame_body(void)
                 }
             }
             /* Display-sized sampler source -> the rendered frame. */
+            /* Round 45: a display buffer is matched by its offset (cellGcmOffsetIsDisplay), so this works at any output
+             * resolution. The host-size test is kept for the 720p-native case. A 1280x720 UI texture at 1080p fails both. */
             if (dr->tex[_u].set && s_screen_copy &&
-                dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height) {
+                (cellGcmOffsetIsDisplay(dr->tex[_u].raw) ||
+                 (dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height))) {
                 static int en = -1;
                 if (en < 0) { const char* e = getenv("SCREEN_AS_TEX"); en = e ? atoi(e) : 1; }
                 if (en) {
@@ -9674,6 +9678,9 @@ prep_reuse_done:
             D3D12_CPU_DESCRIPTOR_HANDLE cur_dsv = dsv_handle;
             double _rec0 = perf_on() ? perf_now() : 0.0;
             int seen_small_vp = 0, captured = 0;
+            /* Round 45: dr->vp_w/vp_h are guest pixels (CUR_RST->viewport_w). Compare them with the guest display
+             * width, not the host back buffer, which is larger at DES_RES>1. Equal to s_d3d.width at 720p-native. */
+            const u32 gdw = (CUR_RST && CUR_RST->surface_clip_w) ? CUR_RST->surface_clip_w : s_d3d.width;
             /* Task 2b: GPU virtual addresses of the fixed per-frame buffers, read
              * once here instead of per draw (these resources are not replaced
              * inside the draw loop). */
@@ -9727,12 +9734,12 @@ prep_reuse_done:
                  * into a region of the same target) finish here -- snapshot
                  * before the full-screen scene overwrites them. */
                 if (!dr->is_clear) {
-                    if (dr->vp_w && dr->vp_w < s_d3d.width) {
+                    if (dr->vp_w && dr->vp_w < gdw) {
                         seen_small_vp = 1;
                         subvp_note(dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h);
                     }
                     else if (seen_small_vp && !captured &&
-                             dr->vp_w == s_d3d.width && dr->rt_off == 0) {
+                             dr->vp_w == gdw && dr->rt_off == 0) {
                         captured = 1;
                         screen_copy_capture(fi);
                         subvp_capture(fi);
@@ -11562,39 +11569,56 @@ static u32 vp_input_mask(const rsx_state* st)
         return 0xFFFFu;
     s_vim_calls++;
     const u32 len = st->vp_ucode_bytes;
+    /* Round 45: 1-entry fast path in front of the set memo (same key contract as vp_get_vs: the same state object,
+     * an unchanged vp_ucode_gen and the same byte extent). The mask does not depend on transform_program_start:
+     * the analysis reads the ucode from offset 0 (as before), so no start field is needed. */
+    static const rsx_state* s_vim_last_st = NULL;
+    static u32 s_vim_last_gen = 0, s_vim_last_bytes = 0, s_vim_last_mask = 0;
+    static int s_vim_last_valid = 0;
+    if (s_vim_last_valid && st == s_vim_last_st && st->vp_ucode_gen == s_vim_last_gen && len == s_vim_last_bytes) {
+        s_vim_hit++;
+        return s_vim_last_mask;
+    }
+    u32 mask;
     if (len > VIM_KEEP) {   /* too big to memoise: analyse every time, as before the memo */
         s_vim_analyze++;
         rsx_vp_input_analysis a = {0xFFFFu, 0};
         const int ni = rsx_vp_analyze_inputs(st->vp_ucode, len, &a);
         if (ni <= 0 || !a.exact) s_vim_inexact++;
-        return (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
-    }
-    /* FNV-1a over the ucode words, bit-mixed (murmur finaliser) into the set index. */
-    u64 h = 1469598103934665603ull;
-    for (u32 q = 0; q < len; q++) { h ^= st->vp_ucode[q]; h *= 1099511628211ull; }
-    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
-    const u32 set = (u32)(h & (VIM_SETS - 1));
-    clock_tick++;
-    for (int w = 0; w < VIM_WAYS; w++) {
-        if (way[set][w].len == len && memcmp(store[set][w], st->vp_ucode, len) == 0) {
+        mask = (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
+    } else {
+        /* Round 45: rsx_vc_hash_bytes (four-lane) replaces the byte-serial FNV loop; the murmur finaliser stays.
+         * The hash only picks the set, so the returned mask is unaffected. */
+        u64 h = rsx_vc_hash_bytes(st->vp_ucode, len, 1469598103934665603ull);
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+        const u32 set = (u32)(h & (VIM_SETS - 1));
+        clock_tick++;
+        int hit = -1;
+        for (int w = 0; w < VIM_WAYS; w++) {
+            if (way[set][w].len == len && memcmp(store[set][w], st->vp_ucode, len) == 0) { hit = w; break; }
+        }
+        if (hit >= 0) {
             s_vim_hit++;
-            way[set][w].stamp = clock_tick;
-            return way[set][w].mask;
+            way[set][hit].stamp = clock_tick;
+            mask = way[set][hit].mask;
+        } else {
+            s_vim_analyze++;
+            rsx_vp_input_analysis a = {0xFFFFu, 0};
+            const int ni = rsx_vp_analyze_inputs(st->vp_ucode, len, &a);
+            if (ni <= 0 || !a.exact) s_vim_inexact++;
+            mask = (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
+            /* Replace the least-recently-used way of the set. */
+            int victim = 0;
+            for (int w = 1; w < VIM_WAYS; w++)
+                if (way[set][w].stamp < way[set][victim].stamp) victim = w;
+            memcpy(store[set][victim], st->vp_ucode, len);
+            way[set][victim].len = len;
+            way[set][victim].mask = mask;
+            way[set][victim].stamp = clock_tick;
         }
     }
-    s_vim_analyze++;
-    rsx_vp_input_analysis a = {0xFFFFu, 0};
-    const int ni = rsx_vp_analyze_inputs(st->vp_ucode, len, &a);
-    if (ni <= 0 || !a.exact) s_vim_inexact++;
-    const u32 mask = (ni > 0 && a.exact && a.input_mask) ? a.input_mask : 0xFFFFu;
-    /* Replace the least-recently-used way of the set. */
-    int victim = 0;
-    for (int w = 1; w < VIM_WAYS; w++)
-        if (way[set][w].stamp < way[set][victim].stamp) victim = w;
-    memcpy(store[set][victim], st->vp_ucode, len);
-    way[set][victim].len = len;
-    way[set][victim].mask = mask;
-    way[set][victim].stamp = clock_tick;
+    s_vim_last_st = st; s_vim_last_gen = st->vp_ucode_gen;
+    s_vim_last_bytes = len; s_vim_last_mask = mask; s_vim_last_valid = 1;
     return mask;
 }
 

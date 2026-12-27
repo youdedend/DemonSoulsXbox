@@ -206,8 +206,19 @@ static void test_disabled_and_clamp(void)
     spu_active_configure(2);
 }
 
+/* Round 45: the built-in default. UWP (Series S, 3 cores / 6 SMT) is 3; everything else is 0 (off). */
+static void test_env_default(void)
+{
+#ifdef PS3RECOMP_UWP
+    CHECK(spu_active_env_default() == 3);
+#else
+    CHECK(spu_active_env_default() == 0);
+#endif
+}
+
 int main(void)
 {
+    test_env_default();
     test_idempotent();
     test_disabled_and_clamp();
     test_peak();

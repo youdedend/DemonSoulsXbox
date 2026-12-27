@@ -1,6 +1,8 @@
 /* spu_active_cap.h - DES_SPU_MAX_ACTIVE: a counting limit on how many SPU tasks run at once.
  *
- * On UWP the default is 5, the PS3's five SPURS SPUs. Six or more concurrent spu-job threads on the 3-core Series S
+ * On UWP the default is 3 (Round 45: was 5). The Series S has 3 cores / 6 SMT threads, and synth2 takes one at
+ * ABOVE_NORMAL; 3 active SPU tasks leave two SMT threads for main, HighGraphics, Havok PPU, RSX FIFO and the render thread,
+ * while still above the measured ~260% total SPURS demand. Six or more concurrent spu-job threads on the 3-core Series S
  * starved the Havok PPU thread and the main thread, so the limit is the cap of actual SPU execution. DES_SPU_MAX_ACTIVE=0
  * turns it off (every call is then a no-op); the value is clamped to 0..32. Elsewhere the default is 0.
  *
@@ -49,7 +51,7 @@ static inline void spu_active_configure(int cap)
 static inline int spu_active_env_default(void)
 {
 #ifdef PS3RECOMP_UWP
-    return 5;
+    return 3;   /* Round 45: 5 -> 3 (see header comment). DES_SPU_MAX_ACTIVE=<N> still overrides. */
 #else
     return 0;
 #endif
