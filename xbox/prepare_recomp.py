@@ -228,6 +228,31 @@ def run_lift_opt(lifted, repo, work):
     return validate_sources(dst)
 
 
+def run_spu_opt(spu, repo, work):
+    """Run the post-lift SPU passes (tools/spu_opt.py) on the lifted SPU tree, into a copy. DES_SPU_OPT=0 opts out.
+
+    lr_wait (Havok spu_0006..0009, fix 144), dispq (dispatcher spu_0001: fix 145 wait and fix 111 light wrch) and
+    synth2 (spu_0010: the native gain-ramp and mixer fast paths, fix 152). The copy is deterministic. Guest
+    identifiers go to the private log only; CI prints the spu_opt: count line.
+    """
+    global STAGE
+    if os.environ.get('DES_SPU_OPT', '1') == '0':
+        print('spu_opt: DES_SPU_OPT=0, lifted SPU code used as generated')
+        return spu
+    STAGE = 'spu_opt'
+    dst = work / 'spu_opt'
+    log_path = work / 'spu_opt-private.log'
+    started = time.monotonic()
+    with log_path.open('wb') as log:
+        subprocess.run([sys.executable, str(repo / 'tools/spu_opt.py'), str(spu), str(dst)],
+                       check=True, stdout=log, stderr=subprocess.STDOUT)
+    for line in log_path.read_text(encoding='utf-8', errors='replace').splitlines():
+        if line.startswith('spu_opt: '):
+            print(line)
+    print('spu_opt: %.1f s' % (time.monotonic() - started))
+    return validate_spu(dst)
+
+
 def main():
     global STAGE
     repo = Path(__file__).resolve().parents[1]
@@ -315,6 +340,8 @@ def main():
                 if not inventory.get('programs'):
                     (work / 'spu/spu_workloads.c').unlink(missing_ok=True)
             spu = validate_spu(output if archive_url else work / 'spu')
+            if spu is not None:
+                spu = run_spu_opt(spu, repo, work)
             selected = run_lift_opt(selected, repo, work)
         finally:
             payload.unlink(missing_ok=True)

@@ -272,6 +272,48 @@ int main() {
                 subprocess.run([str(exe)], check=True, timeout=10)
 
 
+    def test_run_spu_opt_counts_private_log_and_opt_out(self):
+        import contextlib
+        import io
+        repo = Path(__file__).resolve().parents[2]
+        body = ('#include "spu_recomp.h"\n'
+                'void spu_func_00002000(spu_context* ctx) {\n'
+                'loc_00002C20:\n    ctx->gpr[8] = spu_ls_read32(ctx, 4);\n'
+                'loc_000063C8:\n    ctx->gpr[9] = spu_ls_read128(ctx, 16);\n}\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'spu'
+            image = root / 'spu_0010_at_01818080'
+            image.mkdir(parents=True)
+            (root / 'spu_workloads.c').write_text('/* registry */\n')
+            (image / 'spu_recomp.h').write_text('#pragma once\n#include "../../runtime/spu/spu_context.h"\n')
+            (image / 'spu_recomp.c').write_text(body)
+            work = Path(tmp) / 'work'
+            work.mkdir()
+            out = io.StringIO()
+            with patch.dict(os.environ, {'DES_SPU_OPT': '1'}), contextlib.redirect_stdout(out):
+                result = p.run_spu_opt(root, repo, work)
+            self.assertEqual(result, work / 'spu_opt')
+            lines = out.getvalue().splitlines()
+            self.assertTrue(lines and all(line.startswith('spu_opt: ') for line in lines), lines)
+            counts = [line for line in lines if line.startswith('spu_opt: files=')]
+            self.assertEqual(len(counts), 1)
+            self.assertIn('synth2_ramp=1 synth2_mix=1', counts[0])
+            self.assertNotIn(str(root), out.getvalue())
+            log = (work / 'spu_opt-private.log').read_text()
+            self.assertIn('spu_opt: files=', log)
+            self.assertIn('spu_synth2_ramp_passes(ctx);', (work / 'spu_opt/spu_0010_at_01818080/spu_recomp.c').read_text())
+            self.assertEqual(body, (image / 'spu_recomp.c').read_text())  # source never modified
+
+            opt_out = Path(tmp) / 'opt_out'
+            opt_out.mkdir()
+            out2 = io.StringIO()
+            with patch.dict(os.environ, {'DES_SPU_OPT': '0'}), contextlib.redirect_stdout(out2):
+                self.assertEqual(p.run_spu_opt(root, repo, opt_out), root)
+            self.assertFalse((opt_out / 'spu_opt').exists())
+            self.assertFalse((opt_out / 'spu_opt-private.log').exists())
+            self.assertTrue(out2.getvalue().startswith('spu_opt: DES_SPU_OPT=0'))
+
+
 
 if __name__ == '__main__':
     unittest.main()

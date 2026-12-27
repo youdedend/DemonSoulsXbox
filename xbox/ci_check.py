@@ -193,6 +193,45 @@ _lo = subprocess.run([sys.executable, "-m", "unittest", "test_lift_opt"],
 check(_lo.returncode == 0, "lift_opt unit tests pass: " + (_lo.stderr.strip().splitlines() or [""])[-1][:200])
 
 print()
+print("== Post-lift SPU passes: tools/spu_opt.py (lr_wait, dispq, synth2; idempotent, deterministic, count-only) ==")
+_so = subprocess.run([sys.executable, "-m", "unittest", "test_spu_opt"],
+                     cwd=os.path.join(ROOT, "tools", "tests"), capture_output=True, text=True)
+check(_so.returncode == 0, "spu_opt unit tests pass: " + (_so.stderr.strip().splitlines() or [""])[-1][:200])
+
+print()
+print("== SPU synth2 fast paths: gain ramp and mixer bit-exact vs the reference loops (10,000+ randomized cases) ==")
+# runtime/spu/spu_synth2_fast.h (NOTES fix 152). Kill switches SYNTH2_RAMP / SYNTH2_MIX are checked in their own runs.
+_sy_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _sy_cc is None:
+    print("  skip no host C compiler; synth2 fast-path test not run")
+else:
+    _sdir = os.path.join(ROOT, "ps3recomp", "runtime", "spu")
+    _sexe = os.path.join(_sdir, "tests", ".synth2_fast_test_bin")
+    # -Wno-maybe-uninitialized: a pre-existing gcc -O1 false positive inside spu_helpers.h (spu__fma_s, mx/ex).
+    # test_spu_helpers.c hits the same two diagnostics under -Werror; this header and this test raise none.
+    _sb = subprocess.run([_sy_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-maybe-uninitialized", "-O1",
+                          "-I" + _sdir, "-I" + os.path.join(_sdir, ".."), "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+                          "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+                          os.path.join(_sdir, "tests", "test_spu_synth2_fast.c"), "-o", _sexe, "-lm"],
+                         capture_output=True, text=True)
+    if _sb.returncode != 0:
+        check(False, "synth2 fast-path test did not compile: " + _sb.stderr.strip()[:400])
+    else:
+        _sr = subprocess.run([_sexe], capture_output=True, text=True, timeout=300)
+        _sr_ramp = subprocess.run([_sexe, "ramp-off"], capture_output=True, text=True, timeout=60,
+                                  env=dict(os.environ, SYNTH2_RAMP="0"))
+        _sr_mix = subprocess.run([_sexe, "mix-off"], capture_output=True, text=True, timeout=60,
+                                 env=dict(os.environ, SYNTH2_MIX="0"))
+        check(_sr.returncode == 0 and "test_spu_synth2_fast: PASS" in _sr.stdout,
+              "synth2 fast paths bit-exact vs reference over 10,000 randomized ramp and mix cases")
+        check(_sr_ramp.returncode == 0 and "PASS" in _sr_ramp.stdout and _sr_mix.returncode == 0 and "PASS" in _sr_mix.stdout,
+              "synth2 kill switches SYNTH2_RAMP=0 and SYNTH2_MIX=0 leave their pass state untouched")
+        try:
+            os.remove(_sexe)
+        except OSError:
+            pass
+
+print()
 print("== Mod menu Teleport world table: Northern Limit 1 and 2 ==")
 # Host test of project/ds_modmenu_world.h (tables, names, Teleport > Worlds rows). Skipped if no host C++ compiler.
 if _cc is None:
