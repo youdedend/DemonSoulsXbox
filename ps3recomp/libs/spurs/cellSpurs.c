@@ -892,16 +892,36 @@ static int spurs_guest_range_valid(u32 ea, u32 bytes)
  * Taskset
  * =====================================================================*/
 
-/* Round 36: maxContention for SPURS workloads and tasksets. 0 (also an unreadable 9th argument) gets the default 4.
- * The result is clamped to [1, 4] on PS3RECOMP_UWP (XBOX_LANDMINES.md #18: at most 4 cores on Series S) and to
- * [1, 6] elsewhere. */
+/* maxContention cap for SPURS workloads and tasksets. DES_SPURS_MAX_CONT=1..6 sets it (des.ini applies it as an
+ * environment variable). Unset: 1 on PS3RECOMP_UWP, where a 6-core Series S starved its main thread with the old
+ * cap of 4 (Round 40: 5 s freezes with 6-10 SPU jobs at 300-365% CPU), and 6 elsewhere. */
+static u32 spurs_maxc_cap(void)
+{
+    static volatile int s_cap = 0;   /* 0 = not read yet */
+    int c = s_cap;
+    if (c == 0) {
+        const char* e = getenv("DES_SPURS_MAX_CONT");
+        if (e && *e) {
+            long v = strtol(e, NULL, 10);
+            c = v < 1 ? 1 : (v > 6 ? 6 : (int)v);
+        } else {
+#ifdef PS3RECOMP_UWP
+            c = 1;
+#else
+            c = 6;
+#endif
+        }
+        s_cap = c;
+    }
+    return (u32)c;
+}
+
+/* Round 36: 0 (also an unreadable 9th argument) gets the default 4, then the result is clamped to [1, cap]. With
+ * cap 1 the answer is 1 whatever was asked. */
 static u32 spurs_clamp_maxc(u32 v)
 {
-#ifdef PS3RECOMP_UWP
-    const u32 hi = 4u;
-#else
-    const u32 hi = 6u;
-#endif
+    const u32 hi = spurs_maxc_cap();
+    if (hi == 1u) return 1u;
     if (!v) v = 4u;
     return v < 1u ? 1u : (v > hi ? hi : v);
 }
@@ -930,10 +950,9 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
                 spurs_ea, taskset_ea);
         return CELL_SPURS_CORE_ERROR_STAT;
     }
-    /* Round 36: the taskset runs on workload 0. The SDK taskset call does not take maxContention, so a zero here
-     * leaves the workload's value alone; a nonzero value is clamped and becomes the workload's contention limit. */
-    if (maxContention)
-        vm_base[spurs_ea + SPURS_WKL_MAXCONT + 0] = (u8)spurs_clamp_maxc(maxContention);
+    /* The SDK's cellSpursCreateTaskset takes no maxContention argument, so the value the caller passed is not a
+     * contention limit for workload 0 and is not written to the SPURS image. */
+    (void)maxContention;
 
     if (!spurs_guest_range_valid(taskset_ea, taskset_size))
         return (s32)0x8041090Du; /* host backing safety, before writes */
@@ -1510,7 +1529,7 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
             s_workloads[i].data = data;
             s_workloads[i].spurs_ea = spurs_ea;
             s_workloads[i].minContention = minContention;
-            s_workloads[i].maxContention = maxContention;
+            s_workloads[i].maxContention = spurs_clamp_maxc(maxContention ? maxContention : 1);
             s_workloads[i].readyCount = 0;
 
             if (priority_h)
@@ -1530,7 +1549,7 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
                 *(vm_base + info + 0x18 + b) = priority_h ? priority_h[b] : 1;
             *(vm_base + spurs_ea + SPURS_WKL_STATE1  + i) = 2;   /* runnable */
             *(vm_base + spurs_ea + SPURS_WKL_MINCONT + i) = (u8)(minContention ? minContention : 1);
-            *(vm_base + spurs_ea + SPURS_WKL_MAXCONT + i) = (u8)(maxContention ? maxContention : 1);
+            *(vm_base + spurs_ea + SPURS_WKL_MAXCONT + i) = (u8)spurs_clamp_maxc(maxContention ? maxContention : 1);
             vm_write32(spurs_ea + SPURS_WKL_ENABLED,
                        vm_read32(spurs_ea + SPURS_WKL_ENABLED) | (0x80000000u >> i));
             *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;

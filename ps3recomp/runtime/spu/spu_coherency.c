@@ -306,12 +306,16 @@ static struct { uint64_t bits; char pad[56]; } __attribute__((aligned(64))) s_co
 static inline uint64_t spu_coh_watch_bit(uint32_t line) { return 1ull << ((line >> 7) & 63); }
 
 
-/* ppu_loader.cpp defines these. A test that links this file without the loader leaves them NULL: the page
- * table then keeps its conservative fill (every access out of line), which is correct. */
-#if defined(__GNUC__) || defined(__clang__)
-extern void ppu_pgcls_mark_line(uint32_t ea) __attribute__((weak));
+/* ppu_loader.cpp defines ppu_pgcls_mark_line strongly. Where the loader is not linked the weak default is used
+ * and does nothing: the page table then keeps its conservative fill (every access out of line), which is correct.
+ * COFF has no weak symbols, so there the same default is bound through /alternatename (the pattern used for
+ * ppu_resv_break_line below). */
+#if defined(_MSC_VER)
+void ppu_pgcls_mark_line(uint32_t ea);
+void ppu_pgcls_mark_line_absent(uint32_t ea) { (void)ea; }
+#pragma comment(linker, "/alternatename:ppu_pgcls_mark_line=ppu_pgcls_mark_line_absent")
 #else
-extern void ppu_pgcls_mark_line(uint32_t ea);
+__attribute__((weak)) void ppu_pgcls_mark_line(uint32_t ea) { (void)ea; }
 #endif
 
 SPU_ALIGN64 unsigned long g_spu_lr_raise = 0;   /* Round 37: hot shared writer, own cache line */
@@ -326,7 +330,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     const unsigned char bit = (unsigned char)(1u << (line & 7));
     if (!(s_coh_bitmap[line >> 3] & bit)) {
         s_coh_bitmap[line >> 3] |= bit;
-        if (ppu_pgcls_mark_line) ppu_pgcls_mark_line(ea);   /* the PPU page table: this page's stores now go out of line */
+        ppu_pgcls_mark_line(ea);   /* the PPU page table: this page's stores now go out of line */
     }
     if (!g_spu_coh_bits)
         g_spu_coh_bits = s_coh_bitmap;

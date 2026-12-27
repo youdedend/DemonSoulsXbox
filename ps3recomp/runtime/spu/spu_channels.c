@@ -591,6 +591,16 @@ extern uint8_t* vm_base;
 /* Total PUTLLC attempts (all SPUs). The PM flow trace (spurs_policy.c) reads
  * the delta across one policy run to find the run that performed a claim. */
 SPU_ALIGN64 volatile unsigned g_spu_putllc_count = 0;
+/* ppu_pgcls_rebuild is defined strongly in ppu_loader.cpp. Without the loader the default does nothing (see
+ * spu_coherency.c for the COFF /alternatename form; ppu_hle.cpp documents why block-scope weak externs don't work). */
+#if defined(_MSC_VER)
+void ppu_pgcls_rebuild(void);
+void ppu_pgcls_rebuild_absent(void) { }
+#pragma comment(linker, "/alternatename:ppu_pgcls_rebuild=ppu_pgcls_rebuild_absent")
+#else
+__attribute__((weak)) void ppu_pgcls_rebuild(void) { }
+#endif
+
 /* PUTLLCs that hit the WATCHED sync line (g_barrier_sync_watch) -- isolates the
  * work-run on the stalled job queue from the dozen idle jobmanager instances. */
 SPU_ALIGN64 volatile unsigned g_spu_putllc_sync_hit = 0;
@@ -740,8 +750,7 @@ static SPU_NOINLINE_COLD void spu_atomic_diag_atom_ea(spu_context* ctx, uint32_t
       if (s_ae < 0) { const char* e = getenv("SPU_ATOM_EA");
         s_aea = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_ae = s_aea ? 1 : 0;
         if (s_ae == 1) { extern uint32_t g_barrier_sync_watch;
-            extern void ppu_pgcls_rebuild(void) __attribute__((weak));   /* ppu_loader.cpp; NULL without it */
-            g_barrier_sync_watch = s_aea; if (ppu_pgcls_rebuild) ppu_pgcls_rebuild(); } /* arm PUTLLC OK/FAIL verdict log */ }
+            g_barrier_sync_watch = s_aea; ppu_pgcls_rebuild(); } /* arm PUTLLC OK/FAIL verdict log */ }
       if (s_ae == 1 && ((uint32_t)ea & ~127u) == s_aea) {
           static int _n = 0, s_cap = -1;
           /* SPU_ATOM_EA_MAX=<n>: lines to print (default 48, 0 = unlimited). */
