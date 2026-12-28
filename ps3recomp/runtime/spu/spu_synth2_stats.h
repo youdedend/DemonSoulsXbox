@@ -6,8 +6,8 @@
  * value that only grows, so a read may lag by a pass, and a delta is approximate by that much. Nothing reads them
  * for control, so no counter affects a result.
  *
- * The one definition is a weak (or selectany) object in this header, so the SPU header, lv2_register.c and the
- * standalone tests link against the same storage without a separate translation unit.
+ * The one definition is in lv2_register.c (the standalone tests define it themselves). No weak or selectany:
+ * clang-cl defines both _MSC_VER and __clang__, and a weak definition in every TU duplicated the symbol on COFF.
  *
  * rs_dec_reason[i] counts resampler declines (the native loop ran no pass) by guard index i, 1..20; the
  * numbering is in spu_synth2_fast.h (SPU_SYNTH2_RS_DEC_*). Index 0 is unused.
@@ -29,10 +29,7 @@ typedef struct spu_synth2_fast_stats {
     uint64_t rs_dec_reason[24];  /* declines by guard index (1..20) */
 } spu_synth2_fast_stats;
 
-#if defined(_MSC_VER) && !defined(__clang__)
-__declspec(selectany) spu_synth2_fast_stats g_spu_synth2_stats = {0};
-#else
-__attribute__((weak)) spu_synth2_fast_stats g_spu_synth2_stats = {0};
-#endif
+/* One definition for the whole program: lv2_register.c. Every other TU sees this extern declaration only. */
+extern spu_synth2_fast_stats g_spu_synth2_stats;
 
 #endif /* SPU_SYNTH2_STATS_H */

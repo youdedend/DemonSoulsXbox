@@ -28,6 +28,7 @@
 #include <string.h>
 
 volatile int g_spu_direct = 1;                  /* spu_context.h: extern, defined by spu_drain.c in the runtime */
+spu_synth2_fast_stats g_spu_synth2_stats;   /* spu_synth2_stats.h: extern; this test is its definition */
 uint8_t g_spu_stack_reset_hint[1024];          /* spu_channels.c in the runtime */
 
 static int checks, fails;
