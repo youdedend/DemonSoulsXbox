@@ -11,6 +11,7 @@
  */
 
 #include "../spu/spu_fp_env.h"   /* Round 37: FTZ/DAZ on SPU worker threads */
+#include "../spu/spu_synth2_stats.h"   /* synth2 fast-path counters, read by [SYNTH2-PROF] */
 #include <stdlib.h>   /* calloc, free */
 #include "ps3emu/nid.h"   /* ps3_compute_nid (static inline) */
 #include "lv2_syscall_table.h"
@@ -720,10 +721,36 @@ static void spu_spawn_host_thread(spu_thread_handle_t* out,
  * GetThreadTimes deltas, as a percent of one core. Started once, by the synth2
  * thread itself (a duplicated handle, since GetCurrentThread() is a pseudo-handle). */
 static HANDLE s_synth2_h;
+
+/* The fast-path counters over the last interval: fast(clr= rmp= mix=nat/port rs=nat/port dec= top_dec=).
+ * clr = Fix 59 clear calls, rmp = gain-ramp passes, mix = mixer passes (AVX2+FMA / portable), rs = resampler passes
+ * (native / portable), dec = resampler native declines, top_dec = the guard index (1..21, see spu_synth2_fast.h)
+ * that declined most often in the interval, 0 when none did. Approximate: the counters are not synchronized. */
+static void synth2_fast_print(const spu_synth2_fast_stats* now, const spu_synth2_fast_stats* last)
+{
+    unsigned top = 0;
+    uint64_t top_n = 0;
+    for (unsigned i = 1; i < 24; i++) {
+        const uint64_t d = now->rs_dec_reason[i] - last->rs_dec_reason[i];
+        if (d > top_n) { top_n = d; top = i; }
+    }
+    fprintf(stderr, " fast(clr=%llu rmp=%llu mix=%llu/%llu rs=%llu/%llu dec=%llu top_dec=%u)",
+            (unsigned long long)(now->clear_calls - last->clear_calls),
+            (unsigned long long)(now->ramp_passes - last->ramp_passes),
+            (unsigned long long)(now->mix_nat_passes - last->mix_nat_passes),
+            (unsigned long long)(now->mix_port_passes - last->mix_port_passes),
+            (unsigned long long)(now->rs_nat_passes - last->rs_nat_passes),
+            (unsigned long long)(now->rs_port_passes - last->rs_port_passes),
+            (unsigned long long)(now->rs_nat_declines - last->rs_nat_declines),
+            top);
+}
+
 static DWORD WINAPI synth2_prof_proc(LPVOID arg)
 {
     (void)arg;
     ULONGLONG last_cpu = 0, last_wall = GetTickCount64();
+    spu_synth2_fast_stats last_fast;
+    memcpy(&last_fast, &g_spu_synth2_stats, sizeof last_fast);
     for (;;) {
         Sleep(5000);
         FILETIME c, e, k, u;
@@ -731,12 +758,18 @@ static DWORD WINAPI synth2_prof_proc(LPVOID arg)
         ULONGLONG cpu = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) +
                         (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);   /* 100 ns units */
         ULONGLONG wall = GetTickCount64();
-        if (last_wall && wall > last_wall)
-            fprintf(stderr, "[SYNTH2-PROF] t=%llu cpu=%.1f%% of one core over %.1f s\n",
+        spu_synth2_fast_stats now_fast;
+        memcpy(&now_fast, &g_spu_synth2_stats, sizeof now_fast);
+        if (last_wall && wall > last_wall) {
+            fprintf(stderr, "[SYNTH2-PROF] t=%llu cpu=%.1f%% of one core over %.1f s",
                     (unsigned long long)wall,
                     (double)(cpu - last_cpu) / 10000.0 * 100.0 / (double)(wall - last_wall),
                     (double)(wall - last_wall) / 1000.0);
+            synth2_fast_print(&now_fast, &last_fast);
+            fprintf(stderr, "\n");
+        }
         last_cpu = cpu; last_wall = wall;
+        last_fast = now_fast;
     }
     return 0;
 }

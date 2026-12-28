@@ -17,9 +17,9 @@ import spu_opt  # noqa: E402
 
 COUNT_RE = re.compile(
     r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+ "
-    r"synth2_resample=\d+ poll_wait=\d+$")
+    r"synth2_resample=\d+ synth2_clear=\d+ poll_wait=\d+$")
 ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0,
-        "poll_wait": 0}
+        "synth2_clear": 0, "poll_wait": 0}
 
 # Names as spu_program_pipeline.py makes them: spu_ + sha256 of the image.
 SHA_SYNTH = "spu_" + hashlib.sha256(b"synth2").hexdigest()
@@ -36,6 +36,17 @@ loc_00002C20:
     ctx->gpr[8] = spu_ls_read32(ctx, 4);
 loc_000063C8:
     ctx->gpr[9] = spu_ls_read128(ctx, 16);
+}
+"""
+
+# Fix 59: the byte-clear loop at 00000AC4 (the lifted loop label sits after the prologue).
+CLEAR_BODY = """#include "spu_helpers.h"
+#include "spu_recomp.h"
+void spu_func_00000AC4(spu_context* ctx) {
+    ctx->gpr[6] = spu_ai(ctx->gpr[6], 1);
+loc_00000AC4:
+    ctx->gpr[5] = spu_ai(ctx->gpr[5], 1);
+    if (ctx->gpr[5]._u32[0] != 112) goto loc_00000AC4;
 }
 """
 
@@ -259,6 +270,40 @@ class SpuOptTest(unittest.TestCase):
         self.assertEqual(c["synth2_resample"], 1)
         self.assertIn("spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */", read(dst, "spu_0010_at_01818080"))
 
+    # --- synth2 Fix 59 clear: spu_synth2_clear_passes before the 00000AC4 loop label -----------------------
+
+    def test_synth2_clear_call_goes_before_the_loop_label(self):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: CLEAR_BODY}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["synth2_clear"], 1)
+        text = read(dst, SHA_SYNTH)
+        self.assertIn("    ctx->gpr[6] = spu_ai(ctx->gpr[6], 1);\n    spu_synth2_clear_passes(ctx);\nloc_00000AC4:\n", text)
+        self.assertEqual(text.count("spu_synth2_clear_passes(ctx);"), 1)
+        self.assertIn('#include "spu_synth2_fast.h"', text)
+        # the loop's back-edge still targets the label, so the clear call runs once, at entry
+        self.assertIn("goto loc_00000AC4;", text)
+
+    def test_synth2_clear_not_applied_outside_the_synth2_image(self):
+        src = self._tree({SHA_OTHER: CLEAR_BODY})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["synth2_clear"], 0)
+        self.assertNotIn("spu_synth2_clear_passes", read(dst, SHA_OTHER))
+        self.assertEqual(read(src, SHA_OTHER), read(dst, SHA_OTHER))
+
+    def test_synth2_clear_is_idempotent(self):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: CLEAR_BODY}, reg)
+        first = self.tmp / "first"
+        second = self.tmp / "second"
+        self._run(src, first)
+        c2 = self._run(first, second)
+        self.assertEqual(c2["synth2_clear"], 0)
+        self.assertEqual(read(second, SHA_SYNTH).count("spu_synth2_clear_passes(ctx);"), 1)
+        self.assertEqual(snapshot(first), snapshot(second))
+
     # --- lr_wait: Fix 144, structural, exact SPU_RdEventStat ----------------------------------------------
 
     def test_lr_wait_rewrites_only_the_semaphore_read_and_keeps_mfc_rdatomicstat(self):
@@ -394,7 +439,7 @@ class SpuOptTest(unittest.TestCase):
         c1 = self._run(src, first)
         self.assertEqual({k: v for k, v in c1.items() if k != "files"},
                          {"lr_wait": 1, "dispq_wait": 1, "wrch_light": 1, "synth2_ramp": 1, "synth2_mix": 1,
-                          "synth2_resample": 0, "poll_wait": 0})
+                          "synth2_resample": 0, "synth2_clear": 0, "poll_wait": 0})
         c2 = self._run(first, second)
         self.assertEqual({k: v for k, v in c2.items() if k != "files"}, ZERO)
         self.assertEqual(snapshot(first), snapshot(second))
@@ -425,7 +470,7 @@ class SpuOptTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], COUNT_RE)
         self.assertNotIn(str(self.tmp), proc.stdout)
-        self.assertIn("synth2_ramp=1 synth2_mix=1 synth2_resample=0 poll_wait=0", lines[0])
+        self.assertIn("synth2_ramp=1 synth2_mix=1 synth2_resample=0 synth2_clear=0 poll_wait=0", lines[0])
 
     def test_cli_failure_is_generic_and_nonzero(self):
         missing = self.tmp / "does_not_exist"

@@ -222,6 +222,10 @@ else:
                                   env=dict(os.environ, SYNTH2_RAMP="0"))
         _sr_mix = subprocess.run([_sexe, "mix-off"], capture_output=True, text=True, timeout=60,
                                  env=dict(os.environ, SYNTH2_MIX="0"))
+        _sr_clr = subprocess.run([_sexe, "clear-off"], capture_output=True, text=True, timeout=60,
+                                 env=dict(os.environ, SYNTH2_CLEAR="0"))
+        check(_sr_clr.returncode == 0 and "PASS" in _sr_clr.stdout,
+              "synth2 kill switch SYNTH2_CLEAR=0 leaves the Fix 59 clear pass state untouched")
         _sr_res = subprocess.run([_sexe, "resample-off"], capture_output=True, text=True, timeout=60,
                                  env=dict(os.environ, SYNTH2_RESAMPLE="0"))
         check(_sr.returncode == 0 and "test_spu_synth2_fast: PASS" in _sr.stdout,

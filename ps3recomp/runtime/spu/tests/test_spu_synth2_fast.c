@@ -461,9 +461,97 @@ static int resample_off_check(spu_context* base)
     return fails == 0;
 }
 
+
+/* ---- Fix 59: the byte-clear loop at 00000AC4 ----------------------------------------------------------------- */
+
+/* The lifted loop, one byte per pass: LS[r4 + r5] = r7's preferred byte, r5 += 1, until r5 == 112. */
+static void ref_clear_loop(spu_context* ctx)
+{
+    const uint8_t b = ctx->gpr[7]._u8[SPU_W(3)];
+    while (ctx->gpr[5]._u32[0] < 112u) {
+        ctx->ls[(ctx->gpr[4]._u32[0] + ctx->gpr[5]._u32[0]) & SPU_LS_MASK] = b;
+        for (int j = 0; j < 4; j++) ctx->gpr[5]._u32[j] += 1u;
+    }
+}
+
+static int same_full_state(const spu_context* a, const spu_context* b)
+{
+    return memcmp(a->ls_store, b->ls_store, sizeof a->ls_store) == 0 && memcmp(a->gpr, b->gpr, sizeof a->gpr) == 0;
+}
+
+/* One case: r5 in 0..112 (or random), a base that may wrap, a random byte in r7's preferred slot, and the
+ * diagnostic gate either settled to 0 or armed. Fast path then the reference finish must equal the reference alone. */
+static void run_clear_cases(spu_context* base, int ncases, int* nfast)
+{
+    for (int i = 0; i < ncases; i++) {
+        spu_context* A = new_ctx();
+        spu_context* B = new_ctx();
+        copy_ctx(A, base);
+        copy_ctx(B, base);
+        uint32_t r5 = (i % 3 == 0) ? (uint32_t)(i / 3) % 113u : rnd32() % 113u;
+        uint32_t base4 = (rnd32() % 3u == 0) ? (SPU_LS_MASK - (rnd32() % 40u)) : rnd32();
+        if (rnd32() % 4u == 0) base4 &= ~0xFu;
+        for (int j = 0; j < 4; j++) { A->gpr[5]._u32[j] = r5; B->gpr[5]._u32[j] = r5; }
+        for (int j = 0; j < 4; j++) { A->gpr[4]._u32[j] = base4; B->gpr[4]._u32[j] = base4; }
+        for (int q = 0; q < 4; q++) {
+            const uint32_t w = rnd32();
+            A->gpr[7]._u32[q] = w; B->gpr[7]._u32[q] = w;
+        }
+        g_spu_ls_wdiag = 0;
+        spu_synth2_clear_passes(A);
+        if (A->gpr[5]._u32[0] != r5) (*nfast)++;
+        ref_clear_loop(A);
+        ref_clear_loop(B);
+        CHECK(same_full_state(A, B));
+        free(A); free(B);
+    }
+
+    /* the write diagnostic armed: the fast path does nothing (the lifted loop runs every pass itself) */
+    {
+        spu_context* A = new_ctx();
+        spu_context* snap = new_ctx();
+        copy_ctx(A, base);
+        for (int j = 0; j < 4; j++) A->gpr[5]._u32[j] = 3u;
+        copy_ctx(snap, A);
+        g_spu_ls_wdiag = 1;
+        spu_synth2_clear_passes(A);
+        CHECK(same_full_state(A, snap));
+        g_spu_ls_wdiag = 0;
+        free(A); free(snap);
+    }
+}
+
+/* SYNTH2_CLEAR=0 (its own process): the clear pass leaves the state alone. */
+static int clear_off_check(spu_context* base)
+{
+    spu_context* c = new_ctx();
+    spu_context* snap = new_ctx();
+    for (int i = 0; i < 200; i++) {
+        copy_ctx(c, base);
+        for (int j = 0; j < 4; j++) c->gpr[5]._u32[j] = rnd32() % 112u;
+        copy_ctx(snap, c);
+        spu_synth2_clear_passes(c);
+        CHECK(same_full_state(c, snap));
+    }
+    free(c); free(snap);
+    return fails == 0;
+}
+
 int main(int argc, char** argv)
 {
     const char* mode = argc > 1 ? argv[1] : "";
+    if (strcmp(mode, "clear-off") == 0) {
+        setenv("SYNTH2_CLEAR", "0", 1);
+        spu_context* base = new_ctx();
+        for (uint32_t i = 0; i < sizeof base->ls_store; i += 4) spu_ls_write32(base, i, rnd32());
+        for (int j = 0; j < 128; j++) for (int q = 0; q < 4; q++) base->gpr[j]._u32[q] = rnd32();
+        g_spu_ls_rdiag = 0;
+        g_spu_ls_wdiag = 0;
+        CHECK(clear_off_check(base));
+        free(base);
+        printf("test_spu_synth2_fast clear-off: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
+        return fails ? 1 : 0;
+    }
     if (strcmp(mode, "resample-off") == 0) {
         setenv("SYNTH2_RESAMPLE", "0", 1);
         spu_context* base = new_ctx();
@@ -525,6 +613,11 @@ int main(int argc, char** argv)
         free(F); free(snap);
     }
 
+    int nclr = 0, nclr_fast = 0;
+    run_clear_cases(base, 6000, &nclr_fast);
+    nclr = 6000;
+    CHECK(nclr_fast > 0);                                  /* the fast path ran in some of the cases */
+
     int nres = 0, nres_native = 0, nres_passes = 0;
     run_resample_cases(base, 6000, &nres_native, &nres_passes);
     nres = 6000;
@@ -535,6 +628,7 @@ int main(int argc, char** argv)
     /* The first line is matched verbatim by xbox/ci_check.py ("test_spu_synth2_fast: PASS"); keep its format. */
     printf("test_spu_synth2_fast: %s (%d checks, %d failures; %d ramp cases, %d mix cases)\n",
            fails ? "FAIL" : "PASS", checks, fails, nramp, nmix);
+    printf("  clear: %d cases, fast path ran in %d\n", nclr, nclr_fast);
     printf("  resample: %d cases, native ran in %d (%d passes), native then portable == portable\n",
            nres, nres_native, nres_passes);
     printf("  mode: %s, %s\n",

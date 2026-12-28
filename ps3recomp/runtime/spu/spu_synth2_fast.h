@@ -33,6 +33,7 @@
 #define SPU_SYNTH2_FAST_H
 
 #include "spu_helpers.h"
+#include "spu_synth2_stats.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -107,6 +108,7 @@ static inline void spu_synth2_ramp_passes(spu_context* ctx)
         spu_synth2_tail_mul(ctx, p0 + 4u * k, m - k, G._u32[0]);
     }
     ctx->gpr[5] = G;
+    g_spu_synth2_stats.ramp_passes += m;
     for (int j = 0; j < 4; j++) {
         ctx->gpr[7]._u32[j] += 4u * m;
         ctx->gpr[8]._u32[j] -= m;
@@ -261,9 +263,10 @@ static inline void spu_synth2_mix_run(spu_context* ctx, uint32_t a6, uint32_t a7
         const char* e = getenv("SYNTH2_MIX_NATIVE");
         native = !(e && e[0] == '0') && spu_synth2_avx2_fma();
     }
-    if (native) { spu_synth2_mix_native(ctx, a6, a7, k); return; }
+    if (native) { spu_synth2_mix_native(ctx, a6, a7, k); g_spu_synth2_stats.mix_nat_passes += k; return; }
 #endif
     spu_synth2_mix_portable(ctx, a6, a7, k);
+    g_spu_synth2_stats.mix_port_passes += k;
 }
 
 static inline void spu_synth2_mix_passes(spu_context* ctx)
@@ -301,7 +304,38 @@ static inline void spu_synth2_mix_passes(spu_context* ctx)
  * pass rewrites them before any read). Build flags: no global -mfma; the native function carries its own
  * target("avx2,fma") attribute and is noinline. */
 
+/* Fix 59 (NOTES): the lifted byte-clear loop at 00000AC4 (synth2 clears 112 bytes of a voice block, one byte
+ * per pass; ~30% of synth2 with many voices). Its passes are plain byte stores up to the last one, so this runs
+ * every pass but the last (r5 .. 110) in C and advances r5 to match; the lifted code then runs the final pass
+ * (r5 = 111) and the loop exit, so LS and every register leave the loop exactly as before.
+ * Skipped while an LS write diagnostic is armed or r5 is past the last pass. SYNTH2_CLEAR=0 turns it off. */
+static inline void spu_synth2_clear_passes(spu_context* ctx)
+{
+    static int on = -1;
+    if (!spu_synth2_flag(&on, "SYNTH2_CLEAR")) return;
+    const uint32_t r5 = ctx->gpr[5]._u32[0];
+    if (r5 >= 111u || g_spu_ls_wdiag != 0) return;
+    const uint32_t base = ctx->gpr[4]._u32[0];
+    const uint8_t b = ctx->gpr[7]._u8[SPU_W(3)];          /* cbx inserts r7's preferred byte */
+    for (uint32_t i = r5; i < 111u; i++) ctx->ls[(base + i) & SPU_LS_MASK] = b;
+    const uint32_t k = 111u - r5;
+    for (int j = 0; j < 4; j++) ctx->gpr[5]._u32[j] += k;
+    g_spu_synth2_stats.clear_calls++;
+    g_spu_synth2_stats.clear_bytes += k;
+}
+
 /* Hop gate: the pass would tail-call 1120 / 1090 / FB0 through SPU_DIRECT. Without tail calls, always 0. */
+/* Resampler decline reasons: spu_synth2_rs_dec(i) records guard i and returns 0. 1..14: entry guards in the
+ * native loop; 15..20: the first pass stopped (the lifted code runs it); 21: no AVX2+FMA on this host (the
+ * native loop is not tried). */
+#define SPU_SYNTH2_RS_DEC_NO_AVX2 21u
+static inline unsigned spu_synth2_rs_dec(unsigned reason)
+{
+    g_spu_synth2_stats.rs_nat_declines++;
+    g_spu_synth2_stats.rs_dec_reason[reason < 24u ? reason : 0u]++;
+    return 0;
+}
+
 static inline int spu_synth2_hop_ok(const spu_context* ctx, uint32_t pc)
 {
 #ifdef SPU_DIRECT_TAILCALLS
@@ -441,36 +475,36 @@ __attribute__((noinline, target("avx2,fma")))
 static unsigned spu_synth2_resample_native(spu_context* ctx)
 {
     u128* const g = ctx->gpr;
-    if (g_spu_ls_rdiag | g_spu_ls_wdiag) return 0;
-    if (ctx->ls != ctx->ls_store) return 0;
-    if (!spu_synth2_hop_ok(ctx, 0x1120) || !spu_synth2_hop_ok(ctx, 0x1090) || !spu_synth2_hop_ok(ctx, 0xFB0)) return 0;
+    if (g_spu_ls_rdiag | g_spu_ls_wdiag) return spu_synth2_rs_dec(1);
+    if (ctx->ls != ctx->ls_store) return spu_synth2_rs_dec(2);
+    if (!spu_synth2_hop_ok(ctx, 0x1120) || !spu_synth2_hop_ok(ctx, 0x1090) || !spu_synth2_hop_ok(ctx, 0xFB0)) return spu_synth2_rs_dec(3);
     if (!spu_synth2_rs_is_splat(g[88]) || !spu_synth2_rs_is_splat(g[89]) ||
-        !spu_synth2_rs_is_splat(g[91]) || !spu_synth2_rs_is_splat(g[93])) return 0;
+        !spu_synth2_rs_is_splat(g[91]) || !spu_synth2_rs_is_splat(g[93])) return spu_synth2_rs_dec(4);
     const uint32_t r80 = g[80]._u32[0], T = g[90]._u32[0], r1 = g[1]._u32[0], out0 = g[81]._u32[0];
     const uint32_t m = g[85]._u32[0] - g[92]._u32[0] - 1u;         /* passes before the r88 exit */
-    if (m == 0 || m > 4096u) return 0;
-    if ((r80 & 3u) | (T & 3u) | (r1 & 0xCu) | (out0 & 3u)) return 0;
-    if (r80 > SPU_LS_SIZE - 0xB0u || T > SPU_LS_SIZE - 0x810u || out0 > SPU_LS_SIZE - 16u - 4u * m) return 0;
+    if (m == 0 || m > 4096u) return spu_synth2_rs_dec(5);
+    if ((r80 & 3u) | (T & 3u) | (r1 & 0xCu) | (out0 & 3u)) return spu_synth2_rs_dec(6);
+    if (r80 > SPU_LS_SIZE - 0xB0u || T > SPU_LS_SIZE - 0x810u || out0 > SPU_LS_SIZE - 16u - 4u * m) return spu_synth2_rs_dec(7);
     const uint32_t qA0 = (r80 + 0xA0u) & ~15u, q90 = (r80 + 0x90u) & ~15u, qT = T & ~15u;
     const uint32_t oq = out0 & ~15u, on = ((out0 + 4u * m + 15u) & ~15u) - oq;
     if (spu_synth2_rs_ovl(oq, on, qT, 0x810u) || spu_synth2_rs_ovl(oq, on, (r80 + 0x10u) & ~15u, 0x90u) ||
         spu_synth2_rs_ovl(oq, on, qA0, 16u) || spu_synth2_rs_ovl(oq, on, q90, 16u) ||
-        spu_synth2_rs_ovl(qT, 0x810u, qA0, 16u) || spu_synth2_rs_ovl(qT, 0x810u, q90, 16u)) return 0;
+        spu_synth2_rs_ovl(qT, 0x810u, qA0, 16u) || spu_synth2_rs_ovl(qT, 0x810u, q90, 16u)) return spu_synth2_rs_dec(8);
     const uint32_t step = g[93]._u32[0], pos0 = g[89]._u32[0];
     const uint32_t es = step >> 23 & 0xFFu, ep = pos0 >> 23 & 0xFFu;
-    if ((step | pos0) >> 31) return 0;                                /* +0 or positive only */
-    if (step && (es == 0 || es == 255)) return 0;
-    if (pos0 && (ep == 0 || ep == 255)) return 0;
-    if (step && pos0 && (ep > es + 29u || es > ep + 29u)) return 0;
+    if ((step | pos0) >> 31) return spu_synth2_rs_dec(9);                                /* +0 or positive only */
+    if (step && (es == 0 || es == 255)) return spu_synth2_rs_dec(10);
+    if (pos0 && (ep == 0 || ep == 255)) return spu_synth2_rs_dec(10);
+    if (step && pos0 && (ep > es + 29u || es > ep + 29u)) return spu_synth2_rs_dec(11);
     double lim = 8388608.0;                                           /* cflts: pos * 256 < 2^31 */
     if (step && es < 120u) { const uint64_t b = (uint64_t)(es + 926u) << 52; memcpy(&lim, &b, 8); }  /* 2^(es-127+30) */
     uint32_t f = g[88]._u32[0];
-    if (f > 255u) return 0;
+    if (f > 255u) return spu_synth2_rs_dec(12);
     uint8_t* const ls = ctx->ls;
     uint32_t idx = spu_synth2_rs_lw(ls, q90);
-    if ((int32_t)idx < 0) return 0;
+    if ((int32_t)idx < 0) return spu_synth2_rs_dec(13);
     uint32_t h87 = g[87]._u32[0], h86 = g[86]._u32[0], h82 = g[82]._u32[0], h83 = g[83]._u32[0];
-    if (!spu_synth2_rs_samp_ok(h87) || !spu_synth2_rs_samp_ok(h86) || !spu_synth2_rs_samp_ok(h82) || !spu_synth2_rs_samp_ok(h83)) return 0;
+    if (!spu_synth2_rs_samp_ok(h87) || !spu_synth2_rs_samp_ok(h86) || !spu_synth2_rs_samp_ok(h82) || !spu_synth2_rs_samp_ok(h83)) return spu_synth2_rs_dec(14);
     const double dstep = step ? (double)spu_synth2_rs_bf(step) : 0.0;
     double dpos = pos0 ? (double)spu_synth2_rs_bf(pos0) : 0.0;
     uint32_t ip = g[91]._u32[0];
@@ -481,23 +515,24 @@ static unsigned spu_synth2_resample_native(spu_context* ctx)
     const volatile uint32_t* const v_es = &ctx->event_status;
     const volatile uint32_t* const v_em = &ctx->event_mask;
     unsigned k = 0;
+    unsigned why = 0;                                              /* first-pass break reason */
     const uint32_t csr = spu_synth2_rs_mxcsr_get();
     spu_synth2_rs_mxcsr_set(csr | 0xE040u);                           /* RZ | FTZ | DAZ */
     for (; k < m; k++) {
-        if (*v_ie && (*v_es & *v_em)) break;
+        if (*v_ie && (*v_es & *v_em)) { why = 15; break; }
         double np = dpos + dstep;
         { uint64_t u; memcpy(&u, &np, 8); u &= ~0x1FFFFFFFull; memcpy(&np, &u, 8); }   /* truncate to 24 bits */
-        if (np >= lim) break;
+        if (np >= lim) { why = 16; break; }
         const uint32_t fixed = (uint32_t)(int32_t)(np * 256.0);      /* cflts(r89, 165) */
         const uint32_t nip = (uint32_t)((int32_t)fixed >> 8), adv = nip - ip;
-        if (adv > 1u) break;                                           /* 2+ (or negative): portable */
-        if (adv && (int32_t)idx > 27) break;                           /* refill -> 12B8 */
+        if (adv > 1u) { why = 17; break; }                                           /* 2+ (or negative): portable */
+        if (adv && (int32_t)idx > 27) { why = 18; break; }                           /* refill -> 12B8 */
         const uint32_t r8 = T + 4u * f, r17 = T + 4u * (511u - f), r15 = T + 4u * (255u - f);
         const uint32_t c19 = spu_synth2_rs_lw(ls, r8 + 0x400u), c14 = spu_synth2_rs_lw(ls, r8);
         const uint32_t c4 = spu_synth2_rs_lw(ls, r17), c9 = spu_synth2_rs_lw(ls, r15);
         const uint32_t snew = spu_synth2_rs_lw(ls, fifo + 4u * idx);
-        if ((c19 | c14 | c4 | c9) & 0x40000000u) break;              /* |c| >= 2 or exponent 255 */
-        if (adv && !spu_synth2_rs_samp_ok(snew)) break;
+        if ((c19 | c14 | c4 | c9) & 0x40000000u) { why = 19; break; }              /* |c| >= 2 or exponent 255 */
+        if (adv && !spu_synth2_rs_samp_ok(snew)) { why = 20; break; }
         /* 1090: the A0 word, the filter, the output word */
         spu_synth2_rs_sw(ls, a0w, ip); a0prev = a0cur; a0cur = ip;
         const float f84 = spu_synth2_rs_mul(spu_synth2_rs_bf(h86), spu_synth2_rs_bf(c19));
@@ -514,7 +549,7 @@ static unsigned spu_synth2_resample_native(spu_context* ctx)
         idx += adv; nadv += adv; nfb0 += adv ^ 1u;
     }
     spu_synth2_rs_mxcsr_set(csr);
-    if (!k) return 0;
+    if (!k) return spu_synth2_rs_dec(why);
     /* write-back: what the lifted statements of the last pass leave */
     const uint32_t Ladv = ip - pip;
     u128 hv[8]; unsigned nh = 0;
@@ -570,6 +605,7 @@ static unsigned spu_synth2_resample_native(spu_context* ctx)
         g[67] = spu_ls_read128(ctx, g[68]._u32[0] + 0x10);
     }
     g[87] = H87; g[86] = H86; g[82] = H82; g[83] = H83;
+    g_spu_synth2_stats.rs_nat_passes += k;
     return k;
 }
 
@@ -592,9 +628,12 @@ static inline void spu_synth2_resample_passes(spu_context* ctx)
     }
     if (mode == 0) return;
 #ifdef SPU_SYNTH2_NATIVE_X86
-    if (mode == 2) (void)spu_synth2_resample_native(ctx);
+    if (mode == 2) {
+        if (spu_synth2_avx2_fma()) (void)spu_synth2_resample_native(ctx);
+        else (void)spu_synth2_rs_dec(SPU_SYNTH2_RS_DEC_NO_AVX2);   /* portable only on this host */
+    }
 #endif
-    (void)spu_synth2_resample_portable(ctx);
+    g_spu_synth2_stats.rs_port_passes += spu_synth2_resample_portable(ctx);
 }
 
 #ifdef __cplusplus

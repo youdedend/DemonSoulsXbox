@@ -39,7 +39,7 @@ Each pass is idempotent (its rewritten statements no longer match) and leaves a 
 
 Output: one count line on stdout, nothing else on success:
     spu_opt: files=<N> lr_wait=<A> dispq_wait=<B> wrch_light=<C> synth2_ramp=<D> synth2_mix=<E> synth2_resample=<R>
-             poll_wait=<F>
+             synth2_clear=<K> poll_wait=<F>
 No paths or symbol names are printed. Failures print one generic line to stderr and exit 1.
 """
 
@@ -89,6 +89,9 @@ RAMP_CALL = "spu_synth2_ramp_passes(ctx);"
 MIX_CALL = "spu_synth2_mix_passes(ctx);"
 RESAMPLE_CALL = "spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */"
 RESAMPLE_FN_RE = re.compile(r"^void \w*spu_func_00001090\(spu_context\* ctx\) \{$")
+CLEAR_CALL = "spu_synth2_clear_passes(ctx);"
+CLEAR_LABEL_RE = re.compile(r"^loc_00000AC4:")
+CLEAR_FN_RE = re.compile(r"^void \w*spu_func_00000AC4\(spu_context\* ctx\) \{$")
 
 
 def _indent(line):
@@ -267,6 +270,12 @@ def pass_synth2(lines, include_line):
 _NEVER_RE = re.compile(r"(?!)")   # no label: the resampler call goes after the function header
 
 
+def pass_synth2_clear(lines):
+    """Fix 59: the byte-clear loop at 00000AC4 in the synth2 TU. The call goes before the loop label (after the
+    prologue, so r4 / r5 / r7 are set), else after the function header. Returns 0 or 1; idempotent."""
+    return _insert_call_before_label_or_after_fn(lines, CLEAR_LABEL_RE, CLEAR_FN_RE, CLEAR_CALL)
+
+
 def pass_synth2_resample(lines):
     """The resampler call (1090 -> 1120 loop) as the first statement of spu_func_00001090. Returns 0 or 1.
 
@@ -305,7 +314,7 @@ def optimize(src: Path, dst: Path):
     """Copy src to dst and apply the passes. Returns the counts dict."""
     copied = copy_tree(src, dst)
     counts = {"files": len(copied), "lr_wait": 0, "dispq_wait": 0, "wrch_light": 0,
-              "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0, "poll_wait": 0}
+              "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0, "synth2_clear": 0, "poll_wait": 0}
     synth2_keys, dispatch_keys = registry_dirs(dst)
     images = sorted(p.parent for p in dst.glob("*/spu_recomp.c"))
 
@@ -323,6 +332,7 @@ def optimize(src: Path, dst: Path):
         counts["synth2_ramp"] += ramp
         counts["synth2_mix"] += mix
         counts["synth2_resample"] += pass_synth2_resample(lines)
+        counts["synth2_clear"] += pass_synth2_clear(lines)
         _write_if_changed(source, text, lines)
 
     # lr_wait: any image, at most LR_WAIT_MAX_IMAGES images; site = order among the matched images.
@@ -401,7 +411,7 @@ def main(argv=None):
         return 1
     print(f"spu_opt: files={c['files']} lr_wait={c['lr_wait']} dispq_wait={c['dispq_wait']} "
           f"wrch_light={c['wrch_light']} synth2_ramp={c['synth2_ramp']} synth2_mix={c['synth2_mix']} "
-          f"synth2_resample={c['synth2_resample']} poll_wait={c['poll_wait']}")
+          f"synth2_resample={c['synth2_resample']} synth2_clear={c['synth2_clear']} poll_wait={c['poll_wait']}")
     return 0
 
 
