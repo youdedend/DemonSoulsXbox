@@ -1376,6 +1376,54 @@ else:
     except OSError:
         pass
 
+print()
+print("== VCACHE hot tags (Round 52) and vertex-fetch fast path (Round 52): host sanitizer tests ==")
+# Task 1: rsx_vc_tag.h, the 32-byte tag probe in front of the 528-byte VC entries (model-table sync test).
+# Task 2: rsx_vf_cache.h, the generation-keyed vertex-fetch fast path, against a forced rebuild, through the real
+# rsx_process_method write paths (rsx_commands.c is linked, with the same stubs as the transform test).
+_r52_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _r52_cc is None:
+    print("  skip no host C compiler; VC tag and vertex-fetch fast-path tests not run")
+else:
+    _san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g", "-O1"]
+    _vt_exe = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", ".vc_tag_test_bin")
+    _vt_build = subprocess.run([_r52_cc, "-std=gnu17", "-Wall", "-Wextra", "-Werror"] + _san + [
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", "test_vc_tag.c"), "-o", _vt_exe],
+        capture_output=True, text=True)
+    if _vt_build.returncode != 0:
+        check(False, "VCACHE tag test did not compile: " + _vt_build.stderr.strip()[:500])
+    else:
+        _vt_run = subprocess.run([_vt_exe], capture_output=True, text=True, timeout=300)
+        for _ln in _vt_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_vt_run.returncode == 0,
+              "VCACHE hot tags: tag and entry agree on store, hit, eviction, slab free and tombstone; probe == full scan")
+    try:
+        os.remove(_vt_exe)
+    except OSError:
+        pass
+
+    _vf_exe = os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", ".vf_fastpath_test_bin")
+    _vf_build = subprocess.run([_r52_cc, "-std=gnu17", "-Wall", "-Wextra", "-Werror"] + _san + [
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "libs", "video"),
+        os.path.join(ROOT, "ps3recomp", "libs", "video", "tests", "test_vf_fastpath.c"),
+        os.path.join(ROOT, "ps3recomp", "libs", "video", "rsx_commands.c"), "-o", _vf_exe, "-lm"],
+        capture_output=True, text=True)
+    if _vf_build.returncode != 0:
+        check(False, "vertex-fetch fast-path test did not compile: " + _vf_build.stderr.strip()[:500])
+    else:
+        _vf_run = subprocess.run([_vf_exe], capture_output=True, text=True, timeout=300)
+        for _ln in _vf_run.stdout.splitlines():
+            print("  " + _ln.strip())
+        check(_vf_run.returncode == 0,
+              "vertex-fetch fast path == forced rebuild over random attribute/constant writes; every covered write takes a stamp")
+    try:
+        os.remove(_vf_exe)
+    except OSError:
+        pass
+
 _sha = read(os.path.join(ROOT, ".xbox_playbook_sha")).strip()
 check(re.fullmatch(r"[0-9a-f]{40}", _sha) is not None,
       ".xbox_playbook_sha records the synced playbook commit")

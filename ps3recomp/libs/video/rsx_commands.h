@@ -356,6 +356,12 @@ typedef struct rsx_state {
      * (index = vertex % freq, repeats a mesh), clear = DIVIDE (index =
      * vertex / freq, advances once per instance). Instancing needs both. */
     u32 frequency_divider_op;
+    /* Round 52: generation stamps for the vertex-fetch cache (rsx_vf_cache.h). Every write to the state they
+     * cover takes a fresh value from one process-wide counter, so a stamp is never repeated (not after a
+     * rsx_state_init, not across states). vf_attrib_gen covers vertex_attribs[] and frequency_divider_op;
+     * vf_data4f_gen covers vertex_data4f[]. */
+    u32 vf_attrib_gen;
+    u32 vf_data4f_gen;
 
     /* Current draw state */
     u32 primitive_type;

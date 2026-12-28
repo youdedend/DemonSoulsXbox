@@ -178,6 +178,26 @@ static uint64_t usleep_spin_max(void)
     if (v < 0) { const char* e = getenv("PS3_USLEEP_SPIN_US"); v = e ? atol(e) : 200; if (v < 0) v = 0; }
     return (uint64_t)v;
 }
+
+/* Round 52 (Task 3): DES_USLEEP_YIELD_US, the shortest sub-millisecond usleep that yields inside its spin. Waits
+ * shorter than this (Havok's usleep(1) included) keep the Round 43 path exactly. Default 20 under PS3RECOMP_UWP,
+ * 0 (off) elsewhere; DES_USLEEP_YIELD_US=0 turns it off. Set values below 20 are raised to 20, so usec < 20 is
+ * never changed. */
+static uint64_t usleep_yield_us(void)
+{
+    static long v = -1;
+    if (v < 0) {
+        const char* e = getenv("DES_USLEEP_YIELD_US");
+#ifdef PS3RECOMP_UWP
+        v = e ? atol(e) : 20;
+#else
+        v = e ? atol(e) : 0;
+#endif
+        if (v < 0) v = 0;
+        if (v > 0 && v < 20) v = 20;
+    }
+    return (uint64_t)v;
+}
 static HANDLE usleep_timer(int* high_res)
 {
     if (!s_usleep_made) {
@@ -401,15 +421,25 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
         else tls_streak = 0;
         const int64_t qpc_deadline = qpc_start.QuadPart +
             (int64_t)((usec * (uint64_t)qpc_freq) / 1000000ULL);
-        const int64_t qpc_pure_spin = qpc_freq / 66667;   /* 15 us */
-        if (tls_streak > 0 && (tls_streak % 16u) == 0u) SwitchToThread();
+        /* Round 52 (Task 3): DES_USLEEP_YIELD_US. A wait of at least that many us, inside the spin range, gives the
+         * core up at once and then every 4th iteration after 5 us, instead of the 15 us pure spin and every 32nd
+         * iteration. The QPC deadline is the same in both forms. */
+        const uint64_t yield_us = usleep_yield_us();
+        const int yield_mode = yield_us && usec >= yield_us && usec < usleep_spin_max();
+        if (yield_mode) SwitchToThread();
+        else if (tls_streak > 0 && (tls_streak % 16u) == 0u) SwitchToThread();
+        const int64_t qpc_pure_spin = yield_mode ? qpc_freq / 200000 : qpc_freq / 66667;   /* 5 us or 15 us */
         uint32_t late_iters = 0;
         for (;;) {
             QueryPerformanceCounter(&qpc_now);
             if (qpc_now.QuadPart >= qpc_deadline) break;
             YieldProcessor();
             if (qpc_now.QuadPart - qpc_start.QuadPart >= qpc_pure_spin) {
-                if ((++late_iters & 31u) == 0u) SwitchToThread();
+                if (yield_mode) {
+                    if ((++late_iters & 3u) == 0u) SwitchToThread();
+                } else if ((++late_iters & 31u) == 0u) {
+                    SwitchToThread();
+                }
             }
         }
         tls_last_end = qpc_now.QuadPart;

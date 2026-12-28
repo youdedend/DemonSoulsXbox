@@ -48,6 +48,15 @@ rsx_backend* rsx_get_backend(void)
  * State initialization
  * -----------------------------------------------------------------------*/
 
+/* Round 52: process-wide generation source for rsx_state.vf_attrib_gen / vf_data4f_gen. One counter for all
+ * states and all writes, never reused: a memset re-init cannot bring back a stamp the vertex-fetch cache holds. */
+static u32 s_rsx_vf_gen_ctr = 0;
+static u32 rsx_vf_gen_next(void)
+{
+    if (++s_rsx_vf_gen_ctr == 0) ++s_rsx_vf_gen_ctr;   /* 0 is never a stamp */
+    return s_rsx_vf_gen_ctr;
+}
+
 void rsx_state_init(rsx_state* state)
 {
     memset(state, 0, sizeof(rsx_state));
@@ -55,6 +64,8 @@ void rsx_state_init(rsx_state* state)
      * struct would leave w at 0. */
     for (int _i = 0; _i < RSX_MAX_VERTEX_ATTRIBS; _i++)
         state->vertex_data4f[_i][3] = 1.0f;
+    state->vf_attrib_gen = rsx_vf_gen_next();
+    state->vf_data4f_gen = rsx_vf_gen_next();
 
     /* Default viewport */
     state->viewport_w = 1280;
@@ -337,6 +348,7 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
          * which most were degenerate, and the draws rasterized nothing. */
         attr->enabled   = (attr->size != 0);
         attr->format    = data;
+        state->vf_attrib_gen = rsx_vf_gen_next();
         state->vertex_dirty = 1;
         return 0;
     }
@@ -345,6 +357,7 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
         method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4) {
         u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4;
         state->vertex_attribs[index].offset = data;
+        state->vf_attrib_gen = rsx_vf_gen_next();
         state->vertex_dirty = 1;
         return 0;
     }
@@ -619,7 +632,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
      * value) for the sub-channel path. */
     /* NV4097_SET_FREQUENCY_DIVIDER_OPERATION: per-attribute modulo/divide mask
      * for the frequency divisor (instancing). Captured for read_vp_vertex. */
-    if (method == 0x00001FC0) { state->frequency_divider_op = data; return 0; }
+    if (method == 0x00001FC0) { state->frequency_divider_op = data; state->vf_attrib_gen = rsx_vf_gen_next(); return 0; }
 
     /* NV4097_SET_CONTEXT_DMA_SEMAPHORE (0x01A4) picks where the semaphore
      * offset points. CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER (0xFEED0001) is
@@ -971,6 +984,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         u32 lane = ((method - 0x1C00u) >> 2) & 3;   /* x/y/z/w   */
         float f; memcpy(&f, &data, 4);
         state->vertex_data4f[idx][lane] = f;
+        state->vf_data4f_gen = rsx_vf_gen_next();
         { static int _d = -1; if (_d < 0) _d = getenv("VDATA_DBG") ? 1 : 0;
           static int _n = 0;
           if (_d && _n < 400) { _n++;

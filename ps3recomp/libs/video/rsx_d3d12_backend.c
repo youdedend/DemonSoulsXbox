@@ -33,6 +33,8 @@
 #include "rsx_vtx_stride.h"    /* Round 30: compact VP vertex strides */
 #include "rsx_vc_hash.h"
 #include "rsx_vc_policy.h"   /* Round 38: VCACHE_ADMIT2 sighting ring, VC_SKIPHASH epoch */
+#include "rsx_vc_tag.h"      /* Round 52: 32-byte hot tags for the VCACHE table (L3-resident probe) */
+#include "rsx_vf_cache.h"    /* Round 52: vertex-fetch context (VFActiveAttr) and its generation-keyed fast path */
 #include "rsx_vp_const_range.h"   /* Round 39: VP constant slots a program reads (VP_CONST_RUNS) */
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -11486,28 +11488,13 @@ static void vs_arrays(const rsx_state* st, u32 prim, u32 count)
  *  page[n]   -- attribute n's memo of its last resolved 1 MB guest page
  *               (rsx_fetch_attrib_pc). Reset per draw: the IO map may change
  *               between draws. */
-typedef struct {
-    u32 off_base;
-    u32 stride;
-    u32 freq;
-    u32 page_key;
-    u32 page_base;
-    u8  idx;
-    u8  type;
-    u8  size;
-    u8  dma_main;
-    u8  freq_mode;   /* 0 = plain, 1 = divide (vi / freq), 2 = modulo (vi % freq) */
-} VFActiveAttr;
-
+/* VFActiveAttr is in rsx_vf_cache.h. s_vfc owns the draw's active list, the page memos, the vertex_data4f copy
+ * (s_vfc.base) and the fast-path key (Round 52, Task 2). */
 static struct {
     u32 attr_mask;
-    u32 nactive;
     int pos_dbg_pending;
-    VPSlot base[16];
-    VFActiveAttr active[16];
-    rsx_vf_page page[16];
-    int has_freq;     /* any active attribute divides or takes a modulo: 0 skips the per-attribute check */
-} s_vf = { 0xFFFFu, 0, 0, {{{0}}}, {{0}}, {{0}}, 0 };
+} s_vf = { 0xFFFFu, 0 };
+static RsxVfCache s_vfc;
 
 static float s_vf_half_lut[65536];
 static float s_vf_s1_lut[65536];
@@ -11629,50 +11616,15 @@ static void vf_begin_draw(const rsx_state* st)
     if (!s_vf_luts_ready) vf_init_luts();
     s_vf.attr_mask = vp_input_mask(st);
     s_vf_bkt = rsx_vtx_bucket(s_vf.attr_mask);
-    s_vf.nactive = 0;
     s_vf.pos_dbg_pending = 1;
-    s_vf.has_freq = 0;
-    if (!st) return;
-    memcpy(s_vf.base, st->vertex_data4f, sizeof(s_vf.base));
+    if (!st) { s_vfc.nactive = 0; s_vfc.has_freq = 0; return; }
     static int nofreq = -1;
     if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
-    for (int i = 0; i < 16; i++) {
-        s_vf.page[i].key = RSX_VF_PAGE_INVALID;
-        const rsx_vertex_attrib* a = &st->vertex_attribs[i];
-        if (!a->enabled || a->stride == 0 || !((s_vf.attr_mask >> i) & 1u))
-            continue;
-        VFActiveAttr* e = &s_vf.active[s_vf.nactive++];
-        e->idx = (u8)i;
-        e->type = (u8)a->type;
-        e->size = (u8)(a->size ? (a->size > 4 ? 4 : a->size) : 4);
-        e->dma_main = (a->offset & 0x80000000u) ? 1u : 0u;
-        e->off_base = a->offset & 0x7FFFFFFFu;
-        e->stride = a->stride;
-        e->freq = a->frequency;
-        e->page_key = RSX_VF_PAGE_INVALID;
-        e->page_base = 0;
-        const u32 mod = (st->frequency_divider_op >> i) & 1u;
-        if (nofreq || a->frequency == 0 || (a->frequency == 1 && !mod))
-            e->freq_mode = 0;
-        else
-            e->freq_mode = mod ? 2u : 1u;
-        if (e->freq_mode != 0) s_vf.has_freq = 1;
-    }
-    /* [VTXDUP] attribute-state hash (FNV-1a over the fields read per vertex
-     * and the constant template). Diagnostic only. */
-    if (vdup_enabled() || vcache_enabled()) { u64 h = 1469598103934665603ull;
-      #define VDUP_H(x) do { h ^= (u64)(x); h *= 1099511628211ull; } while (0)
-      VDUP_H(s_vf.attr_mask); VDUP_H(s_vf.nactive); VDUP_H(s_vf.has_freq);
-      for (u32 q = 0; q < s_vf.nactive; q++) {
-          const VFActiveAttr* e = &s_vf.active[q];
-          VDUP_H(e->idx); VDUP_H(e->type); VDUP_H(e->size); VDUP_H(e->dma_main);
-          VDUP_H(e->off_base); VDUP_H(e->stride); VDUP_H(e->freq); VDUP_H(e->freq_mode);
-      }
-      { const u8* tb = (const u8*)s_vf.base; size_t q = 0;
-        for (; q + 8 <= sizeof(s_vf.base); q += 8) { u64 w; memcpy(&w, tb + q, 8); VDUP_H(w); }
-        for (; q < sizeof(s_vf.base); q++) VDUP_H(tb[q]); }
-      #undef VDUP_H
-      s_vf_state_id = h; }
+    /* Round 52: the active list, the page memos (reset per DMA map generation) and the attribute hash come from
+     * the fast path when the state stamps are unchanged; see rsx_vf_cache.h. */
+    const int want_hash = vdup_enabled() || vcache_enabled();
+    rsx_vf_begin(&s_vfc, st, s_vf.attr_mask, nofreq, want_hash, cellGcmMapGeneration());
+    if (want_hash) s_vf_state_id = s_vfc.state_hash;
 }
 
 /* Texture units the fragment program at fp_addr fetches (rsx_fp_texture_units),
@@ -11701,9 +11653,9 @@ static void vf_prefetch_vertex(u32 vi)
 {
 #if defined(__x86_64__) || defined(_M_X64)
     extern uint8_t* vm_base;
-    if (!vm_base || s_vf.nactive == 0) return;
-    const VFActiveAttr* e = &s_vf.active[0];
-    if (s_vf.has_freq && e->freq_mode != 0) return;
+    if (!vm_base || s_vfc.nactive == 0) return;
+    const VFActiveAttr* e = &s_vfc.active[0];
+    if (s_vfc.has_freq && e->freq_mode != 0) return;
     const u32 off = e->off_base + vi * e->stride;
     const u32 key = ((u32)e->dma_main << 12) | (off >> 20);
     if (e->page_key != key) return;
@@ -11724,14 +11676,14 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
      * memory (vp_vb). Pre-copied constant template + compact active-attribute
      * list + inlined LUT/bswap decoders eliminate ~560k cross-TU calls/frame. */
     VPSlot tmp[16];
-    memcpy(tmp, s_vf.base, sizeof(tmp));
+    memcpy(tmp, s_vfc.base, sizeof(tmp));
     if (vm_base) {
-        const u32 na = s_vf.nactive;
+        const u32 na = s_vfc.nactive;
         s_vtx_fetch += na;
         for (u32 ai = 0; ai < na; ai++) {
-            VFActiveAttr* e = &s_vf.active[ai];
+            VFActiveAttr* e = &s_vfc.active[ai];
             u32 ei = vi;
-            if (s_vf.has_freq && e->freq_mode != 0)   /* has_freq == 0: every freq_mode is 0 */
+            if (s_vfc.has_freq && e->freq_mode != 0)   /* has_freq == 0: every freq_mode is 0 */
                 ei = (e->freq_mode == 2u) ? (vi % e->freq) : (vi / e->freq);
             const u32 off = e->off_base + ei * e->stride;
             const u32 key = ((u32)e->dma_main << 12) | (off >> 20);
@@ -12113,6 +12065,10 @@ typedef struct {
 } VCEntry;
 
 static VCEntry* s_vct;
+/* Round 52: one 32-byte tag per s_vct entry. Allocated, updated and cleared with s_vct: only the helpers in
+ * rsx_vc_tag.h change it (vc_store, vc_free_entry, the tombstone in vc_lookup_impl). The probe reads tags. */
+static VCTag*  s_vct_tags;
+typedef char vctag_ways_match[(VCTAG_WAYS == VC_WAYS) ? 1 : -1];
 static VPSlot*  s_vc_stage;         /* miss path converts here, then copies out */
 static u32*     s_vc_istage;        /* indexed miss: slot indices, copied to vp_ib after */
 
@@ -12213,14 +12169,14 @@ static void vc_sync_poll(void)
  * sample content hash is left out (staggered frames of a stable entry). */
 static int vc_check(VCEntry* e, int skip_hash)
 {
-    if (e->n_attr != s_vf.nactive) return 0;
+    if (e->n_attr != s_vfc.nactive) return 0;
     /* The resolve is a pure function of (loc, off_base, stride, vmin, vmax) and
      * the DMA tables. When the table generation is unchanged and the attribute
      * inputs match the ones stored, the stored a_ea[] is still the answer. */
     const u32 gen = cellGcmMapGeneration();
     const int same_map = (e->map_gen == gen);
     for (u32 a = 0; a < e->n_attr; a++) {
-        const VFActiveAttr* A = &s_vf.active[a];
+        const VFActiveAttr* A = &s_vfc.active[a];
         const u32 loc = A->dma_main ? 0u : 1u;
         if (same_map && A->stride == e->a_stride[a] && A->off_base == e->a_off[a]
             && loc == e->a_loc[a])
@@ -12242,6 +12198,7 @@ static void vc_free_entry(VCEntry* e)
 {
     if (e->used) s_dvc_bytes -= e->bytes;
     memset(e, 0, sizeof *e);
+    if (s_vct_tags) vc_tag_clear(&s_vct_tags[e - s_vct]);
 }
 
 /* First way of the VC_WAYS-entry set this key maps to. */
@@ -12255,7 +12212,7 @@ static u32 vc_slot(int kind, u64 st, u64 ix, u32 first, u32 count)
 /* Eligibility for this draw. */
 static int vc_eligible(u32 n)
 {
-    return vcache_enabled() && vm_base && !s_vf.has_freq && s_vf.nactive > 0
+    return vcache_enabled() && vm_base && !s_vfc.has_freq && s_vfc.nactive > 0
         && n > 0 && n <= VC_MAX_VERTS;
 }
 
@@ -12313,21 +12270,14 @@ static int vc_stage_ready(void)
     return s_vc_stage && s_vc_istage;
 }
 
-static int vc_same_key(const VCEntry* e, int kind, u64 st, u64 ix, u32 first, u32 count)
-{
-    return e->used && e->st == st && e->ix == ix && e->kind == (u32)kind
-        && e->first == first && e->count == count;
-}
-
 /* The entry vc_store just wrote for this key (no verification: the bytes were
  * written moments ago). */
 static VCEntry* vc_find_fresh(int kind, u64 st, u64 ix, u32 first, u32 count)
 {
-    if (!s_vct) return NULL;
+    if (!s_vct_tags) return NULL;
     const u32 base = vc_slot(kind, st, ix, first, count);
-    for (u32 w = 0; w < VC_WAYS; w++)
-        if (vc_same_key(&s_vct[base + w], kind, st, ix, first, count)) return &s_vct[base + w];
-    return NULL;
+    const int w = vc_tag_probe(&s_vct_tags[base], (u32)kind, st, ix, first, count);
+    return w < 0 ? NULL : &s_vct[base + (u32)w];
 }
 
 /* Verified entry for (kind, st, ix, first, count), or NULL: any way of the set
@@ -12355,13 +12305,17 @@ static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
 static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
 {
     vc_sync_poll();
-    if (!s_vct) return NULL;
+    if (!s_vct_tags) return NULL;
+    /* Round 52: the probe reads the 32-byte tags only. The 528-byte entry is dereferenced on a tag match. */
     const u32 base = vc_slot(kind, st, ix, first, count);
-    for (u32 w = 0; w < VC_WAYS; w++) {
-        VCEntry* e = &s_vct[base + w];
-        if (!vc_same_key(e, kind, st, ix, first, count)) continue;
-        /* Tombstone (known mutable): no hash, no arena lookup. */
-        if (e->dynamic) return NULL;
+    const int w = vc_tag_probe(&s_vct_tags[base], (u32)kind, st, ix, first, count);
+    if (w < 0) return NULL;
+    const u32 idx = base + (u32)w;
+    VCTag* tag = &s_vct_tags[idx];
+    /* Tombstone (known mutable): no hash, no arena lookup. */
+    if (tag->dynamic) return NULL;
+    {
+        VCEntry* e = &s_vct[idx];
         /* Task 3: a stable entry (passed 4+ full checks) is content-verified on
          * 1 frame in 8, staggered by slot index. The map-generation and
          * attribute checks still run on every hit. */
@@ -12373,6 +12327,7 @@ static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
             if (e->used) s_dvc_bytes -= e->bytes;
             e->bytes = 0;
             e->dynamic = 1;
+            vc_tag_mark_dynamic(tag);
             s_dvc_dyn++;
             return NULL;
         }
@@ -12385,7 +12340,6 @@ static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
         if (e->bytes) vc_touch_slab(e->vb_off);   /* this frame reads the slab (Round 26) */
         return e;
     }
-    return NULL;
 }
 
 /* ---- VCACHE arena slabs (Round 26) -------------------------------------------------------
@@ -12433,8 +12387,9 @@ static int vc_slab_advance(void)
     if (last && !vc_slab_wait(last)) return 0;
     if (s_vct) {
         for (u32 i = 0; i < VC_TABLE; i++) {
+            if (!s_vct_tags[i].used) continue;   /* Round 52: the tag says whether the entry is live */
             VCEntry* e = &s_vct[i];
-            if (e->used && vc_slab_owns(e->vb_off, vc_slab_vb_cap, (u32)nxt)) vc_free_entry(e);
+            if (vc_slab_owns(e->vb_off, vc_slab_vb_cap, (u32)nxt)) vc_free_entry(e);
         }
     }
     vc_slab_cur = (u32)nxt; vc_slab_vb_used = 0; vc_slab_ib_used = 0;
@@ -12467,15 +12422,17 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     if (!s_vct) {
         s_vct = (VCEntry*)calloc(VC_TABLE, sizeof(VCEntry));
         if (!s_vct) { s_dvc_rej_mem++; return; }
+        s_vct_tags = (VCTag*)calloc(VC_TABLE, sizeof(VCTag));
+        if (!s_vct_tags) { free(s_vct); s_vct = NULL; s_dvc_rej_mem++; return; }
     }
     if (kept == 0 || kept > VC_MAX_VERTS || vmax < vmin) return;
     if (vmax - vmin + 1u > VC_MAX_SPAN) { s_dvc_rej_span++; return; }
     VCEntry tmp;
     memset(&tmp, 0, sizeof tmp);
-    tmp.n_attr = s_vf.nactive;
+    tmp.n_attr = s_vfc.nactive;
     tmp.map_gen = cellGcmMapGeneration();   /* read before the resolve below */
     for (u32 a = 0; a < tmp.n_attr; a++) {
-        const VFActiveAttr* A = &s_vf.active[a];
+        const VFActiveAttr* A = &s_vfc.active[a];
         if (!vc_resolve_span(A, vmin, vmax, &tmp.a_ea[a])) { s_dvc_rej_span++; return; }
         tmp.a_stride[a] = A->stride;
         tmp.a_bytes[a] = vc_attr_bytes(A);
@@ -12490,8 +12447,8 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     const u64 bytes = (u64)kept * VC_VERT_BYTES + (u64)icount * sizeof(u32);
     const u32 base = vc_slot(kind, st, ix, first, count);
     VCEntry* e = NULL;
-    for (u32 w = 0; w < VC_WAYS && !e; w++)
-        if (vc_same_key(&s_vct[base + w], kind, st, ix, first, count)) e = &s_vct[base + w];
+    const int hw = vc_tag_probe(&s_vct_tags[base], (u32)kind, st, ix, first, count);
+    if (hw >= 0) e = &s_vct[base + (u32)hw];
     /* Round 38 VCACHE_ADMIT2 (opt-in since Round 39): a key with no entry is stored on its second sighting only. A key that
      * already has an entry (a rebuild after a content change) is always stored. */
     if (!e && vc_admit2_on()) {
@@ -12501,9 +12458,11 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
             return;
         }
     }
-    if (e && e->dynamic) { s_dvc_dynskip++; return; }
-    for (u32 w = 0; w < VC_WAYS && !e; w++)
-        if (!s_vct[base + w].used) e = &s_vct[base + w];
+    if (hw >= 0 && s_vct_tags[base + (u32)hw].dynamic) { s_dvc_dynskip++; return; }
+    if (!e) {
+        const int fw = vc_tag_free_way(&s_vct_tags[base]);
+        if (fw >= 0) e = &s_vct[base + (u32)fw];
+    }
     if (!e) {
         e = &s_vct[base];
         for (u32 w = 1; w < VC_WAYS; w++)
@@ -12521,6 +12480,7 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     tmp.last_frame = s_vc_frame; tmp.bytes = bytes;
     tmp.vb_off = vb_off; tmp.ib_off = ib_off; tmp.icount = icount;
     *e = tmp;
+    vc_tag_set(&s_vct_tags[e - s_vct], (u32)kind, st, ix, first, count);
     s_dvc_bytes += bytes;
     s_dvc_stored++;
 }

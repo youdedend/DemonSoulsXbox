@@ -179,7 +179,8 @@ class SpuOptTest(unittest.TestCase):
         self.assertEqual((c["synth2_ramp"], c["synth2_mix"]), (1, 1))
         text = read(dst, SHA_SYNTH)
         self.assertIn('#include "spu_synth2_fast.h"', text)  # bare include: empty prefix
-        self.assertIn("    spu_synth2_ramp_passes(ctx);\nloc_00002C20:", text)
+        self.assertIn("loc_00002C20:\n    spu_synth2_ramp_passes(ctx);\n", text)   # after the label: a goto runs it
+        self.assertNotIn("    spu_synth2_ramp_passes(ctx);\nloc_00002C20:", text)
         self.assertIn("    spu_synth2_mix_passes(ctx);\nloc_000063C8:", text)
         # the include lands after spu_helpers.h
         lines = text.split("\n")
@@ -226,6 +227,98 @@ class SpuOptTest(unittest.TestCase):
         self._run(src, dst)
         self.assertIn('#include "../../../runtime/spu/spu_synth2_fast.h"',
                       read(dst, "spu_0010_at_01818080"))
+
+    # --- synth2 entry hooks after their labels (Round 52, Task 4) ------------------------------------------
+
+    PREAMBLE = ("    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
+                "{ ctx->pc = 0x2C20; g_spu_trampoline_fn = spu_func_00002C20; return; }\n")
+    RS_PREAMBLE = PREAMBLE.replace("0x2C20", "0x1090").replace("spu_func_00002C20", "spu_func_00001090")
+
+    def _synth_counts(self, body):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: body}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        return c, read(dst, SHA_SYNTH), dst, src
+
+    def test_ramp_after_label_past_the_merged_chunk_preamble(self):
+        body = ('#include "spu_helpers.h"\n'
+                'void spu_func_00002000(spu_context* ctx) {\n'
+                'loc_00002C20:\n' + self.PREAMBLE +
+                '    ctx->gpr[8] = spu_ls_read32(ctx, 4);\n'
+                '}\n')
+        c, text, _, _ = self._synth_counts(body)
+        self.assertEqual(c["synth2_ramp"], 1)
+        self.assertIn("loc_00002C20:\n" + self.PREAMBLE + "    spu_synth2_ramp_passes(ctx);\n"
+                      "    ctx->gpr[8] = spu_ls_read32(ctx, 4);\n", text)
+
+    def test_ramp_label_inside_its_function_gets_one_call_not_two(self):
+        body = ('#include "spu_helpers.h"\n'
+                'void spu_func_00002C20(spu_context* ctx) {\n'
+                'loc_00002C20:\n'
+                '    ctx->gpr[8] = spu_ls_read32(ctx, 4);\n'
+                '}\n')
+        c, text, _, _ = self._synth_counts(body)
+        self.assertEqual(c["synth2_ramp"], 1)
+        self.assertEqual(text.count("spu_synth2_ramp_passes(ctx);"), 1)
+        self.assertIn("loc_00002C20:\n    spu_synth2_ramp_passes(ctx);\n", text)
+        self.assertNotIn("void spu_func_00002C20(spu_context* ctx) {\n    spu_synth2_ramp_passes", text)
+
+    def test_ramp_label_outside_its_function_gets_the_header_too(self):
+        body = ('#include "spu_helpers.h"\n'
+                'void spu_func_00002C20(spu_context* ctx) {\n'
+                '    ctx->gpr[8] = spu_ls_read32(ctx, 4);\n'
+                '}\n'
+                'void spu_func_00002000(spu_context* ctx) {\n'
+                'loc_00002C20:\n'
+                '    ctx->gpr[9] = spu_ls_read32(ctx, 8);\n'
+                '}\n')
+        c, text, _, _ = self._synth_counts(body)
+        self.assertEqual(c["synth2_ramp"], 2)
+        self.assertIn("void spu_func_00002C20(spu_context* ctx) {\n    spu_synth2_ramp_passes(ctx);\n", text)
+        self.assertIn("loc_00002C20:\n    spu_synth2_ramp_passes(ctx);\n", text)
+
+    def test_resample_after_label_past_preamble_and_header_when_label_is_elsewhere(self):
+        body = (SYNTH_1090_BODY
+                + 'void spu_func_00003000(spu_context* ctx) {\n'
+                  'loc_00001090:\n' + self.RS_PREAMBLE +
+                  '    ctx->gpr[9] = spu_a(ctx->gpr[9], ctx->gpr[9]);\n'
+                  '}\n')
+        c, text, _, _ = self._synth_counts(body)
+        self.assertEqual(c["synth2_resample"], 2)
+        self.assertIn("loc_00001090:\n" + self.RS_PREAMBLE + "    spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */\n",
+                      text)
+        self.assertIn("void spu_func_00001090(spu_context* ctx) {\n"
+                      "    spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */\n", text)
+        self.assertEqual(text.count("/* SYNTH2_RESAMPLE */"), 2)
+
+    def test_resample_label_inside_fn_1090_gets_one_call(self):
+        body = ('void spu_func_00001090(spu_context* ctx) {\n'
+                '    ctx->gpr[23] = spu_shli(ctx->gpr[88], 2);\n'
+                'loc_00001090:\n'
+                '    ctx->gpr[8] = spu_a(ctx->gpr[23], ctx->gpr[90]);\n'
+                '}\n')
+        c, text, _, _ = self._synth_counts(body)
+        self.assertEqual(c["synth2_resample"], 1)
+        self.assertEqual(text.count("/* SYNTH2_RESAMPLE */"), 1)
+        self.assertIn("loc_00001090:\n    spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */\n", text)
+
+    def test_entry_hooks_are_idempotent_and_the_counts_are_exact(self):
+        body = ('#include "spu_helpers.h"\n'
+                'void spu_func_00002000(spu_context* ctx) {\n'
+                'loc_00002C20:\n' + self.PREAMBLE +
+                '    ctx->gpr[8] = spu_ls_read32(ctx, 4);\n'
+                'loc_00001090:\n' + self.RS_PREAMBLE +
+                '    ctx->gpr[9] = spu_a(ctx->gpr[9], ctx->gpr[9]);\n'
+                '}\n')
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: body}, reg)
+        first, second = self.tmp / "first", self.tmp / "second"
+        c1 = self._run(src, first)
+        self.assertEqual((c1["synth2_ramp"], c1["synth2_resample"]), (1, 1))
+        c2 = self._run(first, second)
+        self.assertEqual((c2["synth2_ramp"], c2["synth2_resample"]), (0, 0))
+        self.assertEqual(snapshot(first), snapshot(second))
 
     # --- synth2 resampler: SYNTH2_RESAMPLE call first in spu_func_00001090 -------------------------------
 

@@ -14,12 +14,14 @@ spu_workloads.c registrations (tools/build_spu_workloads.py), and touches nothin
              project/CMakeLists.txt): the quoted directory on that line. Fallback without a registry match:
              directory names spu_0010 / *synth2*. In that image:
                - #include "<prefix>spu_synth2_fast.h" after #include "spu_helpers.h" (or the last include)
-               - spu_synth2_ramp_passes(ctx); before loc_00002C20:, else after the header of
-                 void <prefix>spu_func_00002C20(spu_context* ctx) {
+               - spu_synth2_ramp_passes(ctx); after loc_00002C20: (past a merged-chunk interrupt preamble), so a
+                 goto into the label runs it; the header of void <prefix>spu_func_00002C20(spu_context* ctx) {
+                 also gets it when the label is not inside that function. No label: after the header only.
                - spu_synth2_mix_passes(ctx); before loc_000063C8:, else after the header of
                  void <prefix>spu_func_000063C8(spu_context* ctx) {
-               - spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */ as the first statement of
-                 void <prefix>spu_func_00001090(spu_context* ctx) { (no return after it)
+               - spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */ after loc_00001090: (past a merged-chunk
+                 interrupt preamble) when that label exists, and first in void <prefix>spu_func_00001090(spu_context* ctx) {
+                 when the label is not inside it (no return after it)
   lr_wait    Havok semaphore P() (Fix 144): in any image, the statement pair
                ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);
                spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[28]);     (SPU_DIRECT( within the next two lines)
@@ -89,6 +91,7 @@ POLL_PROTO = "void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my
 RAMP_CALL = "spu_synth2_ramp_passes(ctx);"
 MIX_CALL = "spu_synth2_mix_passes(ctx);"
 RESAMPLE_CALL = "spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */"
+RESAMPLE_LABEL_RE = re.compile(r"^loc_00001090:")
 RESAMPLE_FN_RE = re.compile(r"^void \w*spu_func_00001090\(spu_context\* ctx\) \{$")
 CLEAR_CALL = "spu_synth2_clear_passes(ctx);"
 CLEAR_LABEL_RE = re.compile(r"^loc_00000AC4:")
@@ -259,16 +262,64 @@ def _insert_call_before_label_or_after_fn(lines, label_re, fn_re, call):
     return 0
 
 
+# The lifter's merged-chunk entry check (spu_lifter.py): one line right after the chunk's loc_ label. It hands a
+# pending interrupt back to the drain and returns, so the entry hook goes after it, not between the two.
+INT_PREAMBLE_RE = re.compile(r"^\s*if \(ctx->int_enable && \(ctx->event_status & ctx->event_mask\)\) \{ "
+                             r"ctx->pc = 0x[0-9A-Fa-f]+; g_spu_trampoline_fn = \w*spu_func_[0-9A-Fa-f]+; return; \}\s*$")
+
+
+def _label_index(lines, label_re):
+    for i, line in enumerate(lines):
+        if label_re.match(line):
+            return i
+    return None
+
+
+def _fn_span(lines, fn_re):
+    """(header index, closing-brace index) of the first function whose header matches fn_re, or None."""
+    for i, line in enumerate(lines):
+        if fn_re.match(line):
+            for k in range(i + 1, len(lines)):
+                if lines[k] == "}":
+                    return i, k
+            return i, len(lines)
+    return None
+
+
+def _insert_hook(lines, label_re, fn_re, call):
+    """A synth2 entry hook. Returns the number of calls inserted (0 when already there: idempotent).
+
+    A label present in the image: the call goes right after it, past a merged-chunk interrupt preamble, so every goto
+    into the label runs it (a call placed before the label is jumped over). The function header also gets the call
+    when the label is not inside that function, because the header's own entry never passes through the label. No
+    label: the call goes after the function header, as before."""
+    li = _label_index(lines, label_re)
+    span = _fn_span(lines, fn_re)
+    inside = li is not None and span is not None and span[0] < li < span[1]
+    n = 0
+    if li is not None:
+        j = li + 1
+        if j < len(lines) and INT_PREAMBLE_RE.match(lines[j]):
+            j += 1
+        if not (j < len(lines) and _is(lines[j], call)):
+            lines.insert(j, f"    {call}")
+            n += 1
+    if span is not None and (li is None or not inside):
+        span = _fn_span(lines, fn_re)          # the label insert above may have moved the header
+        fi = span[0]
+        if not (fi + 1 < len(lines) and _is(lines[fi + 1], call)):
+            lines.insert(fi + 1, f"    {call}")
+            n += 1
+    return n
+
+
 def pass_synth2(lines, include_line):
     """Include plus the ramp and mixer calls in the synth2 image. Returns (ramp, mix)."""
     if not any("spu_synth2_fast.h" in line and INCLUDE_RE.match(line) for line in lines):
         insert_include(lines, include_line)
-    ramp = _insert_call_before_label_or_after_fn(lines, RAMP_LABEL_RE, RAMP_FN_RE, RAMP_CALL)
+    ramp = _insert_hook(lines, RAMP_LABEL_RE, RAMP_FN_RE, RAMP_CALL)
     mix = _insert_call_before_label_or_after_fn(lines, MIX_LABEL_RE, MIX_FN_RE, MIX_CALL)
     return ramp, mix
-
-
-_NEVER_RE = re.compile(r"(?!)")   # no label: the resampler call goes after the function header
 
 
 def pass_synth2_clear(lines):
@@ -278,11 +329,10 @@ def pass_synth2_clear(lines):
 
 
 def pass_synth2_resample(lines):
-    """The resampler call (1090 -> 1120 loop) as the first statement of spu_func_00001090. Returns 0 or 1.
-
-    No return follows the call: the lifted body runs after it, so the passes it does not take run unchanged.
-    Idempotent: a call already on the first line of the function is left alone."""
-    return _insert_call_before_label_or_after_fn(lines, _NEVER_RE, RESAMPLE_FN_RE, RESAMPLE_CALL)
+    """The resampler call (1090 -> 1120 loop): after loc_00001090: (past a merged-chunk preamble) when that label
+    exists, and at the head of spu_func_00001090 when the label is not inside it. Returns the number of calls
+    inserted (0 or more; 0 on a re-run). No return follows a call: the lifted body runs after it."""
+    return _insert_hook(lines, RESAMPLE_LABEL_RE, RESAMPLE_FN_RE, RESAMPLE_CALL)
 
 
 def pass_poll_wait(lines, site):
