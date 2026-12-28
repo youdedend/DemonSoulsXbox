@@ -199,7 +199,7 @@ _so = subprocess.run([sys.executable, "-m", "unittest", "test_spu_opt"],
 check(_so.returncode == 0, "spu_opt unit tests pass: " + (_so.stderr.strip().splitlines() or [""])[-1][:200])
 
 print()
-print("== SPU synth2 fast paths: gain ramp and mixer bit-exact vs the reference loops (10,000+ randomized cases) ==")
+print("== SPU synth2 fast paths: gain ramp, mixer and resampler bit-exact vs the reference loops (10,000+ randomized cases) ==")
 # runtime/spu/spu_synth2_fast.h (NOTES fix 152). Kill switches SYNTH2_RAMP / SYNTH2_MIX are checked in their own runs.
 _sy_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 if _sy_cc is None:
@@ -222,10 +222,14 @@ else:
                                   env=dict(os.environ, SYNTH2_RAMP="0"))
         _sr_mix = subprocess.run([_sexe, "mix-off"], capture_output=True, text=True, timeout=60,
                                  env=dict(os.environ, SYNTH2_MIX="0"))
+        _sr_res = subprocess.run([_sexe, "resample-off"], capture_output=True, text=True, timeout=60,
+                                 env=dict(os.environ, SYNTH2_RESAMPLE="0"))
         check(_sr.returncode == 0 and "test_spu_synth2_fast: PASS" in _sr.stdout,
               "synth2 fast paths bit-exact vs reference over 10,000 randomized ramp and mix cases")
         check(_sr_ramp.returncode == 0 and "PASS" in _sr_ramp.stdout and _sr_mix.returncode == 0 and "PASS" in _sr_mix.stdout,
               "synth2 kill switches SYNTH2_RAMP=0 and SYNTH2_MIX=0 leave their pass state untouched")
+        check(_sr_res.returncode == 0 and "PASS" in _sr_res.stdout,
+              "synth2 kill switch SYNTH2_RESAMPLE=0 leaves the resampler's pass state untouched")
         try:
             os.remove(_sexe)
         except OSError:

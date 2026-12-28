@@ -16,8 +16,10 @@ sys.path.insert(0, str(TOOLS))
 import spu_opt  # noqa: E402
 
 COUNT_RE = re.compile(
-    r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+ poll_wait=\d+$")
-ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0, "poll_wait": 0}
+    r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+ "
+    r"synth2_resample=\d+ poll_wait=\d+$")
+ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0,
+        "poll_wait": 0}
 
 # Names as spu_program_pipeline.py makes them: spu_ + sha256 of the image.
 SHA_SYNTH = "spu_" + hashlib.sha256(b"synth2").hexdigest()
@@ -34,6 +36,13 @@ loc_00002C20:
     ctx->gpr[8] = spu_ls_read32(ctx, 4);
 loc_000063C8:
     ctx->gpr[9] = spu_ls_read128(ctx, 16);
+}
+"""
+
+# The 1090 resampler entry (spu_func_00001090 in the real image): its first statement is the lifted shli of r88.
+SYNTH_1090_BODY = SYNTH_BODY + """void spu_func_00001090(spu_context* ctx) {
+    ctx->gpr[23] = spu_shli(ctx->gpr[88], 2);
+    ctx->gpr[8] = spu_a(ctx->gpr[23], ctx->gpr[90]);
 }
 """
 
@@ -203,6 +212,53 @@ class SpuOptTest(unittest.TestCase):
         self.assertIn('#include "../../../runtime/spu/spu_synth2_fast.h"',
                       read(dst, "spu_0010_at_01818080"))
 
+    # --- synth2 resampler: SYNTH2_RESAMPLE call first in spu_func_00001090 -------------------------------
+
+    def test_resample_call_is_first_statement_of_fn_1090_and_nothing_returns(self):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: SYNTH_1090_BODY}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["synth2_resample"], 1)
+        text = read(dst, SHA_SYNTH)
+        self.assertIn("void spu_func_00001090(spu_context* ctx) {\n"
+                      "    spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */\n"
+                      "    ctx->gpr[23] = spu_shli(ctx->gpr[88], 2);\n", text)
+        self.assertEqual(text.count("/* SYNTH2_RESAMPLE */"), 1)
+        # the hook is a call only: no return statement is added anywhere
+        self.assertNotIn("return", text)
+        self.assertEqual(c["synth2_ramp"], 1)
+        self.assertEqual(c["synth2_mix"], 1)
+        self.assertIn('#include "spu_synth2_fast.h"', text)
+
+    def test_resample_is_idempotent(self):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: SYNTH_1090_BODY}, reg)
+        first = self.tmp / "first"
+        second = self.tmp / "second"
+        self._run(src, first)
+        c2 = self._run(first, second)
+        self.assertEqual(c2["synth2_resample"], 0)
+        self.assertEqual(read(second, SHA_SYNTH).count("/* SYNTH2_RESAMPLE */"), 1)
+        self.assertEqual(snapshot(first), snapshot(second))
+
+    def test_resample_absent_without_fn_1090_or_outside_the_synth2_image(self):
+        reg = [registry_line(SHA_SYNTH, "spu_func_00002000", "0x14139910")]
+        src = self._tree({SHA_SYNTH: SYNTH_BODY, SHA_OTHER: SYNTH_1090_BODY}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["synth2_resample"], 0)
+        self.assertNotIn("SYNTH2_RESAMPLE", read(dst, SHA_SYNTH))
+        self.assertNotIn("SYNTH2_RESAMPLE", read(dst, SHA_OTHER))
+        self.assertEqual(read(src, SHA_OTHER), read(dst, SHA_OTHER))
+
+    def test_resample_fallback_directory_name_and_count_line(self):
+        src = self._tree({"spu_0010_at_01818080": SYNTH_1090_BODY})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["synth2_resample"], 1)
+        self.assertIn("spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */", read(dst, "spu_0010_at_01818080"))
+
     # --- lr_wait: Fix 144, structural, exact SPU_RdEventStat ----------------------------------------------
 
     def test_lr_wait_rewrites_only_the_semaphore_read_and_keeps_mfc_rdatomicstat(self):
@@ -338,7 +394,7 @@ class SpuOptTest(unittest.TestCase):
         c1 = self._run(src, first)
         self.assertEqual({k: v for k, v in c1.items() if k != "files"},
                          {"lr_wait": 1, "dispq_wait": 1, "wrch_light": 1, "synth2_ramp": 1, "synth2_mix": 1,
-                          "poll_wait": 0})
+                          "synth2_resample": 0, "poll_wait": 0})
         c2 = self._run(first, second)
         self.assertEqual({k: v for k, v in c2.items() if k != "files"}, ZERO)
         self.assertEqual(snapshot(first), snapshot(second))
@@ -369,7 +425,7 @@ class SpuOptTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], COUNT_RE)
         self.assertNotIn(str(self.tmp), proc.stdout)
-        self.assertIn("synth2_ramp=1 synth2_mix=1 poll_wait=0", lines[0])
+        self.assertIn("synth2_ramp=1 synth2_mix=1 synth2_resample=0 poll_wait=0", lines[0])
 
     def test_cli_failure_is_generic_and_nonzero(self):
         missing = self.tmp / "does_not_exist"

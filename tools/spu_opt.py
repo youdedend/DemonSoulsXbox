@@ -18,6 +18,8 @@ spu_workloads.c registrations (tools/build_spu_workloads.py), and touches nothin
                  void <prefix>spu_func_00002C20(spu_context* ctx) {
                - spu_synth2_mix_passes(ctx); before loc_000063C8:, else after the header of
                  void <prefix>spu_func_000063C8(spu_context* ctx) {
+               - spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */ as the first statement of
+                 void <prefix>spu_func_00001090(spu_context* ctx) { (no return after it)
   lr_wait    Havok semaphore P() (Fix 144): in any image, the statement pair
                ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);
                spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[28]);     (SPU_DIRECT( within the next two lines)
@@ -36,7 +38,8 @@ spu_workloads.c registrations (tools/build_spu_workloads.py), and touches nothin
 Each pass is idempotent (its rewritten statements no longer match) and leaves a non-matching tree unchanged.
 
 Output: one count line on stdout, nothing else on success:
-    spu_opt: files=<N> lr_wait=<A> dispq_wait=<B> wrch_light=<C> synth2_ramp=<D> synth2_mix=<E>
+    spu_opt: files=<N> lr_wait=<A> dispq_wait=<B> wrch_light=<C> synth2_ramp=<D> synth2_mix=<E> synth2_resample=<R>
+             poll_wait=<F>
 No paths or symbol names are printed. Failures print one generic line to stderr and exit 1.
 """
 
@@ -84,6 +87,8 @@ LIGHT_PROTO = "void spu_wrch_light(spu_context* ctx, uint32_t channel, u128 valu
 POLL_PROTO = "void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea);"
 RAMP_CALL = "spu_synth2_ramp_passes(ctx);"
 MIX_CALL = "spu_synth2_mix_passes(ctx);"
+RESAMPLE_CALL = "spu_synth2_resample_passes(ctx); /* SYNTH2_RESAMPLE */"
+RESAMPLE_FN_RE = re.compile(r"^void \w*spu_func_00001090\(spu_context\* ctx\) \{$")
 
 
 def _indent(line):
@@ -259,6 +264,17 @@ def pass_synth2(lines, include_line):
     return ramp, mix
 
 
+_NEVER_RE = re.compile(r"(?!)")   # no label: the resampler call goes after the function header
+
+
+def pass_synth2_resample(lines):
+    """The resampler call (1090 -> 1120 loop) as the first statement of spu_func_00001090. Returns 0 or 1.
+
+    No return follows the call: the lifted body runs after it, so the passes it does not take run unchanged.
+    Idempotent: a call already on the first line of the function is left alone."""
+    return _insert_call_before_label_or_after_fn(lines, _NEVER_RE, RESAMPLE_FN_RE, RESAMPLE_CALL)
+
+
 def pass_poll_wait(lines, site):
     """Fix 245: the Havok ticket-lock back-edge in one image. Returns the number of replacements (0 or 1).
 
@@ -289,7 +305,7 @@ def optimize(src: Path, dst: Path):
     """Copy src to dst and apply the passes. Returns the counts dict."""
     copied = copy_tree(src, dst)
     counts = {"files": len(copied), "lr_wait": 0, "dispq_wait": 0, "wrch_light": 0,
-              "synth2_ramp": 0, "synth2_mix": 0, "poll_wait": 0}
+              "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0, "poll_wait": 0}
     synth2_keys, dispatch_keys = registry_dirs(dst)
     images = sorted(p.parent for p in dst.glob("*/spu_recomp.c"))
 
@@ -306,6 +322,7 @@ def optimize(src: Path, dst: Path):
         ramp, mix = pass_synth2(lines, include)
         counts["synth2_ramp"] += ramp
         counts["synth2_mix"] += mix
+        counts["synth2_resample"] += pass_synth2_resample(lines)
         _write_if_changed(source, text, lines)
 
     # lr_wait: any image, at most LR_WAIT_MAX_IMAGES images; site = order among the matched images.
@@ -384,7 +401,7 @@ def main(argv=None):
         return 1
     print(f"spu_opt: files={c['files']} lr_wait={c['lr_wait']} dispq_wait={c['dispq_wait']} "
           f"wrch_light={c['wrch_light']} synth2_ramp={c['synth2_ramp']} synth2_mix={c['synth2_mix']} "
-          f"poll_wait={c['poll_wait']}")
+          f"synth2_resample={c['synth2_resample']} poll_wait={c['poll_wait']}")
     return 0
 
 

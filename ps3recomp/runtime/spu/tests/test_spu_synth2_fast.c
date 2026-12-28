@@ -13,6 +13,12 @@
  *   test_spu_synth2_fast ramp-off   SYNTH2_RAMP=0 must leave ramp state untouched
  *   test_spu_synth2_fast mix-off    SYNTH2_MIX=0 must leave mix state untouched
  */
+/* The resampler's hop gate (spu_synth2_hop_ok) is only open with SPU_DIRECT tail calls, which clang grants by
+ * __has_attribute(musttail). This test opts in, so the gate reads g_spu_direct / the stack hint / steps like a
+ * clang build does; the macro is used only by the hop gate here (nothing in this file expands SPU_DIRECT). */
+#ifndef SPU_DIRECT_TAILCALLS
+#define SPU_DIRECT_TAILCALLS 1
+#endif
 #include "spu_synth2_fast.h"
 #include "../../../tests/spu_ls_watch_fixture.h"
 #include <math.h>
@@ -20,6 +26,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+volatile int g_spu_direct = 1;                  /* spu_context.h: extern, defined by spu_drain.c in the runtime */
+uint8_t g_spu_stack_reset_hint[1024];          /* spu_channels.c in the runtime */
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; if (fails < 40) printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -299,9 +308,174 @@ static int kill_switch_check(spu_context* base, int which)
     return ok;
 }
 
+
+/* ---- resampler (lifted 1090 loop): native then portable vs portable ----------------------------------------- */
+
+static float rs_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+
+static uint32_t rs_fbits(uint32_t e_lo, uint32_t e_hi)
+{
+    return ((e_lo + rnd32() % (e_hi - e_lo + 1u)) << 23) | (rnd32() & 0x7FFFFFu);
+}
+
+/* A random case: LS and registers from base, then the loop's state made to look like a real synth2 run most of
+ * the time, and off the expected shape the rest (guards, overlaps, bad exponents, NaN, Inf, zeros, huge samples). */
+static void make_resample_case(spu_context* base, spu_context* c)
+{
+    copy_ctx(c, base);
+    /* 4 in 5 cases are clean: a state the lifted loop reaches in practice, so the native loop runs most passes.
+     * The rest are dirty: each guard is hit by some of them (steps 0, interrupts, odd regions, bad exponents, NaN,
+     * Inf, huge samples, coefficients with bit 30 set, m 0, negative positions, unaligned or overlapping regions). */
+    const int dirty = rnd32() % 5u == 0;
+    c->steps = (dirty && rnd32() % 4u == 0) ? 0u : 1u;      /* steps == 0: hop gate closed */
+    c->int_enable = dirty && (rnd32() % 4u == 0);
+    c->event_mask = rnd32();
+    c->event_status = (dirty && rnd32() % 4u == 0) ? rnd32() : 0u;
+
+    /* regions: FIFO / A0 / 0x90 quads at r80, table at T, output at out0 */
+    uint32_t r80 = 0x4000u + (rnd32() % 0x800u) * 16u;      /* 16-aligned: the index quad is the 0x90 quad */
+    uint32_t T = 0x8000u + (rnd32() % 0x400u) * 16u;
+    uint32_t out0 = 0xA000u + (rnd32() % 0x200u) * 4u;
+    uint32_t r1 = 0x40000u - 0x10u * (rnd32() % 16u);       /* stack-like, r1 & 0xC == 0 */
+    if (dirty) {
+        r1 = (rnd32() % 4u) ? r1 : rnd32();
+        if (rnd32() % 3u == 0) { r80 = (rnd32() % 0x3000u) * 4u; T = (rnd32() % 0x3000u) * 16u; out0 = (rnd32() % 0x3000u) * 4u; }
+        if (rnd32() % 10u == 0) r80 = rnd32() & 0xFFFFu & ~3u;     /* near / past the end */
+    }
+
+    const uint32_t m = (dirty && rnd32() % 8u == 0) ? 0u : 1u + rnd32() % 300u;     /* passes before the r88 exit */
+    const uint32_t r92 = rnd32();
+    const uint32_t r85 = r92 + 1u + m;
+
+    uint32_t step = rs_fbits(dirty ? 118u : 124u, dirty ? 131u : 127u) & 0x7FFFFFFFu;   /* clean: 1/16 .. 2 per pass */
+    if (dirty && rnd32() % 6u == 0) step = rnd32() & 0x7FFFFFFFu;      /* any magnitude, zero, NaN, Inf */
+    uint32_t pos0;
+    {
+        const uint32_t es = (step >> 23) & 0xFFu;
+        const uint32_t ep = !dirty ? 138u + rnd32() % 9u          /* position 2^11 .. 2^19 */
+                          : es ? (es - 2u + rnd32() % 10u) : 125u + rnd32() % 10u;
+        pos0 = (ep << 23) | (rnd32() & 0x7FFFFFu);
+        if (rnd32() % 25u == 0) pos0 = 0u;
+        if (dirty && rnd32() % 6u == 0) pos0 |= 0x80000000u;             /* negative: guard */
+    }
+    const uint32_t ipv = (uint32_t)(int32_t)(rs_f(pos0) * 256.0f) >> 8;
+    const uint32_t ip = (!dirty || rnd32() % 5u) ? ipv : rnd32() % 4096u;
+    const uint32_t f = (!dirty || rnd32() % 4u) ? ((uint32_t)(int32_t)(rs_f(pos0) * 256.0f) & 255u) : rnd32() % 256u;
+
+    for (int j = 0; j < 4; j++) {
+        c->gpr[80]._u32[j] = r80; c->gpr[90]._u32[j] = T; c->gpr[81]._u32[j] = out0; c->gpr[1]._u32[j] = r1;
+        c->gpr[85]._u32[j] = r85; c->gpr[92]._u32[j] = r92;
+        c->gpr[88]._u32[j] = f; c->gpr[89]._u32[j] = pos0; c->gpr[91]._u32[j] = ip; c->gpr[93]._u32[j] = step;
+    }
+    /* history samples: moderate; lanes 1-3 random in some cases (only lane 0 is ever read) */
+    for (int q = 0; q < 4; q++) {
+        const uint32_t hv[4] = { 0, 0, 0, 0 };
+        (void)hv;
+        for (int j = 0; j < 4; j++) {
+            uint32_t v = (rs_fbits(110u, 140u) & ~0x80000000u) | (rnd32() & 0x80000000u);
+            if (dirty && rnd32() % 10u == 0) v = rnd32();                  /* huge / Inf / NaN / tiny */
+            if (j > 0 && rnd32() % 2u) v = c->gpr[0]._u32[0];             /* leave lane j as the base state */
+            if (q == 0) c->gpr[87]._u32[j] = v; else if (q == 1) c->gpr[86]._u32[j] = v;
+            else if (q == 2) c->gpr[82]._u32[j] = v; else c->gpr[83]._u32[j] = v;
+        }
+    }
+    if (!dirty) for (int j = 1; j < 4; j++) {                              /* splat history in clean cases */
+        c->gpr[87]._u32[j] = c->gpr[87]._u32[0]; c->gpr[86]._u32[j] = c->gpr[86]._u32[0];
+        c->gpr[82]._u32[j] = c->gpr[82]._u32[0]; c->gpr[83]._u32[j] = c->gpr[83]._u32[0];
+    }
+
+    /* table: coefficients with bit 30 clear (|c| < 2); dirty cases put bit 30 in some words (guard) */
+    for (uint32_t i = 0; i < 0x810u; i += 4) {
+        uint32_t w = rnd32();
+        if (!dirty || rnd32() % 10u) w &= ~0x40000000u;
+        spu_ls_write32(c, T + i, w);
+    }
+    /* FIFO: index word 0 of the 0x90 quad; samples in the ring */
+    for (uint32_t i = 0x10u; i < 0x90u; i += 4) {
+        uint32_t w = (rs_fbits(110u, 140u) & ~0x80000000u) | (rnd32() & 0x80000000u);
+        if (dirty && rnd32() % 10u == 0) w = rnd32();
+        spu_ls_write32(c, r80 + i, w);
+    }
+    const uint32_t q90 = (r80 + 0x90u) & ~15u;
+    spu_ls_write32(c, q90, rnd32() % 28u);
+    if (rnd32() % 8u == 0) spu_ls_write32(c, q90, 28u + rnd32() % 5u);   /* refill region */
+}
+
+/* The native loop, then the portable loop (what SYNTH2_RESAMPLE=2 runs), against the portable loop alone. */
+static int same_resample_state(const spu_context* a, const spu_context* b)
+{
+    if (memcmp(a->ls_store, b->ls_store, sizeof a->ls_store) != 0) return 0;
+    for (int j = 0; j < 128; j++)
+        for (int q = 0; q < 4; q++) {
+            if ((j == 13 || j == 7) && q != 0) continue;           /* dead lanes 1-3 */
+            if (a->gpr[j]._u32[q] != b->gpr[j]._u32[q]) return 0;
+        }
+    return 1;
+}
+
+static void run_resample_cases(spu_context* base, int ncases, int* nnative, int* npasses)
+{
+    for (int i = 0; i < ncases; i++) {
+        spu_context* A = new_ctx();
+        spu_context* B = new_ctx();
+        make_resample_case(base, A);
+        copy_ctx(B, A);
+        B->steps = A->steps; B->int_enable = A->int_enable; B->event_status = A->event_status; B->event_mask = A->event_mask;
+#ifdef SPU_SYNTH2_NATIVE_X86
+        const unsigned kn = spu_synth2_resample_native(A);
+        if (kn) { (*nnative)++; *npasses += (int)kn; }
+#else
+        (void)nnative; (void)npasses;                     /* no native loop on this target: portable only */
+#endif
+        spu_synth2_resample_portable(A);
+        spu_synth2_resample_portable(B);
+        CHECK(same_resample_state(A, B));
+        /* the dispatcher (SYNTH2_RESAMPLE unset: native then portable; =1: portable) equals the portable loop */
+        spu_context* D = new_ctx();
+        copy_ctx(D, base);
+        make_resample_case(base, D);
+        spu_context* E = new_ctx();
+        copy_ctx(E, D);
+        E->steps = D->steps; E->int_enable = D->int_enable; E->event_status = D->event_status; E->event_mask = D->event_mask;
+        spu_synth2_resample_passes(D);
+        spu_synth2_resample_portable(E);
+        CHECK(same_resample_state(D, E));
+        free(D); free(E);
+        free(A); free(B);
+    }
+}
+
+/* SYNTH2_RESAMPLE=0 (its own process): the dispatcher must leave the state alone. */
+static int resample_off_check(spu_context* base)
+{
+    spu_context* c = new_ctx();
+    spu_context* snap = new_ctx();
+    for (int i = 0; i < 200; i++) {
+        make_resample_case(base, c);
+        copy_ctx(snap, c);
+        snap->steps = c->steps; snap->int_enable = c->int_enable; snap->event_status = c->event_status; snap->event_mask = c->event_mask;
+        spu_synth2_resample_passes(c);
+        CHECK(same_resample_state(c, snap));
+    }
+    free(c); free(snap);
+    return fails == 0;
+}
+
 int main(int argc, char** argv)
 {
     const char* mode = argc > 1 ? argv[1] : "";
+    if (strcmp(mode, "resample-off") == 0) {
+        setenv("SYNTH2_RESAMPLE", "0", 1);
+        spu_context* base = new_ctx();
+        for (uint32_t i = 0; i < sizeof base->ls_store; i += 4) spu_ls_write32(base, i, rnd32());
+        for (int j = 0; j < 128; j++) for (int q = 0; q < 4; q++) base->gpr[j]._u32[q] = rnd32();
+        g_spu_ls_rdiag = 0;
+        g_spu_ls_wdiag = 0;
+        CHECK(resample_off_check(base));
+        free(base);
+        printf("test_spu_synth2_fast resample-off: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
+        return fails ? 1 : 0;
+    }
     if (strcmp(mode, "ramp-off") == 0) {
         setenv("SYNTH2_RAMP", "0", 1);
         spu_context* base = new_ctx();
@@ -351,9 +525,18 @@ int main(int argc, char** argv)
         free(F); free(snap);
     }
 
+    int nres = 0, nres_native = 0, nres_passes = 0;
+    run_resample_cases(base, 6000, &nres_native, &nres_passes);
+    nres = 6000;
+#ifdef SPU_SYNTH2_NATIVE_X86
+    if (spu_synth2_avx2_fma()) CHECK(nres_native * 2 >= nres);   /* native must run in a good share of the cases */
+#endif                       /* the native loop must run in a good share of the cases */
+
     /* The first line is matched verbatim by xbox/ci_check.py ("test_spu_synth2_fast: PASS"); keep its format. */
     printf("test_spu_synth2_fast: %s (%d checks, %d failures; %d ramp cases, %d mix cases)\n",
            fails ? "FAIL" : "PASS", checks, fails, nramp, nmix);
+    printf("  resample: %d cases, native ran in %d (%d passes), native then portable == portable\n",
+           nres, nres_native, nres_passes);
     printf("  mode: %s, %s\n",
 #ifdef SPU_FAST_AUDIO_FLOAT
            "fast-float",
