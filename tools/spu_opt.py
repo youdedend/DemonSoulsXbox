@@ -547,9 +547,12 @@ DISPQ_TRAMP_RE = re.compile(r"^\s*g_spu_trampoline_fn\s*=\s*" + _IB_TRAMP + r";\
 DISPQ_RETURN_RE = re.compile(r"^(\s*)return;\s*$")
 # Any return or indirect or drain construct left on a code line after every matcher: the pass refuses the image.
 DISPQ_UNMATCHED_RE = re.compile(r"\bSPU_RET(?:_REG)?\(|\bspu_indirect_branch(?:_mt)?\b|\bSPU_IB_DISPATCH\b|\bSPU_DRAIN\b")
-DISPQ_EXTERNAL_CALLS = {0xC488: 0x129F0}   # the C438 call to 129F0 (not inlined): impossible on this path
+# The C438 call to 129F0 (not inlined): impossible on this path. Keyed by the link (return) address: the lifter
+# links addr + 4, so the brsl at 0xC488 of spu_0001_at_0176C200 returns to 0xC48C; the 51a fixture uses 0xC488.
+DISPQ_EXTERNAL_CALLS = {0xC488: 0x129F0, 0xC48C: 0x129F0}
 # Fixed reason codes for a declined image (printed as dispq_skip=<code>). Never paths, symbols, or guest data.
-DISPQ_SKIP_CODES = ("dup_fn", "unclosed_fn", "missing_fn", "mixed_prefix", "call_mismatch", "unexpected_call",
+DISPQ_SKIP_CODES = ("dup_fn", "unclosed_fn", "missing_fn", "mixed_prefix", "call_mismatch", "unexpected_chain_call",
+                    "unexpected_ext_call",
                     "unmatched_ret", "unmatched_indirect", "unknown_indirect", "batch_anchor", "dup_label",
                     "undef_goto", "missing_R_4818", "missing_R_4734", "missing_DISPATCH", "no_dispatch",
                     "leftover_loc", "internal")
@@ -635,11 +638,11 @@ def _inline_call(ind, ret, callee):
     """The brsl of a chain member (returns to an R_ label) or of the one external call (impossible on this path)."""
     if callee in DISPQ_CHAIN:
         if DISPQ_INLINE_CALLS.get(ret) != callee:
-            raise _DispqNoMatch("unexpected_call")
+            raise _DispqNoMatch("unexpected_chain_call")
         return [f"{ind}ctx->gpr[0] = spu_link(0x{ret:X}u); si_{ret:X} = (int32_t)ctx->image_id; goto L_{callee:04X};",
                 f"R_{ret:X}: ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : si_{ret:X};"]
     if DISPQ_EXTERNAL_CALLS.get(ret) != callee:
-        raise _DispqNoMatch("unexpected_call")
+        raise _DispqNoMatch("unexpected_ext_call")
     return [f"{ind}des_dispq_impossible(ctx, 0x{ret:X}u); return 1;"]
 
 

@@ -141,7 +141,7 @@ void spu_0001_at_0176C200_spu_func_0000C358(spu_context* ctx) {
 loc_0000C438:
     if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) { ctx->pc = 0xC438; g_spu_trampoline_fn = spu_0001_at_0176C200_spu_func_0000C438; return; }
     if (spu_ls_read32(ctx, 0x13704u) == 0xDEAD0001u) {
-        ctx->gpr[0] = spu_link(0xC488); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; spu_0001_at_0176C200_spu_func_000129F0(ctx); spu_drain_call(ctx, 0xC488); ctx->host_depth--; spu_img_restore(ctx, _si); }
+        ctx->gpr[0] = spu_link(0xC48C); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; spu_0001_at_0176C200_spu_func_000129F0(ctx); spu_drain_call(ctx, 0xC48C); ctx->host_depth--; spu_img_restore(ctx, _si); }
     }
     goto loc_0000C490;
 loc_0000C490:
@@ -163,10 +163,11 @@ loc_0000C418:
     SPU_RET(ctx);
 }
 
-/* Cursor PUT, part 2 (standalone): a host call to 129F0 that never runs in the scenarios (guard word 0xDEAD0001). */
+/* Cursor PUT, part 2 (standalone): a host call to 129F0 that never runs in the scenarios (guard word 0xDEAD0001).
+   The brsl sits at 0xC488, so the lifter links and drains at 0xC48C (spu_lifter.py: addr + 4). */
 void spu_0001_at_0176C200_spu_func_0000C438(spu_context* ctx) {
     if (spu_ls_read32(ctx, 0x13704u) == 0xDEAD0001u) {
-        ctx->gpr[0] = spu_link(0xC488); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; spu_0001_at_0176C200_spu_func_000129F0(ctx); spu_drain_call(ctx, 0xC488); ctx->host_depth--; spu_img_restore(ctx, _si); }
+        ctx->gpr[0] = spu_link(0xC48C); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; spu_0001_at_0176C200_spu_func_000129F0(ctx); spu_drain_call(ctx, 0xC48C); ctx->host_depth--; spu_img_restore(ctx, _si); }
     }
     SPU_DIRECT(ctx, 0xC490, spu_0001_at_0176C200_spu_func_0000C490);
 }

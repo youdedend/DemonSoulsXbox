@@ -440,6 +440,27 @@ class SpuOptTest(unittest.TestCase):
         self.assertIn("if (ctx->gpr[5]._u32[0] == 0xFFFFFFFFu) { ctx->int_enable = 1; ctx->pc = ctx->gpr[2]._u32[0]; "
                       "goto DISPATCH; }", text)
 
+    def test_c438_external_call_returns_to_0xC48C_as_the_real_lifter_emits(self):
+        # the brsl at 0xC488 links and drains at 0xC48C (spu_lifter.py: addr + 4); the native body keeps the impossible stop
+        lines = self._shape_lines()
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        text = "\n".join(lines)
+        self.assertIn("des_dispq_impossible(ctx, 0xC48Cu); return 1;", text)
+        self.assertNotIn("des_dispq_impossible(ctx, 0xC488u)", text)
+
+    def test_51a_fixture_external_call_at_0xC488_is_still_native(self):
+        # the 51a fixture links at 0xC488 (two-line form): both return addresses are accepted
+        lines = (HERE_TESTS / "dispq" / "spu_recomp_fixture.c").read_text(encoding="utf-8").split("\n")
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        self.assertIn("des_dispq_impossible(ctx, 0xC488u); return 1;", "\n".join(lines))
+
+    def test_unexpected_call_is_no_longer_a_code_and_the_split_codes_exist(self):
+        self.assertNotIn("unexpected_call", spu_opt.DISPQ_SKIP_CODES)
+        self.assertIn("unexpected_chain_call", spu_opt.DISPQ_SKIP_CODES)
+        self.assertIn("unexpected_ext_call", spu_opt.DISPQ_SKIP_CODES)
+        self.assertEqual(spu_opt.DISPQ_INLINE_CALLS, {0x4818: 0x3C90, 0x4734: 0xC358})   # strict: no other inline callee
+        self.assertEqual(spu_opt.DISPQ_EXTERNAL_CALLS, {0xC488: 0x129F0, 0xC48C: 0x129F0})
+
     def test_every_declined_shape_reports_one_fixed_code_and_changes_nothing(self):
         cases = {
             "unmatched_ret": (("    SPU_RET(ctx);", "    SPU_RET_REG(ctx, 5);"),),
@@ -448,6 +469,10 @@ class SpuOptTest(unittest.TestCase):
             "call_mismatch": (("spu_drain_call(ctx, 0x4818);", "spu_drain_call(ctx, 0x4819);"),),
             "unknown_indirect": (("    ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;",
                                   "    ctx->pc = ctx->gpr[5]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;"),),
+            "unexpected_chain_call": (("spu_link(0x4734);", "spu_link(0x4738);"),
+                                      ("spu_drain_call(ctx, 0x4734)", "spu_drain_call(ctx, 0x4738)")),
+            "unexpected_ext_call": (("spu_link(0xC48C);", "spu_link(0xC490);"),
+                                    ("spu_drain_call(ctx, 0xC48C)", "spu_drain_call(ctx, 0xC490)")),
             "missing_R_4734": (("    ctx->gpr[0] = spu_link(0x4734); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; "
                                 "spu_0001_at_0176C200_spu_func_0000C358(ctx); spu_drain_call(ctx, 0x4734); "
                                 "ctx->host_depth--; spu_img_restore(ctx, _si); }", "    /* gone */"),),
