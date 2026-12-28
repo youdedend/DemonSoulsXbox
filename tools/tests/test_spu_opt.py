@@ -1,6 +1,8 @@
 """Unit tests for tools/spu_opt.py (post-lift SPU optimizer). Synthetic trees only; no lifted game code."""
 
+import contextlib
 import hashlib
+import io
 import re
 import shutil
 import subprocess
@@ -19,7 +21,7 @@ HERE_TESTS = Path(__file__).resolve().parent
 
 COUNT_RE = re.compile(
     r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+ "
-    r"synth2_resample=\d+ synth2_clear=\d+ poll_wait=\d+ dispq_native=\d+$")
+    r"synth2_resample=\d+ synth2_clear=\d+ poll_wait=\d+ dispq_native=\d+(?: dispq_skip=[a-z_A-Z0-9]+)?$")
 ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0,
         "synth2_clear": 0, "poll_wait": 0, "dispq_native": 0}
 
@@ -395,6 +397,99 @@ class SpuOptTest(unittest.TestCase):
             self.assertEqual(spu_opt.pass_dispq_native(kept, "fixture", ""), 0, name)
             self.assertEqual(kept, before, name)
 
+    # --- dispq native: emitter shapes and fixed skip codes (Round 51d) -------------------------------------
+
+    def _shape_lines(self, *edits):
+        text = (HERE_TESTS / "dispq" / "spu_recomp_lifter_fixture.c").read_text(encoding="utf-8")
+        for old, new in edits:
+            assert text.count(old) >= 1, old[:60]
+            text = text.replace(old, new)
+        return text.split("\n")
+
+    def test_legacy_single_line_drain_is_native_without_a_skip(self):
+        lines = self._shape_lines(("spu_drain_call(ctx, 0x4818); ctx->host_depth--;", "SPU_DRAIN(ctx); ctx->host_depth--;"),
+                                  ("int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; spu_0001_at_0176C200_spu_func_00003C90",
+                                   "int _si = (int32_t)ctx->image_id; ctx->host_depth++; spu_0001_at_0176C200_spu_func_00003C90"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        self.assertIn("R_4818: ctx->image_id", "\n".join(lines))
+
+    def test_braced_spu_ib_dispatch_jump_is_native_without_a_skip(self):
+        lines = self._shape_lines(("ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;",
+                                   "{ ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = SPU_IB_DISPATCH; return; }"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        self.assertIn("ctx->pc = ctx->gpr[2]._u32[0]; goto DISPATCH;", "\n".join(lines))
+
+    def test_braced_spu_ret_is_native_without_a_skip(self):
+        lines = self._shape_lines(("    SPU_RET(ctx);", "    { SPU_RET(ctx); }"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+
+    def test_loc_label_in_a_comment_is_not_a_leftover(self):
+        lines = self._shape_lines(("ctx->gpr[0] = spu_link(0x4818);", "ctx->gpr[0] = spu_link(0x4818); /* loc_00001234 */"),
+                                  ("    /* HALT-ASSERT", "    /* loc_00005678 HALT-ASSERT"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        body = "\n".join(lines).split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
+        code = "\n".join(spu_opt._code_view(body.split("\n")))
+        self.assertNotRegex(code, r"\bloc_[0-9A-Fa-f]{8}\b")   # the native body's code has no lifter label
+
+    def test_int_enable_prefix_and_conditional_jump_keep_their_guard(self):
+        lines = self._shape_lines(("    ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;",
+                                   "    if (ctx->gpr[5]._u32[0] == 0xFFFFFFFFu) { ctx->int_enable = 1; ctx->pc = ctx->gpr[2]._u32[0]; "
+                                   "g_spu_trampoline_fn = spu_indirect_branch; return; }"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        text = "\n".join(lines)
+        self.assertIn("if (ctx->gpr[5]._u32[0] == 0xFFFFFFFFu) { ctx->int_enable = 1; ctx->pc = ctx->gpr[2]._u32[0]; "
+                      "goto DISPATCH; }", text)
+
+    def test_every_declined_shape_reports_one_fixed_code_and_changes_nothing(self):
+        cases = {
+            "unmatched_ret": (("    SPU_RET(ctx);", "    SPU_RET_REG(ctx, 5);"),),
+            "unmatched_indirect": (("    ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;",
+                                    "    spu_indirect_branch(ctx);"),),
+            "call_mismatch": (("spu_drain_call(ctx, 0x4818);", "spu_drain_call(ctx, 0x4819);"),),
+            "unknown_indirect": (("    ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;",
+                                  "    ctx->pc = ctx->gpr[5]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;"),),
+            "missing_R_4734": (("    ctx->gpr[0] = spu_link(0x4734); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; "
+                                "spu_0001_at_0176C200_spu_func_0000C358(ctx); spu_drain_call(ctx, 0x4734); "
+                                "ctx->host_depth--; spu_img_restore(ctx, _si); }", "    /* gone */"),),
+            "undef_goto": (("goto loc_00005120;", "goto loc_00009999;"),),
+            "batch_anchor": (("    ctx->gpr[53] = spu_il(0xD0u);\n    spu_wrch(ctx, MFC_Cmd, ctx->gpr[53]);", "    /* none */"),),
+        }
+        for code, edits in cases.items():
+            with self.subTest(code=code):
+                lines = self._shape_lines(*edits)
+                before = list(lines)
+                done, reason = spu_opt._pass_dispq_native(lines, "real", "")
+                self.assertEqual((done, reason), (0, code))
+                self.assertIn(code, spu_opt.DISPQ_SKIP_CODES)
+                self.assertEqual(lines, before)
+
+    def test_printed_line_carries_a_fixed_skip_code_only(self):
+        # a dispatcher image whose 4808 has an unknown return: the TU is declined, the line names the fixed code
+        bad = (HERE_TESTS / "dispq" / "spu_recomp_lifter_fixture.c").read_text(encoding="utf-8").replace(
+            "    SPU_RET(ctx);", "    SPU_RET_REG(ctx, 5);", 1)
+        src = self._tree({SHA_DISPATCH: bad}, [registry_line(SHA_DISPATCH, "spu_func_00005120", "526173636")])
+        dst = self.tmp / "dst"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = spu_opt.main([str(src), str(dst)])
+        self.assertEqual(rc, 0)
+        line = out.getvalue().strip()
+        self.assertRegex(line, COUNT_RE)
+        self.assertTrue(line.endswith(" dispq_native=0 dispq_skip=unmatched_ret"), line)
+        for leak in (str(self.tmp), "spu_func", "spu_0001", SHA_DISPATCH, "0x"):
+            self.assertNotIn(leak, line)
+
+    def test_printed_line_without_a_decline_has_no_skip_suffix(self):
+        src = self._tree({SHA_DISPATCH: (HERE_TESTS / "dispq" / "spu_recomp_lifter_fixture.c").read_text(encoding="utf-8")},
+                         [registry_line(SHA_DISPATCH, "spu_func_00005120", "526173636")])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            spu_opt.main([str(src), str(self.tmp / "dst")])
+        line = out.getvalue().strip()
+        self.assertRegex(line, COUNT_RE)
+        self.assertIn(" dispq_native=1", line)
+        self.assertNotIn("dispq_skip", line)
+
     # --- dispq native, real lifter shapes (Round 51c) -----------------------------------------------------
 
     def _lifter_lines(self):
@@ -603,7 +698,8 @@ class SpuOptTest(unittest.TestCase):
                          [registry_line(SHA_OTHER, "spu_func_00000000", "7")])
         dst = self.tmp / "dst"
         c = self._run(src, dst)
-        self.assertEqual({k: v for k, v in c.items() if k != "files"}, ZERO)
+        self.assertEqual({k: v for k, v in c.items() if k not in ("files", "dispq_skip")}, ZERO)
+        self.assertIsNone(c["dispq_skip"])          # no dispatcher registry key: no dispatcher TU was attempted
         self.assertEqual(c["files"], len(snapshot(src)))
         self.assertEqual(snapshot(src), snapshot(dst))
 
@@ -614,11 +710,13 @@ class SpuOptTest(unittest.TestCase):
         first = self.tmp / "first"
         second = self.tmp / "second"
         c1 = self._run(src, first)
-        self.assertEqual({k: v for k, v in c1.items() if k != "files"},
+        self.assertEqual({k: v for k, v in c1.items() if k not in ("files", "dispq_skip")},
                          {"lr_wait": 1, "dispq_wait": 1, "wrch_light": 1, "synth2_ramp": 1, "synth2_mix": 1,
                           "synth2_resample": 0, "synth2_clear": 0, "poll_wait": 0, "dispq_native": 0})
+        self.assertEqual(c1["dispq_skip"], "missing_fn")   # the fixture dispatcher has only 5120: a fixed code
         c2 = self._run(first, second)
-        self.assertEqual({k: v for k, v in c2.items() if k != "files"}, ZERO)
+        self.assertEqual({k: v for k, v in c2.items() if k not in ("files", "dispq_skip")}, ZERO)
+        self.assertEqual(c2["dispq_skip"], "missing_fn")   # the same decline on the second pass
         self.assertEqual(snapshot(first), snapshot(second))
 
     def test_deterministic_output(self):

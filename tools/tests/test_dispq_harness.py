@@ -8,6 +8,10 @@ Two fixtures, the same program:
     bi (spu_lifter.py:931, :975), chunk-merged groups (3C90 holds 3D18 inline, C358 holds C438..C418 inline, each with
     loc_ labels and the merged-entry check), and the standalone copies.
 
+  - spu_recomp_shapes_fixture (generated here, Round 51d): the lifter fixture with the other statement shapes of the
+    emitters: legacy single-line SPU_DRAIN(ctx), a braced SPU_IB_DISPATCH jump, braced SPU_RET, a loc_ label in a
+    comment, an int_enable prefix and a conditional computed jump (never taken: the command word is small).
+
 Equivalence (approved definition, Round 51b):
   - lifted: full digest per scenario equals the 51a golden (both fixtures: the same program).
   - native, DES_DISPQ_BATCH=0 and 1: observable state equals the lifted run (queue and cursor memory, handler
@@ -22,6 +26,7 @@ Gates run here: host cc with ASan+UBSan and -Werror for both binaries of both fi
 compile (-DPS3RECOMP_UWP=1 -Werror) of the lifted and native fixture files and the driver. The Zig step is skipped when
 the ziglang package is not importable.
 """
+import atexit
 import importlib.util
 import os
 import re
@@ -47,9 +52,11 @@ SCENARIOS = 9
 SCEN_NAMES = ["same-line-batch", "cmd8-chain", "cross-line", "rare-35", "no-free-slot", "burst-300",
               "idle-100-then-publish", "external-indirect-7000", "gate-closed"]
 # name, fixture file, extra define for the lifted and native builds of that fixture
+_SHAPES_NAME = "spu_recomp_shapes_fixture.c"   # generated from the lifter fixture (see _shapes_text)
 VARIANTS = [
     ("fixture", "spu_recomp_fixture.c", []),
     ("lifter", "spu_recomp_lifter_fixture.c", ["-DDQ_LIFTER_SHAPE"]),
+    ("shapes", _SHAPES_NAME, ["-DDQ_LIFTER_SHAPE"]),
 ]
 PASS_RE = re.compile(r"^PASS dispq ([a-z0-9-]+): .*? mfc=(\d+) nd=(\d+) obs=([0-9a-f]{16}) trace=([0-9a-f]{16}) "
                      r"digest=([0-9a-f]{16})$", re.M)
@@ -58,12 +65,51 @@ CFLAGS = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fsanitize=
           "-fno-sanitize-recover=all"]
 
 
+_GEN_DIR = tempfile.mkdtemp(prefix="dispq_gen_")
+atexit.register(shutil.rmtree, _GEN_DIR, True)
+
+
+def _shapes_text():
+    """The lifter fixture rewritten in the other emitter shapes (see the module docstring). Same program."""
+    with open(os.path.join(DISPQ, "spu_recomp_lifter_fixture.c"), encoding="utf-8") as f:
+        t = f.read()
+
+    def sub(old, new, count=1):
+        nonlocal t
+        assert t.count(old) == count, old[:70]
+        t = t.replace(old, new)
+
+    sub('#include "dispq_rt.h"\n', '#include "dispq_rt.h"\n'
+        "/* emitter macros of the real lifter preamble (spu_lifter.py): the dispatch selector, and the legacy drain */\n"
+        "#define SPU_IB_DISPATCH spu_indirect_branch\n"
+        "#define SPU_DRAIN(c) spu_drain_call((c), 0x4818u)\n")
+    sub("    ctx->gpr[0] = spu_link(0x4818); { int32_t _si", "    /* loc_00001234 */ ctx->gpr[0] = spu_link(0x4818); { int _si")
+    sub("spu_drain_call(ctx, 0x4818); ctx->host_depth--;", "SPU_DRAIN(ctx); ctx->host_depth--;")
+    sub("    SPU_RET(ctx);", "    { SPU_RET(ctx); }", count=4)   # 3D18 and C418, inline and standalone
+    sub("    ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;",
+        "    if (ctx->gpr[5]._u32[0] == 0xFFFFFFFFu) { ctx->int_enable = 1; ctx->pc = ctx->gpr[2]._u32[0]; "
+        "g_spu_trampoline_fn = spu_indirect_branch; return; }\n"
+        "    { ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = SPU_IB_DISPATCH; return; }")
+    return t
+
+
+def _source(name):
+    """A fixture file: the checked-in ones, and the generated shapes variant."""
+    if name == _SHAPES_NAME:
+        path = os.path.join(_GEN_DIR, name)
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(_shapes_text())
+        return path
+    return os.path.join(DISPQ, name)
+
+
 def _host_cc():
     return shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 
 
 def _read(name):
-    with open(os.path.join(DISPQ, name), encoding="utf-8") as f:
+    with open(_source(name), encoding="utf-8") as f:
         return f.read()
 
 
@@ -99,7 +145,7 @@ class DispqHarness(unittest.TestCase):
                 f.write(_native_text(fixture))
             lifted_exe = os.path.join(cls._tmp, f"lifted_{name}")
             native_exe = os.path.join(cls._tmp, f"native_{name}")
-            b1 = subprocess.run([cls.cc] + CFLAGS + extra + inc + [rt, os.path.join(DISPQ, fixture), drv, "-o",
+            b1 = subprocess.run([cls.cc] + CFLAGS + extra + inc + [rt, _source(fixture), drv, "-o",
                                                                    lifted_exe], capture_output=True, text=True)
             b2 = subprocess.run([cls.cc] + CFLAGS + ["-DDQ_NATIVE_BUILD"] + extra + inc + [rt, native_src, drv,
                                                                                          "-o", native_exe],
@@ -146,7 +192,7 @@ class DispqHarness(unittest.TestCase):
             self.assertIn(lbl, lift)                                             # merged chunks inline
 
     def test_native_pass_on_each_fixture_is_applied_once_and_is_idempotent(self):
-        for fixture in ("spu_recomp_fixture.c", "spu_recomp_lifter_fixture.c"):
+        for fixture in ("spu_recomp_fixture.c", "spu_recomp_lifter_fixture.c", _SHAPES_NAME):
             lines = _read(fixture).split("\n")
             self.assertEqual(spu_opt.pass_dispq_native(lines, "fixture", ""), 1, fixture)
             text = "\n".join(lines)
@@ -158,7 +204,7 @@ class DispqHarness(unittest.TestCase):
             self.assertEqual(lines, before, fixture)
 
     def test_native_body_has_no_lifter_return_or_label_left(self):
-        for fixture in ("spu_recomp_fixture.c", "spu_recomp_lifter_fixture.c"):
+        for fixture in ("spu_recomp_fixture.c", "spu_recomp_lifter_fixture.c", _SHAPES_NAME):
             body = _native_text(fixture).split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
             self.assertNotRegex(body, r"\breturn;")
             self.assertNotIn("loc_", body)
@@ -179,7 +225,7 @@ class DispqHarness(unittest.TestCase):
                 native_path = os.path.join(tmp, f"native_{name}.c")
                 with open(native_path, "w", encoding="utf-8") as f:
                     f.write(_native_text(fixture))
-                jobs.append((f"lifted_{name}.c", os.path.join(DISPQ, fixture), extra))
+                jobs.append((f"lifted_{name}.c", _source(fixture), extra))
                 jobs.append((f"native_{name}.c", native_path, extra))
                 jobs.append((f"driver_{name}.c", os.path.join(DISPQ, "dispq_driver.c"), extra))
             for label, path, extra in jobs:
@@ -205,6 +251,24 @@ class DispqHarness(unittest.TestCase):
                 self.assertEqual(run.stdout.count("PASS dispq "), SCENARIOS, run.stdout)
                 self.assertIn("dispq_driver: PASS (9 scenarios, lifted path)", run.stdout)
                 self.assertEqual(sorted(rows), sorted(SCEN_NAMES))
+
+    def test_shapes_variant_is_the_same_program_as_the_lifter_fixture(self):
+        """The emitter-shape rewrites (legacy drain, braced dispatch and return, int_enable, conditional jump) keep
+        every observable: the lifted run of the shapes file gives the lifter fixture's digests, and its native pops
+        match it in every batch mode."""
+        lifter_lifted, _ = self._binaries("lifter")
+        shapes_lifted, shapes_native = self._binaries("shapes")
+        _, ref = self._run(lifter_lifted)
+        _, lifted = self._run(shapes_lifted)
+        self.assertEqual(sorted(lifted), sorted(SCEN_NAMES))
+        for scen in SCEN_NAMES:
+            self.assertEqual(lifted[scen]["digest"], ref[scen]["digest"], scen)
+            self.assertEqual(lifted[scen]["obs"], ref[scen]["obs"], scen)
+        for mode in ("0", "1", "3"):
+            with self.subTest(mode=mode):
+                _, rows = self._run(shapes_native, {"DES_DISPQ_BATCH": mode})
+                for scen in SCEN_NAMES:
+                    self.assertEqual(rows[scen]["obs"], ref[scen]["obs"], scen)
 
     def test_native_passes_its_own_checks_in_every_batch_mode_on_both_fixtures(self):
         for name, _, _ in VARIANTS:
