@@ -21,6 +21,7 @@ spu_active_state g_spu_active;
 _Thread_local int g_spu_active_depth;
 _Thread_local int g_spu_active_held;
 _Thread_local int g_spu_active_suspended;
+_Thread_local int g_spu_active_exempt;
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -216,6 +217,104 @@ static void test_env_default(void)
 #endif
 }
 
+/* ---- 6. an exempt thread (Command Dispatcher) never blocks and gives its token back ----------------------- */
+static pthread_mutex_t s_hm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_hcv = PTHREAD_COND_INITIALIZER;
+static int s_rel[2];                       /* s_rel[i]: holder i may leave */
+static atomic_int s_holders_in, s_exempt_done;
+
+static void* holder(void* arg)     /* takes a token and keeps it until its release flag is set */
+{
+    const int id = *(const int*)arg;
+    spu_active_enter();
+    atomic_fetch_add(&s_holders_in, 1);
+    pthread_mutex_lock(&s_hm);
+    while (!s_rel[id]) pthread_cond_wait(&s_hcv, &s_hm);
+    pthread_mutex_unlock(&s_hm);
+    spu_active_leave();
+    return NULL;
+}
+
+static void release_holder(int id)
+{
+    pthread_mutex_lock(&s_hm);
+    s_rel[id] = 1;
+    pthread_cond_broadcast(&s_hcv);
+    pthread_mutex_unlock(&s_hm);
+}
+
+static void* exempt_worker(void* arg)
+{
+    (void)arg;
+    /* Takes a token (the cap has room: one holder left), then becomes exempt: the token must come back at once. */
+    spu_active_enter();
+    spu_active_exempt_thread();
+    atomic_store(&s_exempt_done, 2);
+    /* Exempt: enter / suspend / resume / leave are all no-ops and never block. */
+    spu_active_enter();
+    spu_active_suspend_for_wait();
+    spu_active_resume_after_wait();
+    spu_active_leave();
+    atomic_store(&s_exempt_done, 4);
+    return NULL;
+}
+
+static void* exempt_fresh(void* arg)   /* exempt before any enter, while the cap is full */
+{
+    (void)arg;
+    spu_active_exempt_thread();
+    spu_active_enter();
+    spu_active_leave();
+    atomic_store(&s_exempt_done, 3);
+    return NULL;
+}
+
+static int wait_flag(atomic_int* f, int want, double secs)
+{
+    const double end = now_s() + secs;
+    while (atomic_load(f) != want && now_s() < end) usleep(1000);
+    return atomic_load(f) == want;
+}
+
+static void test_exempt(void)
+{
+    spu_active_configure(2);
+    s_rel[0] = s_rel[1] = 0;
+    atomic_store(&s_holders_in, 0);
+    int id0 = 0, id1 = 1;
+    pthread_t h[2];
+    pthread_create(&h[0], NULL, holder, &id0);
+    pthread_create(&h[1], NULL, holder, &id1);
+    while (atomic_load(&s_holders_in) < 2) usleep(1000);
+    CHECK(atomic_load(&g_spu_active.active) == 2);       /* cap full: both tokens held */
+
+    /* (a) a fresh exempt thread, with the cap full, runs to the end without waiting for a token */
+    atomic_store(&s_exempt_done, 0);
+    pthread_t f;
+    pthread_create(&f, NULL, exempt_fresh, NULL);
+    const int fresh_ok = wait_flag(&s_exempt_done, 3, 5.0);
+    CHECK(fresh_ok);
+    if (fresh_ok) pthread_join(f, NULL); else pthread_detach(f);
+    CHECK(atomic_load(&g_spu_active.active) == 2);        /* it neither took nor returned a token */
+
+    /* (b) one holder leaves: 1 token free. An exempt thread takes it, then gives it back the moment it is exempt. */
+    release_holder(1);
+    pthread_join(h[1], NULL);
+    CHECK(atomic_load(&g_spu_active.active) == 1);
+    atomic_store(&s_exempt_done, 0);
+    pthread_t x;
+    pthread_create(&x, NULL, exempt_worker, NULL);
+    const int worker_ok = wait_flag(&s_exempt_done, 4, 5.0);
+    CHECK(worker_ok);
+    if (worker_ok) pthread_join(x, NULL); else pthread_detach(x);
+    CHECK(atomic_load(&g_spu_active.active) == 1);        /* the worker's token came back; holder 0 keeps its own */
+
+    release_holder(0);
+    pthread_join(h[0], NULL);
+    CHECK(atomic_load(&g_spu_active.active) == 0);
+    spu_active_configure(2);
+}
+
 int main(void)
 {
     test_env_default();
@@ -224,6 +323,7 @@ int main(void)
     test_peak();
     test_blocks_when_full();
     test_signal_chain();
+    test_exempt();
     printf("test_spu_active_cap: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }

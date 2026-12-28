@@ -51,6 +51,7 @@ spu_active_state g_spu_active;
 _Thread_local int g_spu_active_depth;
 _Thread_local int g_spu_active_held;
 _Thread_local int g_spu_active_suspended;
+_Thread_local int g_spu_active_exempt;
 
 #ifdef __cplusplus
 extern "C" {
@@ -2106,9 +2107,117 @@ static inline int spu_dqw_done(spu_context* ctx)
     return memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0;
 }
 
+/* Fix 245: Havok's SPU ticket lock. The lifted back-edge at each Havok lock-spin site (patches: spu_opt.py poll_wait)
+ * re-runs GETLLAR + compare and spins. Under DES_SPU_MAX_ACTIVE those spinning jobs hold tokens the render path needs
+ * (the Command Dispatcher is exempt, see spu_active_cap.h), and a long convoy shows as 32 FPS combat frames.
+ *
+ * spu_getllar_poll_wait is called on the back-edge, when the guest has NOT been served yet. It never changes a guest
+ * register or LS byte: it only decides whether this thread waits, then returns, and the guest re-runs its GETLLAR.
+ *   dist = (ticket - now_serving) mod 2^16. dist 0 (served) or >= 64 (not a waiting ticket) returns at once.
+ *   Spin first (SPU_POLL_SPIN_US, default 20 us, from the start of this wait), and when dist == 1 (next in line) for
+ *   SPU_POLL_SPIN_NEXT_US (default 100 us) from when it became next. Then park: give the active token back, watch the
+ *   lock line, and sleep on ctx->lr_seq (at most 16 ms). The watch callback bumps lr_seq only when the waiter should
+ *   look again: served (0), next in line (from > 1), the queue moved further away, or dist >= 64.
+ *   Lost-wake: the waiter registers the watch, snapshots lr_seq, then re-reads now_serving. A release that lands after
+ *   the snapshot runs the callback after its own store, so it bumps lr_seq and the sleep returns at once.
+ * SPU_POLL_WAIT=0 = off. Off under SPU_LOCKSTEP (the sleep would hold the run token). */
+static volatile int s_pw_state;                 /* 0 = not read yet, 1 = off, 2 = on */
+static uint64_t s_pw_spin_ns, s_pw_spin_next_ns;
+
+static SPU_NOINLINE_COLD void spu_pw_cfg(void)
+{
+    const char* e = getenv("SPU_POLL_WAIT");
+    const char* a = getenv("SPU_POLL_SPIN_US");
+    const char* b = getenv("SPU_POLL_SPIN_NEXT_US");
+    s_pw_spin_ns = (uint64_t)(a ? (atoi(a) > 0 ? atoi(a) : 0) : 20) * 1000ull;
+    s_pw_spin_next_ns = (uint64_t)(b ? (atoi(b) > 0 ? atoi(b) : 0) : 100) * 1000ull;
+    __atomic_store_n(&s_pw_state, (e && *e == '0') ? 1 : 2, __ATOMIC_RELEASE);
+}
+
+/* (ticket - now_serving) mod 2^16 from the big-endian halfword in the high half of the 32-bit word at lock_ea. */
+static inline uint32_t spu_pw_dist(uint32_t lock_ea, uint32_t ticket)
+{
+    const uint32_t ea = lock_ea & ~3u;
+    const uint32_t now = ((uint32_t)__atomic_load_n(&vm_base[ea], __ATOMIC_RELAXED) << 8)
+                       | (uint32_t)__atomic_load_n(&vm_base[ea + 1], __ATOMIC_RELAXED);
+    return (uint32_t)((uint16_t)(ticket - now));
+}
+
+static inline int spu_pw_wakes(uint32_t was, uint32_t nd)
+{
+    return nd == 0 || (was > 1 && nd == 1) || nd > was || nd >= 64;
+}
+
+typedef struct spu_pw_watch {
+    spu_context* ctx;
+    uint32_t ea, ticket;
+    volatile uint32_t was_dist;          /* last dist seen; the callback updates it under the lock-line lock */
+} spu_pw_watch;
+
+static void spu_pw_wake(void* opaque)
+{
+    spu_pw_watch* w = (spu_pw_watch*)opaque;
+    const uint32_t was = __atomic_load_n(&w->was_dist, __ATOMIC_RELAXED);
+    const uint32_t nd = spu_pw_dist(w->ea, w->ticket);
+    __atomic_store_n(&w->was_dist, nd, __ATOMIC_RELAXED);
+    if (spu_pw_wakes(was, nd)) {
+        __atomic_fetch_add(&w->ctx->lr_seq, 1, __ATOMIC_SEQ_CST);
+        WakeByAddressAll((void*)&w->ctx->lr_seq);
+    }
+}
+
+typedef struct spu_pw_episode {
+    spu_context* ctx;
+    uint32_t line, ticket;
+    uint64_t start_ns, last_ns, next_ns;
+} spu_pw_episode;
+static _Thread_local spu_pw_episode s_pw_ep;
+
+void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea);
+void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea)
+{
+    (void)site;   /* per-site counters live in the lifted job's stats only; the wait does not depend on it */
+    if (__atomic_load_n(&s_pw_state, __ATOMIC_ACQUIRE) == 0) spu_pw_cfg();
+    if (__atomic_load_n(&s_pw_state, __ATOMIC_ACQUIRE) != 2) return;
+    if (!ctx || !vm_base || yz_lockstep_enabled()) return;
+
+    const uint32_t ticket = my_ticket & 0xFFFFu;
+    const uint32_t dist = spu_pw_dist(lock_ea, ticket);
+    if (dist == 0 || dist >= 64) { s_pw_ep.ctx = NULL; return; }   /* served, or not a waiting ticket lock */
+
+    const uint64_t now = spu_host_ns();
+    spu_pw_episode* e = &s_pw_ep;
+    if (e->ctx != ctx || e->line != (lock_ea & ~127u) || e->ticket != ticket || now - e->last_ns > 1000000ull) {
+        e->ctx = ctx;
+        e->line = lock_ea & ~127u;
+        e->ticket = ticket;
+        e->start_ns = now;
+        e->next_ns = 0;
+    }
+    e->last_ns = now;
+    if (dist == 1) { if (!e->next_ns) e->next_ns = now; }
+    else e->next_ns = 0;
+
+    const int spin = (now - e->start_ns < s_pw_spin_ns) || (dist == 1 && now - e->next_ns < s_pw_spin_next_ns);
+    if (spin) return;
+
+    /* Park: no token while asleep; the lock line watched so a release wakes us. */
+    spu_pw_watch w = { ctx, lock_ea, ticket, dist };
+    spu_coh_watch watch;
+    spu_active_suspend_for_wait();
+    spu_coh_watch_add(&watch, lock_ea, spu_pw_wake, &w);
+    const long seq = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST);
+    if (!spu_pw_wakes(__atomic_load_n(&w.was_dist, __ATOMIC_RELAXED), spu_pw_dist(lock_ea, ticket)))
+        WaitOnAddress((volatile void*)&ctx->lr_seq, (void*)&seq, sizeof seq, 16);
+    spu_coh_watch_remove(&watch);
+    spu_active_resume_after_wait();
+    e->last_ns = spu_host_ns();
+}
+
 u128 spu_rdch_dispq_wait(spu_context* ctx);
 u128 spu_rdch_dispq_wait(spu_context* ctx)
 {
+    spu_active_exempt_thread();   /* Command Dispatcher: never queues behind the DES_SPU_MAX_ACTIVE cap */
     int st = __atomic_load_n(&s_dqw_state, __ATOMIC_ACQUIRE);
     if (st == 0 || st == 3) {
         int expect = 0;

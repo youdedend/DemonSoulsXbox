@@ -71,9 +71,17 @@ INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"')
 HELPERS_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"spu_helpers\.h"')
 CONTEXT_INCLUDE_RE = re.compile(r'#\s*include\s+"([^"]*)spu_context\.h"')
 
+POLL_WAIT_MAX_IMAGES = 4
+POLL_WAIT_FIRST_SITE = 6          # lr_wait uses sites 0..3; poll_wait uses 6..9 (Fix 245)
+POLL_AI_RE = re.compile(r"^\s*ctx->gpr\[33\] = spu_ai\(ctx->gpr\[7\], 14\);\s*$")
+POLL_ROTQBY = "ctx->gpr[31] = spu_rotqby(ctx->gpr[32], ctx->gpr[33]);"
+POLL_CEQH = "ctx->gpr[30] = spu_ceqh(ctx->gpr[31], ctx->gpr[14]);"
+POLL_BRANCH_RE = re.compile(r"^(\s*)if \(ctx->gpr\[30\]\._u16\[0\] == 0\) goto (loc_[0-9A-Fa-f]+);\s*$")
+
 LR_PROTO = "u128 spu_rdch_lr_wait(spu_context* ctx, int site);"
 DISPQ_PROTO = "u128 spu_rdch_dispq_wait(spu_context* ctx);"
 LIGHT_PROTO = "void spu_wrch_light(spu_context* ctx, uint32_t channel, u128 value);"
+POLL_PROTO = "void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea);"
 RAMP_CALL = "spu_synth2_ramp_passes(ctx);"
 MIX_CALL = "spu_synth2_mix_passes(ctx);"
 
@@ -251,11 +259,37 @@ def pass_synth2(lines, include_line):
     return ramp, mix
 
 
+def pass_poll_wait(lines, site):
+    """Fix 245: the Havok ticket-lock back-edge in one image. Returns the number of replacements (0 or 1).
+
+    The four lines the lifter emits for `if (ticket != now_serving) goto loc` (the spin): ai / rotqby / ceqh, then the
+    branch on gpr[30]. The branch becomes a call to spu_getllar_poll_wait (it spins, or parks, and never changes a
+    guest register) followed by the same goto. A site number per image, from POLL_WAIT_FIRST_SITE."""
+    n = len(lines)
+    done = 0
+    for i in range(n - 3):
+        if not POLL_AI_RE.match(lines[i]):
+            continue
+        if not (_is(lines[i + 1], POLL_ROTQBY) and _is(lines[i + 2], POLL_CEQH)):
+            continue
+        m = POLL_BRANCH_RE.match(lines[i + 3])
+        if not m:
+            continue
+        indent, target = m.group(1), m.group(2)
+        lines[i + 3] = (f"{indent}if (ctx->gpr[30]._u16[0] == 0) {{ spu_getllar_poll_wait(ctx, {site}, "
+                        f"ctx->gpr[14]._u16[0], ctx->gpr[7]._u32[0]); goto {target}; }}")
+        done += 1
+        break   # one back-edge per image: the first Havok ticket spin in it
+    if done:
+        ensure_proto(lines, POLL_PROTO)
+    return done
+
+
 def optimize(src: Path, dst: Path):
     """Copy src to dst and apply the passes. Returns the counts dict."""
     copied = copy_tree(src, dst)
     counts = {"files": len(copied), "lr_wait": 0, "dispq_wait": 0, "wrch_light": 0,
-              "synth2_ramp": 0, "synth2_mix": 0}
+              "synth2_ramp": 0, "synth2_mix": 0, "poll_wait": 0}
     synth2_keys, dispatch_keys = registry_dirs(dst)
     images = sorted(p.parent for p in dst.glob("*/spu_recomp.c"))
 
@@ -285,6 +319,20 @@ def optimize(src: Path, dst: Path):
         done = pass_lr_wait(lines, used)
         if done:
             counts["lr_wait"] += done
+            used += 1
+            _write_if_changed(source, text, lines)
+
+    # poll_wait (Fix 245): the Havok ticket-lock back-edge, in at most POLL_WAIT_MAX_IMAGES images.
+    used = 0
+    for image in images:
+        if used >= POLL_WAIT_MAX_IMAGES:
+            break
+        source = image / "spu_recomp.c"
+        text = source.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        done = pass_poll_wait(lines, POLL_WAIT_FIRST_SITE + used)
+        if done:
+            counts["poll_wait"] += done
             used += 1
             _write_if_changed(source, text, lines)
 
@@ -335,7 +383,8 @@ def main(argv=None):
         print(f"spu_opt: failed ({type(exc).__name__})", file=sys.stderr)
         return 1
     print(f"spu_opt: files={c['files']} lr_wait={c['lr_wait']} dispq_wait={c['dispq_wait']} "
-          f"wrch_light={c['wrch_light']} synth2_ramp={c['synth2_ramp']} synth2_mix={c['synth2_mix']}")
+          f"wrch_light={c['wrch_light']} synth2_ramp={c['synth2_ramp']} synth2_mix={c['synth2_mix']} "
+          f"poll_wait={c['poll_wait']}")
     return 0
 
 

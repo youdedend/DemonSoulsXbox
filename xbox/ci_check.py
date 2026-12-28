@@ -1207,6 +1207,57 @@ else:
               "a 16-thread signal chain at cap 2 completes with waiters parked off-token, nested/repeated calls "
               "idempotent (" + (_ac_r.stdout.strip().splitlines()[-1] if _ac_r.stdout.strip() else _ac_r.stderr.strip()[-300:]) + ")")
     _sh.rmtree(_ac_out, ignore_errors=True)
+
+# Fix 245: spu_getllar_poll_wait (Havok's SPU ticket lock). The test compiles spu_channels.c in (its wait state is
+# file-static), so the runtime objects it links are built here without -Werror: their warnings are pre-existing and not
+# this test's. The test itself, and the spu_channels.c lines it covers, are built with -Werror.
+_pw_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _pw_cc is None:
+    print("  skip no host C compiler; test_spu_poll_wait not run")
+else:
+    _pw_spu = os.path.join(ROOT, "ps3recomp", "runtime", "spu")
+    _pw_plat = os.path.join(ROOT, "ps3recomp", "runtime", "platform")
+    _pw_inc = ["-I" + os.path.join(ROOT, "ps3recomp", "include"), "-I" + _pw_spu, "-I" + _pw_plat]
+    _pw_out = _tf.mkdtemp(prefix="spu_poll_wait_")
+    _pw_flags = ["-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-D_GNU_SOURCE"]
+    _pw_deps = ["spu_drain.c", "spu_lockstep.c", "spu_coherency.c", "spu_workload.c", "spurs_policy.c", "spurs_job.c",
+                "spu_tsp_weak.c", "spu_vm_pagemap.c", "spurs_policy_blob_weak.c", "spu_interp.c"]
+    _pw_objs = []
+    _pw_ok = True
+    for _f in _pw_deps:
+        _o = os.path.join(_pw_out, _f[:-2] + ".o")
+        _r = subprocess.run([_pw_cc] + _pw_flags + ["-w"] + _pw_inc + ["-c", os.path.join(_pw_spu, _f), "-o", _o],
+                            capture_output=True, text=True)
+        if _r.returncode != 0:
+            _pw_ok = False
+            check(False, "test_spu_poll_wait: runtime object " + _f + " did not compile: " + _r.stderr.strip()[:300])
+            break
+        _pw_objs.append(_o)
+    if _pw_ok:
+        _o = os.path.join(_pw_out, "win32_compat.o")
+        _r = subprocess.run([_pw_cc] + _pw_flags + ["-w", "-I" + _pw_plat, "-c", os.path.join(_pw_plat, "win32_compat.c"),
+                             "-o", _o], capture_output=True, text=True)
+        _pw_objs.append(_o)
+        _pw_exe = os.path.join(_pw_out, "test_spu_poll_wait")
+        _b = subprocess.run([_pw_cc] + _pw_flags + ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                             "-Wno-misleading-indentation", "-Wno-unused-variable", "-Wno-unused-function",
+                             "-Wno-return-type", "-Wno-clobbered"] + _pw_inc +
+                            [os.path.join(_pw_spu, "tests", "test_spu_poll_wait.c")] + _pw_objs +
+                            ["-lpthread", "-lm", "-o", _pw_exe], capture_output=True, text=True)
+        if _b.returncode != 0:
+            check(False, "test_spu_poll_wait did not compile: " + _b.stderr.strip()[:500])
+        else:
+            _r1 = subprocess.run([_pw_exe], capture_output=True, text=True, timeout=180)
+            _r2 = subprocess.run([_pw_exe], capture_output=True, text=True, timeout=120,
+                                 env=dict(os.environ, SPU_POLL_WAIT="0"))
+            check(_r1.returncode == 0 and "PASS" in _r1.stdout,
+                  "test_spu_poll_wait: immediate return at dist 0 and >= 64, wake on release and on becoming next, "
+                  "no wake on a far move, token given up while parked (" +
+                  ((_r1.stdout.strip().splitlines() or [_r1.stderr.strip()[-300:]])[-1][:160]) + ")")
+            check(_r2.returncode == 0 and "PASS" in _r2.stdout,
+                  "test_spu_poll_wait: SPU_POLL_WAIT=0 never parks and never touches the token (" +
+                  ((_r2.stdout.strip().splitlines() or [_r2.stderr.strip()[-300:]])[-1][:120]) + ")")
+    _sh.rmtree(_pw_out, ignore_errors=True)
 print()
 # Round 42: the guest-FP PSO recipe codec (libs/video/rsx_pso_recipe.h) is pure C. Its host test runs under
 # ASan+UBSan with -Werror, and the backend must actually use the header (the prewarm and the dedup file rely on it).

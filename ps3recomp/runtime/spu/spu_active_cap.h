@@ -33,6 +33,7 @@ extern spu_active_state g_spu_active;
 extern _Thread_local int g_spu_active_depth;       /* enter depth of this thread */
 extern _Thread_local int g_spu_active_held;        /* this thread holds one token */
 extern _Thread_local int g_spu_active_suspended;   /* this thread gave its token up for a wait */
+extern _Thread_local int g_spu_active_exempt;      /* this thread is exempt from the cap (Command Dispatcher) */
 
 static inline int spu_active_clamp(int v)
 {
@@ -87,11 +88,24 @@ static inline void spu_active_release(void)
     WakeByAddressSingle((PVOID)&g_spu_active.active);
 }
 
+/* Marks the calling thread exempt from the cap for good. An exempt thread never takes a token and never blocks on
+ * one. If it holds a token now, it gives that token back at once (so the cap sees it leave). Only the persistent
+ * Command Dispatcher (spu_rdch_dispq_wait) calls this: its work is the critical render path, and it must not queue
+ * behind background Havok tasks while those stay capped. */
+static inline void spu_active_exempt_thread(void)
+{
+    g_spu_active_exempt = 1;
+    if (g_spu_active_held > 0 && !g_spu_active_suspended) {
+        g_spu_active_held = 0;
+        spu_active_release();
+    }
+}
+
 /* Outermost enter takes a token (blocking while the cap is full); nested enters only count. */
 static inline void spu_active_enter(void)
 {
     spu_active_ready();
-    if (!g_spu_active.cap) return;
+    if (!g_spu_active.cap || g_spu_active_exempt) return;
     if (g_spu_active_depth++ == 0) {
         spu_active_acquire();
         g_spu_active_held = 1;
@@ -101,7 +115,7 @@ static inline void spu_active_enter(void)
 /* Outermost leave returns the token, unless it was given up for a wait and not yet resumed. */
 static inline void spu_active_leave(void)
 {
-    if (!g_spu_active.cap) return;
+    if (!g_spu_active.cap || g_spu_active_exempt) return;
     if (g_spu_active_depth <= 0) return;   /* unbalanced leave: nothing to undo */
     if (--g_spu_active_depth == 0) {
         if (g_spu_active_held) {
@@ -115,7 +129,7 @@ static inline void spu_active_leave(void)
 /* Before a wait: give the token back, but only if this thread holds one. */
 static inline void spu_active_suspend_for_wait(void)
 {
-    if (!g_spu_active.cap) return;
+    if (!g_spu_active.cap || g_spu_active_exempt) return;
     if (g_spu_active_held) {
         g_spu_active_held = 0;
         g_spu_active_suspended = 1;
@@ -126,7 +140,7 @@ static inline void spu_active_suspend_for_wait(void)
 /* After a wait: take the token back, but only if this thread gave one up. */
 static inline void spu_active_resume_after_wait(void)
 {
-    if (!g_spu_active.cap) return;
+    if (!g_spu_active.cap || g_spu_active_exempt) return;
     if (g_spu_active_suspended) {
         spu_active_acquire();
         g_spu_active_held = 1;

@@ -16,8 +16,8 @@ sys.path.insert(0, str(TOOLS))
 import spu_opt  # noqa: E402
 
 COUNT_RE = re.compile(
-    r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+$")
-ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0}
+    r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+ poll_wait=\d+$")
+ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0, "poll_wait": 0}
 
 # Names as spu_program_pipeline.py makes them: spu_ + sha256 of the image.
 SHA_SYNTH = "spu_" + hashlib.sha256(b"synth2").hexdigest()
@@ -81,6 +81,22 @@ loc_00005120:
     spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[5]);
 }
 """
+
+
+# Fix 245: the Havok ticket-lock back-edge, as the lifter emits it (four statements; the branch is the last).
+POLL_BODY = """#include "spu_recomp.h"
+void spu_func_00000500(spu_context* ctx) {
+loc_00000510:
+    ctx->gpr[33] = spu_ai(ctx->gpr[7], 14);
+    ctx->gpr[31] = spu_rotqby(ctx->gpr[32], ctx->gpr[33]);
+    ctx->gpr[30] = spu_ceqh(ctx->gpr[31], ctx->gpr[14]);
+    if (ctx->gpr[30]._u16[0] == 0) goto loc_00000510;
+    ctx->gpr[2] = spu_rdch(ctx, MFC_RdAtomicStat);
+}
+"""
+
+# A decoy: the same ai, but the compare reads another register, so it is not the ticket lock.
+POLL_DECOY = POLL_BODY.replace("spu_ceqh(ctx->gpr[31], ctx->gpr[14])", "spu_ceqh(ctx->gpr[31], ctx->gpr[15])")
 
 
 def write(path: Path, text: str):
@@ -268,6 +284,41 @@ class SpuOptTest(unittest.TestCase):
 
     # --- whole-tree behaviour ----------------------------------------------------------------------------
 
+    # --- poll_wait: Fix 245, the Havok ticket-lock back-edge ---------------------------------------------
+
+    def test_poll_wait_wraps_the_back_edge_branch_with_the_guest_goto_kept(self):
+        src = self._tree({SHA_HAVOK[0]: POLL_BODY, SHA_HAVOK[1]: POLL_DECOY})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["poll_wait"], 1)
+        text = read(dst, SHA_HAVOK[0])
+        self.assertIn("    if (ctx->gpr[30]._u16[0] == 0) { spu_getllar_poll_wait(ctx, 6, "
+                      "ctx->gpr[14]._u16[0], ctx->gpr[7]._u32[0]); goto loc_00000510; }", text)
+        self.assertIn("void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea);",
+                      text)
+        # the three compare lines are untouched, so the guest's registers are the same as before
+        self.assertIn("    ctx->gpr[30] = spu_ceqh(ctx->gpr[31], ctx->gpr[14]);\n", text)
+        self.assertEqual(read(dst, SHA_HAVOK[1]), POLL_DECOY)
+
+    def test_poll_wait_sites_are_distinct_and_capped_at_four_images(self):
+        images = {SHA_HAVOK[i]: POLL_BODY for i in range(6)}
+        src = self._tree(images)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["poll_wait"], 4)
+        sites = []
+        for name in sorted(images):
+            sites += re.findall(r"spu_getllar_poll_wait\(ctx, (\d+),", read(dst, name))
+        self.assertEqual(sites, ["6", "7", "8", "9"])
+        self.assertEqual(read(dst, sorted(images)[4]), POLL_BODY)
+
+    def test_poll_wait_is_idempotent(self):
+        src = self._tree({SHA_HAVOK[0]: POLL_BODY})
+        first, second = self.tmp / "first", self.tmp / "second"
+        self.assertEqual(self._run(src, first)["poll_wait"], 1)
+        self.assertEqual(self._run(first, second)["poll_wait"], 0)
+        self.assertEqual(snapshot(first), snapshot(second))
+
     def test_non_matching_tree_is_copied_unchanged_with_zero_edits(self):
         other = '#include "spu_recomp.h"\nvoid spu_func_00000000(spu_context* ctx) { }\n'
         src = self._tree({SHA_OTHER: other, "spu_0042": other},
@@ -286,7 +337,8 @@ class SpuOptTest(unittest.TestCase):
         second = self.tmp / "second"
         c1 = self._run(src, first)
         self.assertEqual({k: v for k, v in c1.items() if k != "files"},
-                         {"lr_wait": 1, "dispq_wait": 1, "wrch_light": 1, "synth2_ramp": 1, "synth2_mix": 1})
+                         {"lr_wait": 1, "dispq_wait": 1, "wrch_light": 1, "synth2_ramp": 1, "synth2_mix": 1,
+                          "poll_wait": 0})
         c2 = self._run(first, second)
         self.assertEqual({k: v for k, v in c2.items() if k != "files"}, ZERO)
         self.assertEqual(snapshot(first), snapshot(second))
@@ -317,7 +369,7 @@ class SpuOptTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], COUNT_RE)
         self.assertNotIn(str(self.tmp), proc.stdout)
-        self.assertIn("synth2_ramp=1 synth2_mix=1", lines[0])
+        self.assertIn("synth2_ramp=1 synth2_mix=1 poll_wait=0", lines[0])
 
     def test_cli_failure_is_generic_and_nonzero(self):
         missing = self.tmp / "does_not_exist"
