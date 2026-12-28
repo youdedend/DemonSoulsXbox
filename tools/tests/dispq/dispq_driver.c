@@ -5,6 +5,12 @@
  * and (where stated) the MFC op count. Then it prints a digest over local store, the queue and cursor memory, the
  * registers the image uses, pc, and the whole trace. Round 51b compares the native path's digest to these.
  *
+ * Round 51b: the same driver builds against the native pop (spu_recomp_native.c, generated from the fixture by
+ * tools/spu_opt.py pass_dispq_native, built with -DDQ_NATIVE_BUILD). The lifted build checks the full digests against the
+ * 51a goldens. The native build cannot (its dispatch records differ by design), so it checks the observable state
+ * (obs: queue and cursor memory, the handler sequence, polls, handoff pc, tail), and the trace without 'D' records (trace).
+ * The gate-closed run is the lifted run in either build, so its full digest must equal the same-line golden.
+ *
  * Exit status 0 only when every scenario passes. Output: one PASS or FAIL line per scenario.
  */
 #include "dispq_rt.h"
@@ -25,7 +31,23 @@ typedef struct {
     int nmfc;
     int halted;
     uint64_t digest;
+    uint64_t obs;
+    uint64_t trace;
+    int nd;
 } dq_res;
+
+/* The 51a lifted-path digests (full digest, all records and registers). Gate-closed repeats the same-line digest. */
+static const uint64_t k_golden[9] = {
+    0x5336c9ef0259e920ull, 0x7a12a2cde2014482ull, 0x1dc559631a9de15cull, 0x83b19d82c6e6000aull,
+    0x2aeb04be4a4821beull, 0x426cad29f490e3b7ull, 0x3a21f94ec041a94dull, 0x4017bfbedbebd849ull,
+    0x5336c9ef0259e920ull,
+};
+#ifdef DQ_NATIVE_BUILD
+#define DQ_GOLD(k) 0
+#else
+#define DQ_GOLD(k) k_golden[k]
+#endif
+void spu_func_00004808(spu_context* ctx);
 
 static void ea_w32(uint32_t a, uint32_t v)
 {
@@ -69,6 +91,9 @@ static void reset_machine(void)
     g_dq_polls = 0;
     g_dq_on_poll = NULL;
     g_spu_trampoline_fn = NULL;
+    g_dq_nh = 0;
+    g_dq_probe_n = 0;
+    g_dq_probe_fn = spu_func_00004808;
     /* The no-free-slot pair (3C90 compares them): free by default. */
     spu_ls_write32(&s_ctx, 0x13384u, 0x100u);
     spu_ls_write32(&s_ctx, 0x13388u, 0x10u);
@@ -104,6 +129,7 @@ static int run_from_4808(void)
         spu_fn f = g_spu_trampoline_fn;
         if (!f) break;
         g_spu_trampoline_fn = NULL;
+        dq_probe(f);
         s_ctx.steps++;
         f(&s_ctx);
     }
@@ -118,6 +144,7 @@ static void collect(dq_res* r)
         if (e->tag == 'H') { if (r->nhandled < 512) r->handled[r->nhandled++] = e->a; }
         else if (e->tag == 'X') { if (!r->handoff) r->handoff = e->a; }
         else if (e->tag == 'M') r->nmfc++;
+        else if (e->tag == 'D') r->nd++;
     }
     r->polls = g_dq_polls;
     r->tail = ea_r32(0x20000u);
@@ -131,6 +158,25 @@ static void collect(dq_res* r)
     h = fnv(h, &s_ctx.host_depth, sizeof s_ctx.host_depth);
     h = fnv(h, g_dq_log, (size_t)g_dq_nlog * sizeof g_dq_log[0]);
     r->digest = h;
+
+    uint64_t o = 1469598103934665603ull;     /* observable state */
+    o = fnv(o, g_ea + 0x20000u, 0x1100u);
+    o = fnv(o, s_ctx.ls + 0x13400u, 4u);      /* the tail word; the head copy is a cache, refreshed by the next GETLLAR */
+    o = fnv(o, s_ctx.ls + 0x13480u, 0x80u);
+    o = fnv(o, s_ctx.ls + 0x13500u, 0x300u);
+    o = fnv(o, &s_ctx.pc, sizeof s_ctx.pc);
+    o = fnv(o, &s_ctx.host_depth, sizeof s_ctx.host_depth);
+    o = fnv(o, r->handled, (size_t)r->nhandled * sizeof r->handled[0]);
+    o = fnv(o, &r->polls, sizeof r->polls);
+    o = fnv(o, &r->handoff, sizeof r->handoff);
+    o = fnv(o, &r->halted, sizeof r->halted);
+    o = fnv(o, &r->tail, sizeof r->tail);
+    r->obs = o;
+
+    uint64_t t = 1469598103934665603ull;     /* every record but the dispatches */
+    for (int i = 0; i < g_dq_nlog; i++)
+        if (g_dq_log[i].tag != 'D') t = fnv(t, &g_dq_log[i], sizeof g_dq_log[i]);
+    r->trace = t;
 }
 
 /* A scenario's expectations. nmfc < 0 and digest_want == 0 mean "not checked". */
@@ -142,9 +188,9 @@ static void check(const char* name, const dq_res* r, const uint32_t* seq, int ns
     for (int i = 0; ok && i < nseq; i++) ok = r->handled[i] == seq[i];
     if (nmfc >= 0) ok = ok && r->nmfc == nmfc;
     if (digest_want) ok = ok && r->digest == digest_want;
-    printf("%s dispq %s: handled=%d polls=%u handoff=0x%05X tail=%u mfc=%d digest=%016llx\n",
+    printf("%s dispq %s: handled=%d polls=%u handoff=0x%05X tail=%u mfc=%d nd=%d obs=%016llx trace=%016llx digest=%016llx\n",
            ok ? "PASS" : "FAIL", name, r->nhandled, (unsigned)r->polls, (unsigned)r->handoff, (unsigned)r->tail,
-           r->nmfc, (unsigned long long)r->digest);
+           r->nmfc, r->nd, (unsigned long long)r->obs, (unsigned long long)r->trace, (unsigned long long)r->digest);
     if (!ok) s_fail++;
 }
 
@@ -156,8 +202,6 @@ static void idle_then_publish(spu_context* ctx, uint32_t p)
     if (p >= 105u) spu_halt(ctx);
 }
 
-static uint64_t s1_digest;
-
 static void scen_same_line_batch(void)
 {
     reset_machine();
@@ -167,8 +211,7 @@ static void scen_same_line_batch(void)
     run_from_4808();
     dq_res r; collect(&r);
     const uint32_t want[3] = { 0x4958u, 0x4958u, 0x4958u };
-    check("same-line-batch", &r, want, 3, 5u, 0u, 3u, -1, 0);
-    s1_digest = r.digest;
+    check("same-line-batch", &r, want, 3, 5u, 0u, 3u, -1, DQ_GOLD(0));
 }
 
 static void scen_cmd8_chain(void)
@@ -180,7 +223,7 @@ static void scen_cmd8_chain(void)
     run_from_4808();
     dq_res r; collect(&r);
     const uint32_t want[4] = { 0x49C0u, 0x4A08u, 0x49C0u, 0x4A08u };
-    check("cmd8-chain", &r, want, 4, 5u, 0u, 2u, -1, 0);
+    check("cmd8-chain", &r, want, 4, 5u, 0u, 2u, -1, DQ_GOLD(1));
 }
 
 static void scen_cross_line(void)
@@ -192,7 +235,7 @@ static void scen_cross_line(void)
     run_from_4808();
     dq_res r; collect(&r);
     const uint32_t want[7] = { 0x4958u, 0x49C0u, 0x4A08u, 0x4958u, 0x49C0u, 0x4A08u, 0x4958u };
-    check("cross-line", &r, want, 7, 5u, 0u, 35u, -1, 0);
+    check("cross-line", &r, want, 7, 5u, 0u, 35u, -1, DQ_GOLD(2));
 }
 
 static void scen_rare_35(void)
@@ -202,7 +245,7 @@ static void scen_rare_35(void)
     publish(0u, c, 1u);
     run_from_4808();
     dq_res r; collect(&r);
-    check("rare-35", &r, NULL, 0, 0u, 0x4130u, 1u, -1, 0);
+    check("rare-35", &r, NULL, 0, 0u, 0x4130u, 1u, -1, DQ_GOLD(3));
 }
 
 static void scen_no_free_slot(void)
@@ -214,7 +257,7 @@ static void scen_no_free_slot(void)
     publish(0u, c, 1u);
     run_from_4808();
     dq_res r; collect(&r);
-    check("no-free-slot", &r, NULL, 0, 0u, 0x3D68u, 0u, 0, 0);
+    check("no-free-slot", &r, NULL, 0, 0u, 0x3D68u, 0u, 0, DQ_GOLD(4));
 }
 
 static void scen_burst(void)
@@ -228,7 +271,16 @@ static void scen_burst(void)
     dq_res r; collect(&r);
     static uint32_t want[300];
     for (uint32_t i = 0; i < 300u; i++) want[i] = 0x4958u;
-    check("burst-300", &r, want, 300, 5u, 0u, 300u, -1, 0);
+    check("burst-300", &r, want, 300, 5u, 0u, 300u, -1, DQ_GOLD(5));
+#ifdef DQ_NATIVE_BUILD
+    if (!(getenv("DES_DISPQ_NATIVE") && getenv("DES_DISPQ_NATIVE")[0] == '0')) {
+    /* Native: the drain loop gets the image back once per DES_DISPQ_BURST commands: the probes are the start (H = 0) and
+     * the one burst handoff (H = 256); the second activation finishes the 44 commands and the idle polls. */
+    if (g_dq_probe_n == 2 && g_dq_probe_hs[0] == 0u && g_dq_probe_hs[1] == 256u)
+        printf("PASS handoff dispq burst-300 native: handoff at H=256, probes=%d\n", g_dq_probe_n);
+    else { printf("FAIL handoff dispq burst-300 native: probes=%d h1=%u\n", g_dq_probe_n, (unsigned)g_dq_probe_hs[1]); s_fail++; }
+    }
+#endif
 }
 
 static void scen_idle_then_publish(void)
@@ -238,7 +290,7 @@ static void scen_idle_then_publish(void)
     run_from_4808();
     dq_res r; collect(&r);
     const uint32_t want[1] = { 0x4958u };
-    check("idle-100-then-publish", &r, want, 1, 105u, 0u, 1u, -1, 0);
+    check("idle-100-then-publish", &r, want, 1, 105u, 0u, 1u, -1, DQ_GOLD(6));
 }
 
 static void scen_external_handler(void)
@@ -250,7 +302,7 @@ static void scen_external_handler(void)
     run_from_4808();
     dq_res r; collect(&r);
     const uint32_t want[1] = { 0x7000u };
-    check("external-indirect-7000", &r, want, 1, 5u, 0u, 1u, -1, 0);
+    check("external-indirect-7000", &r, want, 1, 5u, 0u, 1u, -1, DQ_GOLD(7));
 }
 
 static void scen_gate_closed(void)
@@ -265,7 +317,7 @@ static void scen_gate_closed(void)
     run_from_4808();
     dq_res r; collect(&r);
     const uint32_t want[3] = { 0x4958u, 0x4958u, 0x4958u };
-    check("gate-closed", &r, want, 3, 5u, 0u, 3u, -1, s1_digest);
+    check("gate-closed", &r, want, 3, 5u, 0u, 3u, -1, k_golden[8]);
 }
 
 int main(void)
@@ -280,6 +332,10 @@ int main(void)
     scen_external_handler();
     scen_gate_closed();
     if (s_fail) { printf("dispq_driver: FAIL (%d)\n", s_fail); return 1; }
+#ifdef DQ_NATIVE_BUILD
+    printf("dispq_driver: PASS (9 scenarios, native path)\n");
+#else
     printf("dispq_driver: PASS (9 scenarios, lifted path)\n");
+#endif
     return 0;
 }

@@ -15,11 +15,13 @@ sys.path.insert(0, str(TOOLS))
 
 import spu_opt  # noqa: E402
 
+HERE_TESTS = Path(__file__).resolve().parent
+
 COUNT_RE = re.compile(
     r"^spu_opt: files=\d+ lr_wait=\d+ dispq_wait=\d+ wrch_light=\d+ synth2_ramp=\d+ synth2_mix=\d+ "
-    r"synth2_resample=\d+ synth2_clear=\d+ poll_wait=\d+$")
+    r"synth2_resample=\d+ synth2_clear=\d+ poll_wait=\d+ dispq_native=\d+$")
 ZERO = {"lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0,
-        "synth2_clear": 0, "poll_wait": 0}
+        "synth2_clear": 0, "poll_wait": 0, "dispq_native": 0}
 
 # Names as spu_program_pipeline.py makes them: spu_ + sha256 of the image.
 SHA_SYNTH = "spu_" + hashlib.sha256(b"synth2").hexdigest()
@@ -332,6 +334,67 @@ class SpuOptTest(unittest.TestCase):
         self.assertEqual(sites, ["0", "1", "2", "3"])
         self.assertEqual(read(dst, sorted(images)[4]), HAVOK_BODY)  # the fifth image is left as it was
 
+    # --- dispq native (Round 51b): Fix 112 + Fix 150 --------------------------------------------------------
+
+    def test_dispq_native_regex_and_zero_match_the_count_line(self):
+        line = ("spu_opt: files=3 lr_wait=0 dispq_wait=0 wrch_light=0 synth2_ramp=0 synth2_mix=0 "
+                "synth2_resample=0 synth2_clear=0 poll_wait=0 dispq_native=1")
+        self.assertRegex(line, COUNT_RE)
+        self.assertRegex(line.replace(" dispq_native=1", ""), r"^spu_opt: .*poll_wait=\d+$")
+        self.assertNotRegex(line.replace(" dispq_native=1", ""), COUNT_RE)
+        self.assertEqual(set(ZERO), {"lr_wait", "dispq_wait", "wrch_light", "synth2_ramp", "synth2_mix",
+                                     "synth2_resample", "synth2_clear", "poll_wait", "dispq_native"})
+
+    def test_dispq_native_applies_to_the_dispatcher_image_with_the_full_chain(self):
+        reg = [registry_line(SHA_DISPATCH, "spu_func_00005120", "526173636")]
+        src = self._tree({SHA_DISPATCH: DISPATCH_BODY}, reg)
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["dispq_native"], 0)     # DISPATCH_BODY has no 15-function chain: fail-safe, nothing added
+        self.assertNotIn("des_dispq_native", read(dst, SHA_DISPATCH))
+
+    def test_dispq_native_fixture_chain_is_generated_once_and_is_idempotent(self):
+        fixture = (HERE_TESTS / "dispq" / "spu_recomp_fixture.c").read_text(encoding="utf-8")
+        lines = fixture.split("\n")
+        self.assertEqual(spu_opt.pass_dispq_native(lines, "fixture", ""), 1)
+        text = "\n".join(lines)
+        # the forward declaration and the definition both carry the signature; exactly one definition
+        self.assertEqual(text.count("static int des_dispq_native(spu_context* ctx, int entry)\n{"), 1)
+        self.assertIn("if (des_dispq_on() && des_dispq_native(ctx, 1)) return;", text)
+        self.assertNotIn("ps3_hot_thread", text)
+        before = list(lines)
+        self.assertEqual(spu_opt.pass_dispq_native(lines, "fixture", ""), 0)
+        self.assertEqual(lines, before)
+
+    def test_dispq_native_leaves_a_non_dispatcher_tree_unchanged(self):
+        # A TU with no 15-function chain: the native pass never fires and the rest of the tree is copied as before.
+        other = '#include "spu_recomp.h"\nvoid spu_func_00000000(spu_context* ctx) { }\n'
+        src = self._tree({SHA_OTHER: other, SHA_HAVOK[0]: HAVOK_BODY},
+                         [registry_line(SHA_OTHER, "spu_func_00000000", "7")])
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["dispq_native"], 0)
+        self.assertNotIn("des_dispq_native", read(dst, SHA_OTHER))
+        self.assertEqual(read(dst, SHA_OTHER), other)     # no edit at all: the non-dispatcher text is preserved
+
+    def test_dispq_native_missing_function_fails_safe_with_lines_untouched(self):
+        fixture = (HERE_TESTS / "dispq" / "spu_recomp_fixture.c").read_text(encoding="utf-8")
+        for name in ("00004804", "0000C418", "00004808"):
+            lines = fixture.split("\n")
+            kept = []
+            drop = False
+            for ln in lines:
+                if ln.startswith(f"void spu_func_{name}(spu_context* ctx) {{"):
+                    drop = True
+                if not drop:
+                    kept.append(ln)
+                elif ln == "}":
+                    drop = False
+            self.assertLess(len(kept), len(lines))
+            before = list(kept)
+            self.assertEqual(spu_opt.pass_dispq_native(kept, "fixture", ""), 0, name)
+            self.assertEqual(kept, before, name)
+
     # --- dispq: Fix 145 (function 00005120 or a loc_ label) and Fix 111 (PUTLLC wrch) ----------------------
 
     def test_dispq_rewrites_the_fn_00005120_read_and_the_exact_putllc_wrch(self):
@@ -439,7 +502,7 @@ class SpuOptTest(unittest.TestCase):
         c1 = self._run(src, first)
         self.assertEqual({k: v for k, v in c1.items() if k != "files"},
                          {"lr_wait": 1, "dispq_wait": 1, "wrch_light": 1, "synth2_ramp": 1, "synth2_mix": 1,
-                          "synth2_resample": 0, "synth2_clear": 0, "poll_wait": 0})
+                          "synth2_resample": 0, "synth2_clear": 0, "poll_wait": 0, "dispq_native": 0})
         c2 = self._run(first, second)
         self.assertEqual({k: v for k, v in c2.items() if k != "files"}, ZERO)
         self.assertEqual(snapshot(first), snapshot(second))

@@ -39,7 +39,7 @@ Each pass is idempotent (its rewritten statements no longer match) and leaves a 
 
 Output: one count line on stdout, nothing else on success:
     spu_opt: files=<N> lr_wait=<A> dispq_wait=<B> wrch_light=<C> synth2_ramp=<D> synth2_mix=<E> synth2_resample=<R>
-             synth2_clear=<K> poll_wait=<F>
+             synth2_clear=<K> poll_wait=<F> dispq_native=<G>
 No paths or symbol names are printed. Failures print one generic line to stderr and exit 1.
 """
 
@@ -310,10 +310,462 @@ def pass_poll_wait(lines, site):
     return done
 
 
+# ---- Round 51b: pass_dispq_native (Fix 112 + Fix 150) ------------------------------------------------------------
+# The native pop is the bodies of the 15 chain functions, copied from the matched TU after pass_dispq_wait and
+# pass_wrch_light, with the transfers between them rewritten to gotos. The batch template (DES_DISPQ_BATCH) needs
+# the queue's local-store layout, which differs between the real image and the synthetic harness fixture; that
+# is the only per-file input, given as a named layout.
+
+DISPQ_CHAIN = (0x4808, 0x4618, 0x4694, 0x5120, 0x4804, 0x4958, 0x49C0, 0x4A08,
+               0x3C90, 0x3D18, 0xC358, 0xC438, 0xC490, 0xC408, 0xC418)
+DISPQ_HOOK_FN_ADDR = 0x4808
+DISPQ_INLINE_CALLS = {0x4818: 0x3C90, 0x4734: 0xC358}   # link address -> inlined callee (the R_ label returns there)
+DISPQ_TAIL_RETURN = {0x3D18: 0x4818, 0xC418: 0x4734}     # chain members whose return goes to an R_ label
+DISPQ_IMPOSSIBLE_IN_3C90 = (0x3D68, 0x4130)              # 3C90's rare exits, tested before the entry (des_dispq_rare)
+DISPQ_RET_BLOCK_NATIVE = ("{ ctx->pc = ctx->gpr[0]._u32[0]; if (ctx->host_depth == 0) "
+                          "g_spu_trampoline_fn = spu_indirect_branch; return 1; }")
+DISPQ_LAYOUTS = {
+    # Real image: the cursor word at LS 0x13400 (word 0), the producer word of the control line at LS 0x13480,
+    # the cursor is an EA, the entry is 16 bytes (the spu_lifter.py statement shapes, Fix 112 Round 50c notes).
+    "real": (
+        "#define DES_DQ_LINE(c) ((c) & ~127u)\n"
+        "#define DES_DQ_OFF(c) ((c) & 127u)\n"
+        "#define DES_DQ_ESIZE 16u\n"
+        "#define DES_DQ_CUR(ctx) des_dispq_ls32((ctx), 0x13400u)\n"
+        "#define DES_DQ_PROD(ctx) des_dispq_ls32((ctx), 0x13480u)\n"),
+    # Synthetic harness fixture (tools/tests/dispq/spu_recomp_fixture.c): tail at LS 0x13400, head at LS 0x13404,
+    # 4-byte entries in the ring at EA 0x20080, counts (not EAs) as the cursor.
+    "fixture": (
+        "#define DES_DQ_LINE(c) ((0x20080u + 4u * ((c) & 511u)) & ~127u)\n"
+        "#define DES_DQ_OFF(c) ((0x20080u + 4u * ((c) & 511u)) & 127u)\n"
+        "#define DES_DQ_ESIZE 4u\n"
+        "#define DES_DQ_CUR(ctx) des_dispq_ls32((ctx), 0x13400u)\n"
+        "#define DES_DQ_PROD(ctx) des_dispq_ls32((ctx), 0x13404u)\n"),
+}
+
+DISPQ_HELPERS = r'''/* PORT PATCH (Demon's Souls NOTES fix 112): a native queue pop for the command dispatcher (Round 51b).
+ * des_dispq_native (end of this file) is the bodies of the 15 functions of the chain 4808 -> 4618 -> 4694 -> the
+ * jump table, copied by tools/spu_opt.py (pass_dispq_native). Only the transfers changed: tail calls inside the chain
+ * are gotos; the two inlined calls (3C90 at 0x4818, C358 at 0x4734) return to labels and restore the image id as
+ * spu_img_restore does; every channel and MFC operation is still spu_wrch / spu_rdch. It hands back where the lifted
+ * code would itself transfer: at 4808 (every DES_DISPQ_BURST commands), at 5120 (after DES_DISPQ_IDLE empty polls),
+ * and at every handler but 4958 and 49C0 (the indirect branch, as before). It runs only while the tail-call path
+ * would be taken anyway: direct transfers on, a step counted, interrupts off, lockstep off, no stack-reset hint on
+ * these entries. DES_DISPQ_NATIVE=0 turns it off.
+ *   DES_DISPQ_BATCH=1  a same-line entry below the producer of the last full pass skips its GETLLAR and entry GET
+ *                      (the cached line is what the GET would bring; the PUTLLC still runs)
+ *   DES_DISPQ_BATCH=3  verify: run every MFC op and compare each entry a batch would take with the GET's bytes
+ *   DES_DISPQ_BATCH_STATS=1  print the counts at exit (always on in mode 3). */
+#include "@PRE@spu_lockstep.h"
+#include "@PRE@spu_interp.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define DES_DISPQ_BURST 256u
+#define DES_DISPQ_IDLE 64u
+@LAYOUT@
+
+static int des_dispq_native(spu_context* ctx, int entry);
+
+static int des_dispq_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DES_DISPQ_NATIVE"); on = !(e && *e == '0'); }
+    return on;
+}
+
+static uint32_t des_dispq_ls32(const spu_context* ctx, uint32_t a)
+{
+    const uint8_t* q = ctx->ls + a;
+    return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | (uint32_t)q[3];
+}
+
+static int des_dispq_gate(spu_context* ctx)
+{   /* the 15 entries' stack-reset hints, folded again only when the registration count moves (published after the hint) */
+    static const uint16_t pcs[] = { 0x4808, 0x4618, 0x4694, 0x5120, 0x4804, 0x4958, 0x49C0, 0x4A08,
+                                    0x3C90, 0x3D18, 0xC358, 0xC438, 0xC490, 0xC408, 0xC418 };
+    static SPU_THREAD_LOCAL unsigned t_n = ~0u;
+    static SPU_THREAD_LOCAL int t_hint;
+    if (g_spu_direct < 0) spu_direct_init();
+    if (!(g_spu_direct > 0 && ctx->steps && !ctx->int_enable && g_yz_lockstep_on <= 0)) return 0;
+    const unsigned n = __atomic_load_n(&g_spu_stack_reset_count, __ATOMIC_ACQUIRE);
+    if (n != t_n) {
+        t_hint = 0;
+        for (unsigned i = 0; i < sizeof pcs / sizeof pcs[0]; i++) t_hint |= g_spu_stack_reset_hint[(pcs[i] >> 2) & 1023u];
+        t_n = n;
+    }
+    return !t_hint;
+}
+
+/* The indirect branch to a command handler is a plain lookup (nothing spu_indirect_branch does besides finding the
+ * function applies to this image), so DISPATCH may enter 4958 / 49C0 directly. */
+static int des_dispq_plain(spu_context* ctx, uint32_t pc, spu_lifted_fn want)
+{
+    static int diag = -1;
+    if (diag < 0) diag = (getenv("SPU_POLLTRACE") || getenv("SPU_IBCOV") || getenv("SPU_JOBTRACE")) ? 1 : 0;
+    return !diag && !ctx->policy_mode && !ctx->resident_task && !ctx->resident_ovl && !ctx->module_img_a00 &&
+           spu_lifted_lookup(ctx, pc) == want;
+}
+
+/* 3C90's branches out of the inlined call: 3D68 when LS[0x13384] <= LS[0x13388] (no free slot), 4130 for command
+ * 35 (0x9023, the done words). Both depend only on local store and r5 as they stand at the entry. */
+static int des_dispq_rare(spu_context* ctx)
+{
+    return !(des_dispq_ls32(ctx, 0x13384u) > des_dispq_ls32(ctx, 0x13388u)) ||
+           (ctx->gpr[5]._u32[0] & 255u) == 35u;
+}
+
+static void des_dispq_impossible(spu_context* ctx, uint32_t where)
+{
+    fprintf(stderr, "[dispq] native pop left its paths at 0x%05X (pc=0x%05X img=%d) -- a bug, halting\n",
+            (unsigned)where, (unsigned)ctx->pc, (int)ctx->image_id);
+    fflush(stderr);
+    ctx->status = SPU_STATUS_STOPPED_BY_HALT;
+    spu_halt(ctx);
+}
+
+/* Fix 150, the batch: one full pass records its line (the GET's bytes), the producer it saw, and the first entry. */
+typedef struct { int ok, skip, verify; uint32_t ea, c0, prod; uint8_t line[128]; } des_dq_bt;
+static unsigned long long s_dqb_full, s_dqb_hit, s_dqb_chk, s_dqb_mis;
+
+static void des_dispq_batch_report(void)
+{
+    fprintf(stderr, "[dispq-batch] full passes %llu, batched %llu, verified %llu, mismatches %llu\n",
+            s_dqb_full, s_dqb_hit, s_dqb_chk, s_dqb_mis);
+}
+
+static int des_dispq_batch_mode(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char* e = getenv("DES_DISPQ_BATCH");
+        const char* st = getenv("DES_DISPQ_BATCH_STATS");
+        m = (e && (e[0] == '1' || e[0] == '3') && !e[1]) ? e[0] - '0' : 0;
+        if (m == 3 || (st && st[0] == '1')) atexit(des_dispq_batch_report);
+    }
+    return m;
+}
+
+static void des_dispq_bt_pre(des_dq_bt* b, spu_context* ctx, int mode)
+{
+    b->skip = b->verify = 0;
+    if (!mode || !b->ok) return;
+    const uint32_t c = DES_DQ_CUR(ctx);
+    if (DES_DQ_LINE(c) == b->ea && c >= b->c0 && c < b->prod) {
+        if (mode == 3) b->verify = 1; else b->skip = 1;
+    } else {
+        b->ok = 0;
+    }
+}
+
+static void des_dispq_bt_got(des_dq_bt* b, spu_context* ctx, int mode, uint32_t c, const uint8_t* got)
+{
+    if (b->verify) {
+        s_dqb_chk++;
+        if (memcmp(got + DES_DQ_OFF(c), b->line + DES_DQ_OFF(c), DES_DQ_ESIZE) != 0) {
+            if (s_dqb_mis < 16) fprintf(stderr, "[dispq-batch] MISMATCH cursor %u line 0x%08X\n", (unsigned)c, (unsigned)b->ea);
+            s_dqb_mis++;
+        }
+    } else if (mode && !b->skip) {
+        s_dqb_full++;
+        b->ok = 1;
+        b->ea = DES_DQ_LINE(c);
+        b->c0 = c;
+        b->prod = DES_DQ_PROD(ctx);
+        memcpy(b->line, got, sizeof b->line);
+    }
+}
+'''
+
+DISPQ_DISPATCH_TAIL = r'''DISPATCH:
+    idle = 0;
+    if (ctx->pc == 0x4958u && des_dispq_gate(ctx) && des_dispq_plain(ctx, 0x4958u, @P@spu_func_00004958)) goto L_4958;
+    if (ctx->pc == 0x49C0u && des_dispq_gate(ctx) && des_dispq_plain(ctx, 0x49C0u, @P@spu_func_000049C0)) goto L_49C0;
+    g_spu_trampoline_fn = spu_indirect_branch;
+    return 1;
+HANDOFF_4808:
+    ctx->pc = 0x4808u;
+    g_spu_trampoline_fn = @P@spu_func_00004808;
+    return 1;'''
+
+DISPQ_PRELUDE = {
+    0x4808: ("    if (!des_dispq_gate(ctx)) { if (entry) return 0; goto HANDOFF_4808; }\n"
+             "    if (iter && ++iter > DES_DISPQ_BURST) goto HANDOFF_4808;\n"
+             "    if (!iter) iter = 1;\n"
+             "    if (des_dispq_rare(ctx)) { if (entry) return 0; goto HANDOFF_4808; }\n"
+             "    entry = 0;"),
+    0x4618: "    des_dispq_bt_pre(&bt, ctx, bt_mode);",
+    0x4694: "    bt_cur = DES_DQ_CUR(ctx);",
+    0x5120: ("    bt.ok = bt.skip = bt.verify = 0;\n"
+             "    if (++idle > DES_DISPQ_IDLE || !des_dispq_gate(ctx)) { ctx->pc = 0x5120u; "
+             "g_spu_trampoline_fn = @P@spu_func_00005120; return 1; }"),
+}
+
+FN_HEADER_RE = re.compile(r"^void (\w*)spu_func_([0-9A-Fa-f]{8})\(spu_context\* ctx\) \{$")
+DISPQ_HOOK_LINE = "        if (des_dispq_on() && des_dispq_native(ctx, 1)) return;   /* PORT PATCH fix 112 */"
+DISPQ_LABEL_LOC_RE = re.compile(r"^(\s*)loc_([0-9A-Fa-f]{8}):\s*$")
+DISPQ_GOTO_LOC_RE = re.compile(r"\bloc_([0-9A-Fa-f]{8})\b")
+DISPQ_SPU_DIRECT_RE = re.compile(r"SPU_DIRECT\(ctx, (0x[0-9A-Fa-f]+)u?, (\w+)\);")
+DISPQ_SPU_RET_RE = re.compile(r"^(\s*)SPU_RET\(ctx\);\s*$")
+DISPQ_LINK_RE = re.compile(r"^(\s*)ctx->gpr\[0\] = spu_link\((0x[0-9A-Fa-f]+)u?\);\s*$")
+DISPQ_CALL_BLOCK_RE = re.compile(
+    r"^\s*\{ int32_t _si = \(int32_t\)ctx->image_id; ctx->host_depth\+\+; (\w+)\(ctx\); "
+    r"spu_drain_call\(ctx, (0x[0-9A-Fa-f]+)u?\); ctx->host_depth--; spu_img_restore\(ctx, _si\); \}\s*$")
+DISPQ_RETPC_RE = re.compile(r"^(\s*)ctx->pc = ctx->gpr\[(\d+)\]\._u32\[0\];\s*$")
+DISPQ_TRAMP_RE = re.compile(r"^\s*g_spu_trampoline_fn = spu_indirect_branch;\s*$")
+DISPQ_RETURN_RE = re.compile(r"^(\s*)return;\s*$")
+
+
+class _DispqNoMatch(ValueError):
+    """A statement shape the pass does not know: the whole image is left as it was."""
+
+
+def _dispq_functions(lines):
+    """addr -> (prefix, header index, closing-brace index) for the 15 chain functions; raises when any is missing."""
+    found = {}
+    for i, line in enumerate(lines):
+        m = FN_HEADER_RE.match(line)
+        if not m:
+            continue
+        addr = int(m.group(2), 16)
+        if addr in found:
+            raise _DispqNoMatch("duplicate function")
+        end = next((j for j in range(i + 1, len(lines)) if lines[j] == "}"), None)
+        if end is None:
+            raise _DispqNoMatch("unclosed function")
+        found[addr] = (m.group(1), i, end)
+    if any(a not in found for a in DISPQ_CHAIN):
+        raise _DispqNoMatch("missing chain function")
+    prefixes = {found[a][0] for a in DISPQ_CHAIN}
+    if len(prefixes) != 1:
+        raise _DispqNoMatch("mixed prefixes")
+    return found
+
+
+def _dispq_segment(body, addr):
+    """Rewrite one function body into native statements. Returns the new lines (no label, no fall-off guard)."""
+    out = []
+    i, n = 0, len(body)
+    while i < n:
+        line = body[i]
+        m = DISPQ_LABEL_LOC_RE.match(line)
+        if m:
+            target = int(m.group(2), 16)
+            if target != addr:
+                out.append(f"L_{target & 0xFFFFFFFF:04X}:")
+            i += 1
+            continue
+        m = DISPQ_LINK_RE.match(line)
+        if m and i + 1 < n and DISPQ_CALL_BLOCK_RE.match(body[i + 1]):
+            ret = int(m.group(2), 16)
+            cm = DISPQ_CALL_BLOCK_RE.match(body[i + 1])
+            callee = int(re.search(r"spu_func_([0-9A-Fa-f]{8})$", cm.group(1)).group(1), 16)
+            if int(cm.group(2), 16) != ret:
+                raise _DispqNoMatch("link and drain disagree")
+            ind = m.group(1)
+            if callee in DISPQ_CHAIN:
+                if DISPQ_INLINE_CALLS.get(ret) != callee:
+                    raise _DispqNoMatch("unexpected inlined call")
+                out.append(f"{ind}ctx->gpr[0] = spu_link(0x{ret:X}u); si_{ret:X} = (int32_t)ctx->image_id; "
+                           f"goto L_{callee:04X};")
+                out.append(f"R_{ret:X}: ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : si_{ret:X};")
+            else:
+                # The C438 call to 129F0 (not inlined): impossible on this path, halt if it is ever reached.
+                out.append(f"{ind}des_dispq_impossible(ctx, 0x{ret:X}u); return 1;")
+            i += 2
+            continue
+        m = DISPQ_RETPC_RE.match(line)
+        if m and i + 2 < n and DISPQ_TRAMP_RE.match(body[i + 1]) and DISPQ_RETURN_RE.match(body[i + 2]):
+            ind, reg = m.group(1), int(m.group(2))
+            if reg == 0:
+                if addr in DISPQ_TAIL_RETURN:
+                    out.append(f"{ind}{{ ctx->pc = ctx->gpr[0]._u32[0]; goto R_{DISPQ_TAIL_RETURN[addr]:X}; }}")
+                else:
+                    out.append(f"{ind}{DISPQ_RET_BLOCK_NATIVE}")
+            elif reg == 2:
+                out.append(f"{ind}ctx->pc = ctx->gpr[2]._u32[0]; goto DISPATCH;")
+            else:
+                raise _DispqNoMatch("unknown indirect return")
+            i += 3
+            continue
+        m = DISPQ_SPU_RET_RE.match(line)
+        if m:
+            if addr in DISPQ_TAIL_RETURN:
+                out.append(f"{m.group(1)}{{ ctx->pc = ctx->gpr[0]._u32[0]; goto R_{DISPQ_TAIL_RETURN[addr]:X}; }}")
+            else:
+                out.append(f"{m.group(1)}{DISPQ_RET_BLOCK_NATIVE}")
+            i += 1
+            continue
+        if "SPU_RET(" in line:
+            raise _DispqNoMatch("SPU_RET not alone on its line")
+        m = DISPQ_SPU_DIRECT_RE.search(line)
+        if m:
+            target = int(m.group(1), 16)
+            fn = m.group(2)
+            if target in DISPQ_CHAIN:
+                repl = f"ctx->pc = 0x{target:X}u; goto L_{target:04X};"
+            elif addr == 0x3C90 and target in DISPQ_IMPOSSIBLE_IN_3C90:
+                repl = f"des_dispq_impossible(ctx, 0x{target:X}u); return 1;"
+            else:
+                repl = f"ctx->pc = 0x{target:X}u; g_spu_trampoline_fn = {fn}; return 1;"
+            line = line[:m.start()] + repl + line[m.end():]
+        line = re.sub(r"\breturn;", "return 1;", line)   # HALT-ASSERT lines, also inside braces
+        line = DISPQ_GOTO_LOC_RE.sub(lambda g: f"L_{int(g.group(1), 16) & 0xFFFF:04X}", line)
+        out.append(line)
+        i += 1
+    return out
+
+
+def _gpr_value(seg, idx, reg, depth=0):
+    """The constant an ctx->gpr[reg] holds at seg[idx] (spu_il, or spu_ori(x, 0) of one), or None."""
+    if depth > 4:
+        return None
+    il_re = re.compile(rf"^\s*ctx->gpr\[{reg}\] = spu_il\((0x[0-9A-Fa-f]+|\d+)[uU]?\);")
+    ori_re = re.compile(rf"^\s*ctx->gpr\[{reg}\] = spu_ori\(ctx->gpr\[(\d+)\], 0\);")
+    for j in range(idx - 1, -1, -1):
+        if not re.search(rf"ctx->gpr\[{reg}\] = ", seg[j]):
+            continue
+        m = il_re.match(seg[j])
+        if m:
+            return int(m.group(1), 0)
+        m = ori_re.match(seg[j])
+        if m:
+            return _gpr_value(seg, j, int(m.group(1)), depth + 1)
+        return None
+    return None
+
+
+def _wrch_regs(seg, idx, channel):
+    """The register of the last spu_wrch(ctx, channel, ctx->gpr[R]) before idx: (R, line index) or None."""
+    pat = re.compile(rf"^\s*spu_wrch\(ctx, {channel}, ctx->gpr\[(\d+)\]\);\s*$")
+    for j in range(idx - 1, -1, -1):
+        m = pat.match(seg[j])
+        if m:
+            return int(m.group(1)), j
+    return None
+
+
+def _wrap_batch(seg, addr):
+    """Fix 150 wraps in the 4618 (GETLLAR) and 4694 (entry GET) bodies. Raises when an anchor is not unique."""
+    if addr == 0x4618:
+        pat = re.compile(r"^(\s*)spu_wrch\(ctx, MFC_Cmd, ctx->gpr\[(\d+)\]\);\s*$")
+        hits = []
+        for j, line in enumerate(seg):
+            m = pat.match(line)
+            if m and _gpr_value(seg, j, int(m.group(2))) == 0xD0:
+                hits.append((j, m))
+        if len(hits) != 1:
+            raise _DispqNoMatch("GETLLAR anchor")
+        j, m = hits[0]
+        seg[j] = f"{m.group(1)}if (!bt.skip) spu_wrch(ctx, MFC_Cmd, ctx->gpr[{m.group(2)}]);"
+        return
+    if addr == 0x4694:
+        pat = re.compile(r"^(\s*)spu_wrch\(ctx, MFC_Cmd, ctx->gpr\[(\d+)\]\);\s*$")
+        hits = []
+        for j, line in enumerate(seg):
+            m = pat.match(line)
+            if m and _gpr_value(seg, j, int(m.group(2))) == 0x40:
+                hits.append((j, m))
+        if len(hits) != 1:
+            raise _DispqNoMatch("GET anchor")
+        j, m = hits[0]
+        lsa = _wrch_regs(seg, j, "MFC_LSA")
+        size = _wrch_regs(seg, j, "MFC_Size")
+        if lsa is None or size is None or _gpr_value(seg, size[1], size[0]) != 128:
+            raise _DispqNoMatch("GET operands")
+        reg_lsa, at = lsa
+        for k in range(at + 1, j):
+            if re.search(rf"ctx->gpr\[{reg_lsa}\] = ", seg[k]):
+                raise _DispqNoMatch("LSA register moved before the GET")
+        ind, reg_get = m.group(1), int(m.group(2))
+        seg[j] = (
+            f"{ind}{{ const uint32_t bt_lsa = ctx->gpr[{reg_lsa}]._u32[0] & 0x3FFFFu;\n"
+            f"{ind}  if (bt.skip && bt_lsa <= 0x3FF80u) {{ memcpy(ctx->ls + bt_lsa, bt.line, sizeof bt.line); s_dqb_hit++; }}\n"
+            f"{ind}  else {{ spu_wrch(ctx, MFC_Cmd, ctx->gpr[{reg_get}]); des_dispq_bt_got(&bt, ctx, bt_mode, bt_cur, ctx->ls + bt_lsa); }} }}")
+
+
+def _native_lines(lines, prefix, layout):
+    """The full text of des_dispq_native, built from the chain functions in lines. Raises _DispqNoMatch."""
+    found = _dispq_functions(lines)
+    segs = {}
+    for addr in DISPQ_CHAIN:
+        _, fi, end = found[addr]
+        body = _dispq_segment(lines[fi + 1:end], addr)
+        if addr in (0x4618, 0x4694):
+            _wrap_batch(body, addr)
+        segs[addr] = body
+    head = [
+        "/* GENERATED by tools/spu_opt.py pass_dispq_native from this file's own chain functions (Round 51b). */",
+        "static int des_dispq_native(spu_context* ctx, int entry)",
+        "{",
+        "    unsigned iter = 0, idle = 0;",
+        "    des_dq_bt bt;",
+        "    uint32_t bt_cur = 0;",
+        "    const int bt_mode = des_dispq_batch_mode();",
+        "    int32_t si_4818 = 0, si_4734 = 0;",
+        "    memset(&bt, 0, sizeof bt);",
+    ]
+    body = []
+    for addr in DISPQ_CHAIN:
+        body.append(f"L_{addr:04X}:")
+        pre = DISPQ_PRELUDE.get(addr, "")
+        if pre:
+            body.append(pre.replace("@P@", prefix))
+        body.extend(segs[addr])
+        body.append(f"    des_dispq_impossible(ctx, 0x{addr:X}u); return 1;   /* fell off 0x{addr:05X} */")
+    body.append(DISPQ_DISPATCH_TAIL.replace("@P@", prefix))
+    text = "\n".join(head + body + ["}"])
+    # Labels nothing jumps to are dropped (a standalone label line goes; a label before a statement loses its name).
+    refs = set(re.findall(r"goto (\w+);", text))
+    out = []
+    for ln in text.split("\n"):
+        m = re.match(r"^(\s*)(L_[0-9A-F]+|R_[0-9A-F]+|DISPATCH|HANDOFF_4808):(.*)$", ln)
+        if m and m.group(2) not in refs:
+            if m.group(3).strip() == "":
+                continue
+            ln = f"{m.group(1)}{m.group(3).lstrip()}"
+        out.append(ln)
+    return out, prefix
+
+
+def pass_dispq_native(lines, layout="real", prefix=RUNTIME_INCLUDE_DEFAULT):
+    """Fix 112 + Fix 150 in the matched dispatcher TU. Returns 1 when the native pop was added, else 0 (lines untouched).
+
+    Run after pass_dispq_wait and pass_wrch_light. Idempotent: an image that already has des_dispq_native returns 0.
+    Fail-safe: any missing chain function, anchor or unknown statement shape returns 0 with lines unchanged.
+    """
+    if any("static int des_dispq_native(" in ln for ln in lines):
+        return 0
+    if layout not in DISPQ_LAYOUTS:
+        raise ValueError("layout")
+    try:
+        found = _dispq_functions(lines)
+        prefix_name = found[DISPQ_HOOK_FN_ADDR][0]
+        native_body, _ = _native_lines(lines, prefix_name, layout)
+        _, hook_fi, _ = found[DISPQ_HOOK_FN_ADDR]
+        helpers = DISPQ_HELPERS.replace("@PRE@", prefix).replace("@LAYOUT@", DISPQ_LAYOUTS[layout]).split("\n")
+        new = list(lines)
+        # hook first (highest index), then the native body at the end, then the helper block after the includes.
+        new.insert(hook_fi + 1, DISPQ_HOOK_LINE)
+        while new and new[-1] == "":
+            new.pop()
+        new.append("")
+        new.extend(native_body)
+        new.append("")
+        last_inc = max((k for k, ln in enumerate(new[:80]) if INCLUDE_RE.match(ln)), default=-1)
+        new[last_inc + 1:last_inc + 1] = helpers
+    except _DispqNoMatch:
+        return 0
+    lines[:] = new
+    return 1
+
+
+
 def optimize(src: Path, dst: Path):
     """Copy src to dst and apply the passes. Returns the counts dict."""
     copied = copy_tree(src, dst)
-    counts = {"files": len(copied), "lr_wait": 0, "dispq_wait": 0, "wrch_light": 0,
+    counts = {"files": len(copied), "lr_wait": 0, "dispq_wait": 0, "wrch_light": 0, "dispq_native": 0,
               "synth2_ramp": 0, "synth2_mix": 0, "synth2_resample": 0, "synth2_clear": 0, "poll_wait": 0}
     synth2_keys, dispatch_keys = registry_dirs(dst)
     images = sorted(p.parent for p in dst.glob("*/spu_recomp.c"))
@@ -386,6 +838,18 @@ def optimize(src: Path, dst: Path):
         if done:
             counts["wrch_light"] += done
             _write_if_changed(source, text, lines)
+
+    # dispq_native (Fix 112 + Fix 150): the matched dispatcher TU only, after pass_dispq_wait and pass_wrch_light.
+    for image in images:
+        if image.name not in dispatch_keys:
+            continue
+        source = image / "spu_recomp.c"
+        text = source.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        done = pass_dispq_native(lines, "real", runtime_prefix(image))
+        if done:
+            counts["dispq_native"] += done
+            _write_if_changed(source, text, lines)
     return counts
 
 
@@ -411,7 +875,8 @@ def main(argv=None):
         return 1
     print(f"spu_opt: files={c['files']} lr_wait={c['lr_wait']} dispq_wait={c['dispq_wait']} "
           f"wrch_light={c['wrch_light']} synth2_ramp={c['synth2_ramp']} synth2_mix={c['synth2_mix']} "
-          f"synth2_resample={c['synth2_resample']} synth2_clear={c['synth2_clear']} poll_wait={c['poll_wait']}")
+          f"synth2_resample={c['synth2_resample']} synth2_clear={c['synth2_clear']} poll_wait={c['poll_wait']} "
+          f"dispq_native={c['dispq_native']}")
     return 0
 
 

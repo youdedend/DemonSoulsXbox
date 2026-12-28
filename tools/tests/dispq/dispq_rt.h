@@ -12,6 +12,9 @@
 #include <setjmp.h>
 #include <stdint.h>
 
+/* Round 51b: the runtime names the native pop uses (runtime/spu/spu_context.h, spu_interp.h, spu_lockstep.h). */
+#define SPU_THREAD_LOCAL _Thread_local
+#define SPU_STATUS_STOPPED_BY_HALT 0x4
 #define SPU_LS_SIZE 0x40000u
 #define SPU_LS_MASK (SPU_LS_SIZE - 1u)
 #define DQ_EA_SIZE 0x40000u
@@ -31,6 +34,7 @@ typedef union { uint32_t _u32[4]; uint8_t _u8[16]; } vec128;
 
 typedef struct spu_context spu_context;
 typedef void (*spu_fn)(spu_context*);
+typedef spu_fn spu_lifted_fn;
 
 struct spu_context {
     vec128 gpr[128];
@@ -40,6 +44,10 @@ struct spu_context {
     int32_t module_img_a00;
     int host_depth;
     int int_enable;
+    int status;
+    int policy_mode;
+    int resident_task;
+    int resident_ovl;
     uint32_t event_status;
     uint32_t event_mask;
     uint64_t steps;
@@ -62,6 +70,19 @@ extern spu_fn g_spu_trampoline_fn;
 
 void dq_log(uint32_t tag, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 void dq_clear_table(void);
+void dq_probe(spu_fn f);                       /* records the H count when f is entered by a trampoline drain */
+
+/* Round 51b: the gate and the lifted-function lookup the native pop reads (spu_context.h / spu_interp.h). */
+extern volatile int g_spu_direct;             /* -1 unread, 0 off, 1 on */
+extern volatile int g_yz_lockstep_on;
+extern unsigned g_spu_stack_reset_count;
+extern uint8_t g_spu_stack_reset_hint[1024];
+extern int g_dq_nh;                           /* 'H' records so far */
+extern uint32_t g_dq_probe_hs[8];
+extern int g_dq_probe_n;
+extern spu_fn g_dq_probe_fn;
+void spu_direct_init(void);
+spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
 void spu_register_function(uint32_t addr, spu_fn fn);
 void spu_recomp_register(void);   /* defined by the fixture */
 

@@ -6,6 +6,14 @@
 #include <string.h>
 
 spu_fn g_spu_trampoline_fn;
+volatile int g_spu_direct = -1;
+volatile int g_yz_lockstep_on;
+unsigned g_spu_stack_reset_count;
+uint8_t g_spu_stack_reset_hint[1024];
+int g_dq_nh;
+uint32_t g_dq_probe_hs[8];
+int g_dq_probe_n;
+spu_fn g_dq_probe_fn;
 dq_rec g_dq_log[DQ_LOG_MAX];
 int g_dq_nlog;
 int g_dq_overflow;
@@ -28,6 +36,21 @@ void dq_clear_table(void) { s_ntab = 0; }
 void spu_register_function(uint32_t addr, spu_fn fn)
 {
     if (s_ntab < (int)(sizeof s_tab / sizeof s_tab[0])) { s_tab[s_ntab].addr = addr; s_tab[s_ntab].fn = fn; s_ntab++; }
+}
+
+static spu_fn lookup(uint32_t pc);
+
+void spu_direct_init(void) { g_spu_direct = 1; }
+
+spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+{
+    (void)ctx;
+    return lookup(lsa);
+}
+
+void dq_probe(spu_fn f)
+{
+    if (g_dq_probe_fn && f == g_dq_probe_fn && g_dq_probe_n < 8) g_dq_probe_hs[g_dq_probe_n++] = (uint32_t)g_dq_nh;
 }
 
 static spu_fn lookup(uint32_t pc)
@@ -149,6 +172,7 @@ void spu_img_restore(spu_context* ctx, int32_t saved) { ctx->image_id = saved; }
 void spu_trace(spu_context* ctx, uint32_t pc)
 {
     (void)ctx;
+    g_dq_nh++;
     dq_log('H', pc, 0, 0, 0);
 }
 
@@ -178,6 +202,7 @@ void spu_drain_call(spu_context* ctx, uint32_t ret)
     while (g_spu_trampoline_fn) {
         spu_fn f = g_spu_trampoline_fn;
         g_spu_trampoline_fn = NULL;
+        dq_probe(f);
         ctx->steps++;
         f(ctx);
     }
