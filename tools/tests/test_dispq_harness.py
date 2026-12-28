@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
-"""Round 51a/51b: the synthetic 15-function dispatcher fixture, its native pop (tools/spu_opt.py pass_dispq_native) and
-the scenario driver (tools/tests/dispq/).
+"""Round 51a/51b/51c: the synthetic 15-function dispatcher fixtures, their native pops (tools/spu_opt.py
+pass_dispq_native) and the scenario driver (tools/tests/dispq/).
 
-The fixture (spu_recomp_fixture.c) is hand-written in the statement shapes tools/spu_lifter.py emits for the matched
-TU after pass_dispq_wait and pass_wrch_light. It is not game code. The driver runs nine scenarios on the lifted build
-(its full digests are the 51a goldens) and on the native build (the fixture after pass_dispq_native, -DDQ_NATIVE_BUILD).
+Two fixtures, the same program:
+  - spu_recomp_fixture.c: the 51a statement shapes (two-line brsl, three-line computed bi, standalone chunks).
+  - spu_recomp_lifter_fixture.c: the REAL lifter's shapes (Round 51c): prefixed names, single-line brsl and computed
+    bi (spu_lifter.py:931, :975), chunk-merged groups (3C90 holds 3D18 inline, C358 holds C438..C418 inline, each with
+    loc_ labels and the merged-entry check), and the standalone copies.
 
 Equivalence (approved definition, Round 51b):
-  - lifted: full digest per scenario equals the 51a golden.
+  - lifted: full digest per scenario equals the 51a golden (both fixtures: the same program).
   - native, DES_DISPQ_BATCH=0 and 1: observable state equals the lifted run (queue and cursor memory, handler
     sequence, polls, handoff pc, tail).
-  - native, DES_DISPQ_BATCH=3 (verify): observable state equal, and the trace (every record but the dispatch 'D'
-    records) equal to the lifted trace; 0 mismatches over every verified entry.
+  - native, DES_DISPQ_BATCH=3 (verify): observable state and trace (every record but the dispatch 'D' records) equal
+    the lifted run; 0 mismatches over every verified entry.
   - DES_DISPQ_BATCH=1 strictly reduces GETLLAR + entry GET ops on same-line-batch and burst-300 and leaves the
-    fallback scenarios unchanged; burst-300 hands off at 256 commands in native mode; gate-closed declines to the
-    lifted path (its full digest is the golden).
+    fallback scenarios unchanged; burst-300 hands off at 256 commands; gate-closed runs the lifted path.
   - DES_DISPQ_NATIVE=0 on the native build is the lifted run (golden digests).
 
-Gates run here: the fixture defines all 15 functions; host cc with ASan+UBSan and -Werror builds both binaries; the
-Zig 0.17.1 Windows-gnu UWP compile (-DPS3RECOMP_UWP=1) of the generated fixture and driver files has no diagnostics. The
-Zig step is skipped when the ziglang package is not importable.
+Gates run here: host cc with ASan+UBSan and -Werror for both binaries of both fixtures; the Zig 0.17.1 Windows-gnu UWP
+compile (-DPS3RECOMP_UWP=1 -Werror) of the lifted and native fixture files and the driver. The Zig step is skipped when
+the ziglang package is not importable.
 """
 import importlib.util
 import os
@@ -38,7 +39,6 @@ sys.path.insert(0, TOOLS)
 
 import spu_opt  # noqa: E402
 
-RT_SOURCES = ["dispq_rt.c"]
 FIXTURE_FUNCTIONS = [
     "00004808", "00004618", "00004694", "00005120", "00004804", "00004958", "000049C0", "00004A08",
     "00003C90", "00003D18", "0000C358", "0000C438", "0000C490", "0000C408", "0000C418",
@@ -46,6 +46,11 @@ FIXTURE_FUNCTIONS = [
 SCENARIOS = 9
 SCEN_NAMES = ["same-line-batch", "cmd8-chain", "cross-line", "rare-35", "no-free-slot", "burst-300",
               "idle-100-then-publish", "external-indirect-7000", "gate-closed"]
+# name, fixture file, extra define for the lifted and native builds of that fixture
+VARIANTS = [
+    ("fixture", "spu_recomp_fixture.c", []),
+    ("lifter", "spu_recomp_lifter_fixture.c", ["-DDQ_LIFTER_SHAPE"]),
+]
 PASS_RE = re.compile(r"^PASS dispq ([a-z0-9-]+): .*? mfc=(\d+) nd=(\d+) obs=([0-9a-f]{16}) trace=([0-9a-f]{16}) "
                      r"digest=([0-9a-f]{16})$", re.M)
 STATS_RE = re.compile(r"\[dispq-batch\] full passes (\d+), batched (\d+), verified (\d+), mismatches (\d+)")
@@ -57,13 +62,13 @@ def _host_cc():
     return shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 
 
-def _fixture_text():
-    with open(os.path.join(DISPQ, "spu_recomp_fixture.c"), encoding="utf-8") as f:
+def _read(name):
+    with open(os.path.join(DISPQ, name), encoding="utf-8") as f:
         return f.read()
 
 
-def _native_text():
-    lines = _fixture_text().split("\n")
+def _native_text(fixture_name):
+    lines = _read(fixture_name).split("\n")
     assert spu_opt.pass_dispq_native(lines, "fixture", "") == 1
     return "\n".join(lines)
 
@@ -81,23 +86,26 @@ class DispqHarness(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp = tempfile.mkdtemp(prefix="dispq_build_")
         cls.cc = _host_cc()
-        cls.lifted = cls.native = None
+        cls.exe = {}      # variant -> (lifted exe or None, native exe or None)
+        cls.build_err = ""
         if cls.cc is None:
             return
-        srcs = [os.path.join(DISPQ, s) for s in RT_SOURCES] + [os.path.join(DISPQ, "dispq_driver.c")]
-        native_src = os.path.join(cls._tmp, "spu_recomp_native.c")
-        with open(native_src, "w", encoding="utf-8") as f:
-            f.write(_native_text())
+        rt = os.path.join(DISPQ, "dispq_rt.c")
+        drv = os.path.join(DISPQ, "dispq_driver.c")
         inc = ["-I", DISPQ, "-I", STUB]
-        lifted_exe = os.path.join(cls._tmp, "dispq_lifted")
-        native_exe = os.path.join(cls._tmp, "dispq_native")
-        b1 = subprocess.run([cls.cc] + CFLAGS + inc + srcs + [os.path.join(DISPQ, "spu_recomp_fixture.c"), "-o",
-                                                              lifted_exe], capture_output=True, text=True)
-        b2 = subprocess.run([cls.cc] + CFLAGS + ["-DDQ_NATIVE_BUILD"] + inc + srcs + [native_src, "-o", native_exe],
-                            capture_output=True, text=True)
-        cls.build_err = (b1.stderr + b2.stderr)[:1500]
-        cls.lifted = lifted_exe if b1.returncode == 0 else None
-        cls.native = native_exe if b2.returncode == 0 else None
+        for name, fixture, extra in VARIANTS:
+            native_src = os.path.join(cls._tmp, f"native_{name}.c")
+            with open(native_src, "w", encoding="utf-8") as f:
+                f.write(_native_text(fixture))
+            lifted_exe = os.path.join(cls._tmp, f"lifted_{name}")
+            native_exe = os.path.join(cls._tmp, f"native_{name}")
+            b1 = subprocess.run([cls.cc] + CFLAGS + extra + inc + [rt, os.path.join(DISPQ, fixture), drv, "-o",
+                                                                   lifted_exe], capture_output=True, text=True)
+            b2 = subprocess.run([cls.cc] + CFLAGS + ["-DDQ_NATIVE_BUILD"] + extra + inc + [rt, native_src, drv,
+                                                                                         "-o", native_exe],
+                                capture_output=True, text=True)
+            cls.build_err += (b1.stderr + b2.stderr)[:1500]
+            cls.exe[name] = (lifted_exe if b1.returncode == 0 else None, native_exe if b2.returncode == 0 else None)
 
     @classmethod
     def tearDownClass(cls):
@@ -105,147 +113,175 @@ class DispqHarness(unittest.TestCase):
 
     def _run(self, exe, env_extra=None):
         env = dict(os.environ)
-        env.pop("DES_DISPQ_NATIVE", None)
-        env.pop("DES_DISPQ_BATCH", None)
-        env.pop("DES_DISPQ_BATCH_STATS", None)
+        for k in ("DES_DISPQ_NATIVE", "DES_DISPQ_BATCH", "DES_DISPQ_BATCH_STATS"):
+            env.pop(k, None)
         env.update(env_extra or {})
         run = subprocess.run([exe], capture_output=True, text=True, timeout=300, env=env)
         return run, _parse(run.stdout)
 
-    def _need_binaries(self):
+    def _binaries(self, name):
         if self.cc is None:
             self.skipTest("no host C compiler")
-        self.assertIsNotNone(self.lifted, self.build_err)
-        self.assertIsNotNone(self.native, self.build_err)
+        lifted, native = self.exe[name]
+        self.assertIsNotNone(lifted, self.build_err)
+        self.assertIsNotNone(native, self.build_err)
+        return lifted, native
 
     # --- static gates -------------------------------------------------------------------------------------
 
-    def test_fixture_defines_all_15_functions(self):
-        text = _fixture_text()
+    def test_fixtures_define_all_15_functions_with_their_image_prefix(self):
+        text = _read("spu_recomp_fixture.c")
         for name in FIXTURE_FUNCTIONS:
             self.assertIn(f"void spu_func_{name}(spu_context* ctx) {{", text, name)
-        self.assertIn("void spu_recomp_register(void) {", text)
+        lift = _read("spu_recomp_lifter_fixture.c")
+        for name in FIXTURE_FUNCTIONS:
+            self.assertIn(f"void spu_0001_at_0176C200_spu_func_{name}(spu_context* ctx) {{", lift, name)
 
-    def test_native_pass_on_fixture_is_applied_once_and_is_idempotent(self):
-        lines = _fixture_text().split("\n")
-        self.assertEqual(spu_opt.pass_dispq_native(lines, "fixture", ""), 1)
-        text = "\n".join(lines)
-        self.assertIn("static int des_dispq_native(spu_context* ctx, int entry)", text)
-        self.assertIn("if (des_dispq_on() && des_dispq_native(ctx, 1)) return;", text)
-        self.assertNotIn("ps3_hot_thread", text)
-        self.assertNotIn("return;\n}", text.split("static int des_dispq_native(spu_context* ctx, int entry)\n{")[1])
-        again = list(lines)
-        self.assertEqual(spu_opt.pass_dispq_native(lines, "fixture", ""), 0)
-        self.assertEqual(lines, again)
+    def test_lifter_fixture_has_the_real_shapes(self):
+        lift = _read("spu_recomp_lifter_fixture.c")
+        self.assertIn("ctx->gpr[0] = spu_link(0x4818); { int32_t _si", lift)     # single-line brsl, spu_lifter.py:931
+        self.assertIn("ctx->gpr[0] = spu_link(0x4734); { int32_t _si", lift)
+        self.assertIn("ctx->pc = ctx->gpr[2]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;", lift)
+        for lbl in ("loc_00003D18:", "loc_0000C438:", "loc_0000C490:", "loc_0000C408:", "loc_0000C418:"):
+            self.assertIn(lbl, lift)                                             # merged chunks inline
 
-    def test_native_build_has_no_lifted_return_inside_the_native_body(self):
-        body = _native_text().split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
-        self.assertNotRegex(body, r"\breturn;")
-        self.assertIn("goto DISPATCH;", body)
-        self.assertIn("HANDOFF_4808:", body)
+    def test_native_pass_on_each_fixture_is_applied_once_and_is_idempotent(self):
+        for fixture in ("spu_recomp_fixture.c", "spu_recomp_lifter_fixture.c"):
+            lines = _read(fixture).split("\n")
+            self.assertEqual(spu_opt.pass_dispq_native(lines, "fixture", ""), 1, fixture)
+            text = "\n".join(lines)
+            self.assertEqual(text.count("static int des_dispq_native(spu_context* ctx, int entry)\n{"), 1)
+            self.assertIn("if (des_dispq_on() && des_dispq_native(ctx, 1)) return;", text)
+            self.assertNotIn("ps3_hot_thread", text)
+            before = list(lines)
+            self.assertEqual(spu_opt.pass_dispq_native(lines, "fixture", ""), 0, fixture)
+            self.assertEqual(lines, before, fixture)
 
-    def test_zig_windows_gnu_uwp_compile_of_the_generated_fixture_is_clean(self):
+    def test_native_body_has_no_lifter_return_or_label_left(self):
+        for fixture in ("spu_recomp_fixture.c", "spu_recomp_lifter_fixture.c"):
+            body = _native_text(fixture).split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
+            self.assertNotRegex(body, r"\breturn;")
+            self.assertNotIn("loc_", body)
+            self.assertNotIn("spu_indirect_branch;", body.split("DISPATCH:", 1)[0])
+            self.assertIn("goto DISPATCH;", body)
+            self.assertIn("R_4818:", body)
+            self.assertIn("R_4734:", body)
+
+    def test_zig_windows_gnu_uwp_compile_of_the_fixtures_is_clean(self):
         if importlib.util.find_spec("ziglang") is None:
             self.skipTest("ziglang not importable (Zig 0.17.1 gate runs where it is installed)")
         tmp = tempfile.mkdtemp(prefix="dispq_zig_")
         try:
-            srcs = {"spu_recomp_native.c": _native_text(), "dispq_driver.c": None}
-            with open(os.path.join(tmp, "spu_recomp_native.c"), "w", encoding="utf-8") as f:
-                f.write(srcs["spu_recomp_native.c"])
             env = dict(os.environ, ZIG_LOCAL_CACHE_DIR=os.path.join(tmp, "l"),
                        ZIG_GLOBAL_CACHE_DIR=os.path.join(tmp, "g"))
-            files = [("spu_recomp_native.c", os.path.join(tmp, "spu_recomp_native.c")),
-                     ("dispq_rt.c", os.path.join(DISPQ, "dispq_rt.c")),
-                     ("dispq_driver.c", os.path.join(DISPQ, "dispq_driver.c"))]
-            for name, path in files:
+            jobs = [("dispq_rt.c", os.path.join(DISPQ, "dispq_rt.c"), [])]
+            for name, fixture, extra in VARIANTS:
+                native_path = os.path.join(tmp, f"native_{name}.c")
+                with open(native_path, "w", encoding="utf-8") as f:
+                    f.write(_native_text(fixture))
+                jobs.append((f"lifted_{name}.c", os.path.join(DISPQ, fixture), extra))
+                jobs.append((f"native_{name}.c", native_path, extra))
+                jobs.append((f"driver_{name}.c", os.path.join(DISPQ, "dispq_driver.c"), extra))
+            for label, path, extra in jobs:
                 r = subprocess.run(
                     [sys.executable, "-m", "ziglang", "cc", "-target", "x86_64-windows-gnu", "-DPS3RECOMP_UWP=1",
-                     "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", DISPQ, "-I", STUB, "-c", path,
-                     "-o", os.path.join(tmp, os.path.splitext(name)[0] + ".obj")],
+                     "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", DISPQ, "-I", STUB] + extra +
+                    ["-c", path, "-o", os.path.join(tmp, os.path.splitext(label)[0] + ".obj")],
                     capture_output=True, text=True, env=env, cwd=tmp)
-                self.assertEqual(r.returncode, 0, f"{name}: {r.stderr[:800]}")
-                self.assertNotIn("warning:", r.stderr, name)
-                self.assertNotIn("error:", r.stderr, name)
+                self.assertEqual(r.returncode, 0, f"{label}: {r.stderr[:800]}")
+                self.assertNotIn("warning:", r.stderr, label)
+                self.assertNotIn("error:", r.stderr, label)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
     # --- dynamic gates (host ASan + UBSan, -Werror) --------------------------------------------------------
 
-    def test_lifted_host_asan_ubsan_matches_51a_goldens(self):
-        self._need_binaries()
-        run, rows = self._run(self.lifted)
-        self.assertEqual(run.returncode, 0, run.stdout[-800:] + run.stderr[-800:])
-        self.assertEqual(run.stdout.count("PASS dispq "), SCENARIOS, run.stdout)
-        self.assertIn("dispq_driver: PASS (9 scenarios, lifted path)", run.stdout)
-        self.assertEqual(sorted(rows), sorted(SCEN_NAMES))
+    def test_lifted_matches_51a_goldens_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            with self.subTest(fixture=name):
+                lifted, _ = self._binaries(name)
+                run, rows = self._run(lifted)
+                self.assertEqual(run.returncode, 0, run.stdout[-800:] + run.stderr[-800:])
+                self.assertEqual(run.stdout.count("PASS dispq "), SCENARIOS, run.stdout)
+                self.assertIn("dispq_driver: PASS (9 scenarios, lifted path)", run.stdout)
+                self.assertEqual(sorted(rows), sorted(SCEN_NAMES))
 
-    def test_native_host_asan_ubsan_passes_its_own_checks(self):
-        self._need_binaries()
-        for mode in ("0", "1", "3"):
-            run, _ = self._run(self.native, {"DES_DISPQ_BATCH": mode})
-            self.assertEqual(run.returncode, 0, f"mode {mode}: " + run.stdout[-800:] + run.stderr[-800:])
-            self.assertNotIn("FAIL", run.stdout, mode)
-            self.assertIn("dispq_driver: PASS (9 scenarios, native path)", run.stdout, mode)
-            self.assertIn("PASS handoff dispq burst-300 native: handoff at H=256", run.stdout, mode)
+    def test_native_passes_its_own_checks_in_every_batch_mode_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            _, native = self._binaries(name)
+            for mode in ("0", "1", "3"):
+                with self.subTest(fixture=name, mode=mode):
+                    run, _ = self._run(native, {"DES_DISPQ_BATCH": mode})
+                    self.assertEqual(run.returncode, 0, run.stdout[-800:] + run.stderr[-800:])
+                    self.assertNotIn("FAIL", run.stdout)
+                    self.assertIn("dispq_driver: PASS (9 scenarios, native path)", run.stdout)
+                    self.assertIn("PASS handoff dispq burst-300 native: handoff at H=256", run.stdout)
 
-    def test_native_observable_state_equals_lifted_for_every_scenario_and_batch_mode(self):
-        self._need_binaries()
-        _, lifted = self._run(self.lifted)
-        self.assertEqual(sorted(lifted), sorted(SCEN_NAMES))
-        for mode in ("0", "1", "3"):
-            _, rows = self._run(self.native, {"DES_DISPQ_BATCH": mode})
-            self.assertEqual(sorted(rows), sorted(SCEN_NAMES), mode)
-            for name in SCEN_NAMES:
-                self.assertEqual(rows[name]["obs"], lifted[name]["obs"], f"obs mode {mode} {name}")
+    def test_native_observable_state_equals_lifted_in_every_mode_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            lifted, native = self._binaries(name)
+            _, ref = self._run(lifted)
+            for mode in ("0", "1", "3"):
+                with self.subTest(fixture=name, mode=mode):
+                    _, rows = self._run(native, {"DES_DISPQ_BATCH": mode})
+                    self.assertEqual(sorted(rows), sorted(SCEN_NAMES))
+                    for scen in SCEN_NAMES:
+                        self.assertEqual(rows[scen]["obs"], ref[scen]["obs"], scen)
 
-    def test_native_trace_equals_lifted_except_dispatch_records_in_modes_0_and_3(self):
-        self._need_binaries()
-        _, lifted = self._run(self.lifted)
-        for mode in ("0", "3"):
-            _, rows = self._run(self.native, {"DES_DISPQ_BATCH": mode})
-            for name in SCEN_NAMES:
-                self.assertEqual(rows[name]["trace"], lifted[name]["trace"], f"trace mode {mode} {name}")
-        # The native pop dispatches 4958 / 49C0 directly: its 'D' records are fewer, and it did run on the
-        # scenarios where a command was handled (gate-closed is the lifted run, so it keeps every 'D').
-        _, rows0 = self._run(self.native, {"DES_DISPQ_BATCH": "0"})
-        for name in SCEN_NAMES[:3] + SCEN_NAMES[5:6]:
-            self.assertLess(rows0[name]["nd"], lifted[name]["nd"], name)
-        self.assertEqual(rows0["gate-closed"]["nd"], lifted["gate-closed"]["nd"])
+    def test_native_trace_equals_lifted_in_modes_0_and_3_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            lifted, native = self._binaries(name)
+            _, ref = self._run(lifted)
+            for mode in ("0", "3"):
+                with self.subTest(fixture=name, mode=mode):
+                    _, rows = self._run(native, {"DES_DISPQ_BATCH": mode})
+                    for scen in SCEN_NAMES:
+                        self.assertEqual(rows[scen]["trace"], ref[scen]["trace"], scen)
+            _, rows0 = self._run(native, {"DES_DISPQ_BATCH": "0"})
+            # the native pop dispatches 4958 / 49C0 directly: fewer 'D' records where a command was handled
+            for scen in SCEN_NAMES[:3] + SCEN_NAMES[5:6]:
+                self.assertLess(rows0[scen]["nd"], ref[scen]["nd"], scen)
+            self.assertEqual(rows0["gate-closed"]["nd"], ref["gate-closed"]["nd"])
 
-    def test_batch_mode_1_hits_and_reduces_mfc_ops_on_batch_scenarios_only(self):
-        self._need_binaries()
-        _, lifted = self._run(self.lifted)
-        _, b1 = self._run(self.native, {"DES_DISPQ_BATCH": "1"})
-        for name in ("same-line-batch", "cmd8-chain", "cross-line", "burst-300"):
-            self.assertLess(b1[name]["mfc"], lifted[name]["mfc"], name)
-        for name in ("rare-35", "no-free-slot", "idle-100-then-publish", "external-indirect-7000", "gate-closed"):
-            self.assertEqual(b1[name]["mfc"], lifted[name]["mfc"], name)
+    def test_batch_mode_1_reduces_mfc_ops_on_batch_scenarios_only_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            lifted, native = self._binaries(name)
+            _, ref = self._run(lifted)
+            _, b1 = self._run(native, {"DES_DISPQ_BATCH": "1"})
+            for scen in ("same-line-batch", "cmd8-chain", "cross-line", "burst-300"):
+                self.assertLess(b1[scen]["mfc"], ref[scen]["mfc"], f"{name} {scen}")
+            for scen in ("rare-35", "no-free-slot", "idle-100-then-publish", "external-indirect-7000", "gate-closed"):
+                self.assertEqual(b1[scen]["mfc"], ref[scen]["mfc"], f"{name} {scen}")
 
-    def test_batch_mode_3_verifies_every_batched_entry_with_zero_mismatches(self):
-        self._need_binaries()
-        run, _ = self._run(self.native, {"DES_DISPQ_BATCH": "3"})
-        self.assertEqual(run.returncode, 0, run.stderr[-800:])
-        m = STATS_RE.search(run.stderr)
-        self.assertIsNotNone(m, run.stderr[-800:])
-        full, batched, verified, mismatches = (int(x) for x in m.groups())
-        self.assertGreater(verified, 0)
-        self.assertEqual(mismatches, 0)
-        self.assertEqual(batched, 0)          # mode 3 runs every op; the batched count is mode 1's
+    def test_batch_mode_3_verifies_every_entry_with_zero_mismatches_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            _, native = self._binaries(name)
+            with self.subTest(fixture=name):
+                run, _ = self._run(native, {"DES_DISPQ_BATCH": "3"})
+                self.assertEqual(run.returncode, 0, run.stderr[-800:])
+                m = STATS_RE.search(run.stderr)
+                self.assertIsNotNone(m, run.stderr[-800:])
+                full, batched, verified, mismatches = (int(x) for x in m.groups())
+                self.assertGreater(verified, 0)
+                self.assertEqual(mismatches, 0)
+                self.assertEqual(batched, 0)          # mode 3 runs every op; the batched count is mode 1's
 
-    def test_gate_closed_declines_to_the_lifted_run_with_its_golden_digest(self):
-        self._need_binaries()
-        _, lifted = self._run(self.lifted)
-        _, rows = self._run(self.native, {"DES_DISPQ_BATCH": "1"})
-        self.assertEqual(rows["gate-closed"]["digest"], lifted["gate-closed"]["digest"])
-        self.assertEqual(rows["gate-closed"]["trace"], lifted["gate-closed"]["trace"])
+    def test_gate_closed_declines_to_the_lifted_run_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            lifted, native = self._binaries(name)
+            _, ref = self._run(lifted)
+            _, rows = self._run(native, {"DES_DISPQ_BATCH": "1"})
+            self.assertEqual(rows["gate-closed"]["digest"], ref["gate-closed"]["digest"])
+            self.assertEqual(rows["gate-closed"]["trace"], ref["gate-closed"]["trace"])
 
-    def test_kill_switch_des_dispq_native_0_is_the_lifted_run(self):
-        self._need_binaries()
-        _, lifted = self._run(self.lifted)
-        run, rows = self._run(self.native, {"DES_DISPQ_NATIVE": "0"})
-        self.assertEqual(run.returncode, 0, run.stderr[-800:])
-        for name in SCEN_NAMES:
-            self.assertEqual(rows[name]["digest"], lifted[name]["digest"], name)
+    def test_kill_switch_des_dispq_native_0_is_the_lifted_run_on_both_fixtures(self):
+        for name, _, _ in VARIANTS:
+            lifted, native = self._binaries(name)
+            _, ref = self._run(lifted)
+            run, rows = self._run(native, {"DES_DISPQ_NATIVE": "0"})
+            self.assertEqual(run.returncode, 0, run.stderr[-800:])
+            for scen in SCEN_NAMES:
+                self.assertEqual(rows[scen]["digest"], ref[scen]["digest"], f"{name} {scen}")
 
 
 if __name__ == "__main__":

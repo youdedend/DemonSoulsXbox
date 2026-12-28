@@ -15,6 +15,11 @@
  */
 #include "dispq_rt.h"
 
+/* Round 51c: the lifter-shape fixture names its functions with the image prefix (spu_recomp_lifter_fixture.c). */
+#ifdef DQ_LIFTER_SHAPE
+#define spu_func_00004808 spu_0001_at_0176C200_spu_func_00004808
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

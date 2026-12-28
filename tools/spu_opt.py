@@ -320,7 +320,14 @@ DISPQ_CHAIN = (0x4808, 0x4618, 0x4694, 0x5120, 0x4804, 0x4958, 0x49C0, 0x4A08,
                0x3C90, 0x3D18, 0xC358, 0xC438, 0xC490, 0xC408, 0xC418)
 DISPQ_HOOK_FN_ADDR = 0x4808
 DISPQ_INLINE_CALLS = {0x4818: 0x3C90, 0x4734: 0xC358}   # link address -> inlined callee (the R_ label returns there)
-DISPQ_TAIL_RETURN = {0x3D18: 0x4818, 0xC418: 0x4734}     # chain members whose return goes to an R_ label
+# Chain members whose SPU_RET goes to an R_ label. The lifter merges chunks (spu_lifter.py merge_chunk_groups): 3C90
+# contains 3D18 inline, C358 contains C438/C490/C408/C418 inline, so every function in those groups returns to the
+# call site that entered the group (4818 for 3C90, 4734 for C358).
+DISPQ_TAIL_RETURN = {0x3C90: 0x4818, 0x3D18: 0x4818,
+                     0xC358: 0x4734, 0xC438: 0x4734, 0xC490: 0x4734, 0xC408: 0x4734, 0xC418: 0x4734}
+# Entries the native pop is entered at (4808 from the hook, 4958 and 49C0 from the DISPATCH tail). A chain segment is
+# emitted only when a goto from an emitted segment reaches it: unreachable ones would carry unused labels.
+DISPQ_ROOTS = (0x4808, 0x4958, 0x49C0)
 DISPQ_IMPOSSIBLE_IN_3C90 = (0x3D68, 0x4130)              # 3C90's rare exits, tested before the entry (des_dispq_rare)
 DISPQ_RET_BLOCK_NATIVE = ("{ ctx->pc = ctx->gpr[0]._u32[0]; if (ctx->host_depth == 0) "
                           "g_spu_trampoline_fn = spu_indirect_branch; return 1; }")
@@ -506,12 +513,24 @@ FN_HEADER_RE = re.compile(r"^void (\w*)spu_func_([0-9A-Fa-f]{8})\(spu_context\* 
 DISPQ_HOOK_LINE = "        if (des_dispq_on() && des_dispq_native(ctx, 1)) return;   /* PORT PATCH fix 112 */"
 DISPQ_LABEL_LOC_RE = re.compile(r"^(\s*)loc_([0-9A-Fa-f]{8}):\s*$")
 DISPQ_GOTO_LOC_RE = re.compile(r"\bloc_([0-9A-Fa-f]{8})\b")
+# The lifter's brsl, one line (spu_lifter.py:931): link, then the call block. Optional u suffix and spaces allowed.
+DISPQ_CALL1_RE = re.compile(
+    r"^(\s*)ctx->gpr\[0\] = spu_link\(\s*(0x[0-9A-Fa-f]+)u?\s*\);\s*"
+    r"\{ int32_t _si = \(int32_t\)ctx->image_id; ctx->host_depth\+\+; (\w+)\(ctx\); "
+    r"spu_drain_call\(ctx,\s*(0x[0-9A-Fa-f]+)u?\s*\); ctx->host_depth--; spu_img_restore\(ctx, _si\); \}\s*$")
+# The lifter's computed bi, one line (spu_lifter.py:975): pc, trampoline, return.
+DISPQ_INDIRECT1_RE = re.compile(
+    r"^(\s*)ctx->pc = ctx->gpr\[(\d+)\]\._u32\[0\];\s*g_spu_trampoline_fn = spu_indirect_branch;\s*return;\s*$")
+# A bi $0 return under a condition, one line: if (COND) { SPU_RET(ctx); }
+DISPQ_COND_RET_RE = re.compile(r"^(\s*)(if \(.+\)) \{ SPU_RET\(ctx\); \}\s*$")
+DISPQ_LABEL_DEF_RE = re.compile(r"^\s*([A-Za-z_]\w*):(?!:)")
+DISPQ_GOTO_RE = re.compile(r"\bgoto (\w+);")
 DISPQ_SPU_DIRECT_RE = re.compile(r"SPU_DIRECT\(ctx, (0x[0-9A-Fa-f]+)u?, (\w+)\);")
 DISPQ_SPU_RET_RE = re.compile(r"^(\s*)SPU_RET\(ctx\);\s*$")
-DISPQ_LINK_RE = re.compile(r"^(\s*)ctx->gpr\[0\] = spu_link\((0x[0-9A-Fa-f]+)u?\);\s*$")
+DISPQ_LINK_RE = re.compile(r"^(\s*)ctx->gpr\[0\] = spu_link\(\s*(0x[0-9A-Fa-f]+)u?\s*\);\s*$")
 DISPQ_CALL_BLOCK_RE = re.compile(
     r"^\s*\{ int32_t _si = \(int32_t\)ctx->image_id; ctx->host_depth\+\+; (\w+)\(ctx\); "
-    r"spu_drain_call\(ctx, (0x[0-9A-Fa-f]+)u?\); ctx->host_depth--; spu_img_restore\(ctx, _si\); \}\s*$")
+    r"spu_drain_call\(ctx,\s*(0x[0-9A-Fa-f]+)u?\s*\); ctx->host_depth--; spu_img_restore\(ctx, _si\); \}\s*$")
 DISPQ_RETPC_RE = re.compile(r"^(\s*)ctx->pc = ctx->gpr\[(\d+)\]\._u32\[0\];\s*$")
 DISPQ_TRAMP_RE = re.compile(r"^\s*g_spu_trampoline_fn = spu_indirect_branch;\s*$")
 DISPQ_RETURN_RE = re.compile(r"^(\s*)return;\s*$")
@@ -543,8 +562,35 @@ def _dispq_functions(lines):
     return found
 
 
+def _local_label(addr, target):
+    """The namespaced name of a function-local label: L_<function>_<target> (never a top-level L_<function>)."""
+    return f"L_{addr:04X}_{target:04X}"
+
+
+def _ret_block(addr, indent):
+    """A bi $r0 return: the tail return to the call site of the group, or the native return block."""
+    if addr in DISPQ_TAIL_RETURN:
+        return f"{indent}{{ ctx->pc = ctx->gpr[0]._u32[0]; goto R_{DISPQ_TAIL_RETURN[addr]:X}; }}"
+    return f"{indent}{DISPQ_RET_BLOCK_NATIVE}"
+
+
+def _inline_call(ind, ret, callee):
+    """The brsl of a chain member (returns to an R_ label) or of an external target (impossible on this path)."""
+    if callee in DISPQ_CHAIN:
+        if DISPQ_INLINE_CALLS.get(ret) != callee:
+            raise _DispqNoMatch("unexpected inlined call")
+        return [f"{ind}ctx->gpr[0] = spu_link(0x{ret:X}u); si_{ret:X} = (int32_t)ctx->image_id; goto L_{callee:04X};",
+                f"R_{ret:X}: ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : si_{ret:X};"]
+    # The C438 call to 129F0 (not inlined): impossible on this path, halt if it is ever reached.
+    return [f"{ind}des_dispq_impossible(ctx, 0x{ret:X}u); return 1;"]
+
+
 def _dispq_segment(body, addr):
-    """Rewrite one function body into native statements. Returns the new lines (no label, no fall-off guard)."""
+    """Rewrite one function body into native statements. Returns the new lines (no entry label, no fall-off guard).
+
+    Function-local labels are namespaced L_<addr>_<target> so they cannot collide with the entry labels of the chain
+    (the lifter emits the same loc_ label for an inline chunk and for its standalone function).
+    """
     out = []
     i, n = 0, len(body)
     while i < n:
@@ -553,7 +599,16 @@ def _dispq_segment(body, addr):
         if m:
             target = int(m.group(2), 16)
             if target != addr:
-                out.append(f"L_{target & 0xFFFFFFFF:04X}:")
+                out.append(f"{_local_label(addr, target)}:")
+            i += 1
+            continue
+        m = DISPQ_CALL1_RE.match(line)
+        if m:
+            ret = int(m.group(2), 16)
+            if int(m.group(4), 16) != ret:
+                raise _DispqNoMatch("link and drain disagree")
+            callee = int(re.search(r"spu_func_([0-9A-Fa-f]{8})$", m.group(3)).group(1), 16)
+            out.extend(_inline_call(m.group(1), ret, callee))
             i += 1
             continue
         m = DISPQ_LINK_RE.match(line)
@@ -563,26 +618,25 @@ def _dispq_segment(body, addr):
             callee = int(re.search(r"spu_func_([0-9A-Fa-f]{8})$", cm.group(1)).group(1), 16)
             if int(cm.group(2), 16) != ret:
                 raise _DispqNoMatch("link and drain disagree")
-            ind = m.group(1)
-            if callee in DISPQ_CHAIN:
-                if DISPQ_INLINE_CALLS.get(ret) != callee:
-                    raise _DispqNoMatch("unexpected inlined call")
-                out.append(f"{ind}ctx->gpr[0] = spu_link(0x{ret:X}u); si_{ret:X} = (int32_t)ctx->image_id; "
-                           f"goto L_{callee:04X};")
-                out.append(f"R_{ret:X}: ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : si_{ret:X};")
-            else:
-                # The C438 call to 129F0 (not inlined): impossible on this path, halt if it is ever reached.
-                out.append(f"{ind}des_dispq_impossible(ctx, 0x{ret:X}u); return 1;")
+            out.extend(_inline_call(m.group(1), ret, callee))
             i += 2
+            continue
+        m = DISPQ_INDIRECT1_RE.match(line)
+        if m:
+            ind, reg = m.group(1), int(m.group(2))
+            if reg == 0:
+                out.append(_ret_block(addr, ind))
+            elif reg == 2:
+                out.append(f"{ind}ctx->pc = ctx->gpr[2]._u32[0]; goto DISPATCH;")
+            else:
+                raise _DispqNoMatch("unknown indirect return")
+            i += 1
             continue
         m = DISPQ_RETPC_RE.match(line)
         if m and i + 2 < n and DISPQ_TRAMP_RE.match(body[i + 1]) and DISPQ_RETURN_RE.match(body[i + 2]):
             ind, reg = m.group(1), int(m.group(2))
             if reg == 0:
-                if addr in DISPQ_TAIL_RETURN:
-                    out.append(f"{ind}{{ ctx->pc = ctx->gpr[0]._u32[0]; goto R_{DISPQ_TAIL_RETURN[addr]:X}; }}")
-                else:
-                    out.append(f"{ind}{DISPQ_RET_BLOCK_NATIVE}")
+                out.append(_ret_block(addr, ind))
             elif reg == 2:
                 out.append(f"{ind}ctx->pc = ctx->gpr[2]._u32[0]; goto DISPATCH;")
             else:
@@ -591,14 +645,16 @@ def _dispq_segment(body, addr):
             continue
         m = DISPQ_SPU_RET_RE.match(line)
         if m:
-            if addr in DISPQ_TAIL_RETURN:
-                out.append(f"{m.group(1)}{{ ctx->pc = ctx->gpr[0]._u32[0]; goto R_{DISPQ_TAIL_RETURN[addr]:X}; }}")
-            else:
-                out.append(f"{m.group(1)}{DISPQ_RET_BLOCK_NATIVE}")
+            out.append(_ret_block(addr, m.group(1)))
             i += 1
             continue
-        if "SPU_RET(" in line:
-            raise _DispqNoMatch("SPU_RET not alone on its line")
+        m = DISPQ_COND_RET_RE.match(line)
+        if m:
+            out.append(f"{m.group(1)}{m.group(2)} {{ {_ret_block(addr, '').strip()} }}")
+            i += 1
+            continue
+        if "SPU_RET(" in line or "spu_indirect_branch" in line:
+            raise _DispqNoMatch("unmatched return or indirect branch")
         m = DISPQ_SPU_DIRECT_RE.search(line)
         if m:
             target = int(m.group(1), 16)
@@ -611,7 +667,8 @@ def _dispq_segment(body, addr):
                 repl = f"ctx->pc = 0x{target:X}u; g_spu_trampoline_fn = {fn}; return 1;"
             line = line[:m.start()] + repl + line[m.end():]
         line = re.sub(r"\breturn;", "return 1;", line)   # HALT-ASSERT lines, also inside braces
-        line = DISPQ_GOTO_LOC_RE.sub(lambda g: f"L_{int(g.group(1), 16) & 0xFFFF:04X}", line)
+        line = DISPQ_GOTO_LOC_RE.sub(
+            lambda g: f"L_{addr:04X}" if int(g.group(1), 16) == addr else _local_label(addr, int(g.group(1), 16)), line)
         out.append(line)
         i += 1
     return out
@@ -685,6 +742,29 @@ def _wrap_batch(seg, addr):
             f"{ind}  else {{ spu_wrch(ctx, MFC_Cmd, ctx->gpr[{reg_get}]); des_dispq_bt_got(&bt, ctx, bt_mode, bt_cur, ctx->ls + bt_lsa); }} }}")
 
 
+def _validate_native(text_lines):
+    """Fail-safe check of the generated body before anything is written: every goto has one definition, no label is
+    defined twice, the two call-return labels and the dispatcher exist, and no lifter label is left. Raises."""
+    defs = {}
+    gotos = set()
+    for ln in text_lines:
+        m = DISPQ_LABEL_DEF_RE.match(ln)
+        if m:
+            defs[m.group(1)] = defs.get(m.group(1), 0) + 1
+        gotos.update(DISPQ_GOTO_RE.findall(ln))
+    if any(v > 1 for v in defs.values()):
+        raise _DispqNoMatch("label defined twice")
+    if any(g not in defs for g in gotos):
+        raise _DispqNoMatch("goto without a label")
+    for need in ("R_4818", "R_4734", "DISPATCH"):
+        if need not in defs:
+            raise _DispqNoMatch("missing " + need)
+    if "DISPATCH" not in gotos:
+        raise _DispqNoMatch("no dispatch")
+    if any("loc_" in ln for ln in text_lines):
+        raise _DispqNoMatch("lifter label left")
+
+
 def _native_lines(lines, prefix, layout):
     """The full text of des_dispq_native, built from the chain functions in lines. Raises _DispqNoMatch."""
     found = _dispq_functions(lines)
@@ -695,6 +775,19 @@ def _native_lines(lines, prefix, layout):
         if addr in (0x4618, 0x4694):
             _wrap_batch(body, addr)
         segs[addr] = body
+    prelude = {a: DISPQ_PRELUDE.get(a, "").replace("@P@", prefix) for a in DISPQ_CHAIN}
+    dispatch_text = DISPQ_DISPATCH_TAIL.replace("@P@", prefix)
+    # Reachability from the roots: a segment is emitted when a goto from an emitted segment (or the dispatcher) names it.
+    top_ref = re.compile(r"goto L_([0-9A-F]{4});")
+    refs = {a: {int(x, 16) for x in top_ref.findall("\n".join(segs[a] + [prelude[a]]))} for a in DISPQ_CHAIN}
+    reach = set()
+    work = list(DISPQ_ROOTS) + [int(x, 16) for x in top_ref.findall(dispatch_text)]
+    while work:
+        a = work.pop()
+        if a in reach or a not in segs:
+            continue
+        reach.add(a)
+        work.extend(refs[a])
     head = [
         "/* GENERATED by tools/spu_opt.py pass_dispq_native from this file's own chain functions (Round 51b). */",
         "static int des_dispq_native(spu_context* ctx, int entry)",
@@ -708,24 +801,26 @@ def _native_lines(lines, prefix, layout):
     ]
     body = []
     for addr in DISPQ_CHAIN:
+        if addr not in reach:
+            continue
         body.append(f"L_{addr:04X}:")
-        pre = DISPQ_PRELUDE.get(addr, "")
-        if pre:
-            body.append(pre.replace("@P@", prefix))
+        if prelude[addr]:
+            body.append(prelude[addr])
         body.extend(segs[addr])
         body.append(f"    des_dispq_impossible(ctx, 0x{addr:X}u); return 1;   /* fell off 0x{addr:05X} */")
-    body.append(DISPQ_DISPATCH_TAIL.replace("@P@", prefix))
+    body.append(dispatch_text)
     text = "\n".join(head + body + ["}"])
     # Labels nothing jumps to are dropped (a standalone label line goes; a label before a statement loses its name).
-    refs = set(re.findall(r"goto (\w+);", text))
+    all_refs = set(re.findall(r"goto (\w+);", text))
     out = []
     for ln in text.split("\n"):
-        m = re.match(r"^(\s*)(L_[0-9A-F]+|R_[0-9A-F]+|DISPATCH|HANDOFF_4808):(.*)$", ln)
-        if m and m.group(2) not in refs:
+        m = re.match(r"^(\s*)(L_[0-9A-F_]+|R_[0-9A-F]+|DISPATCH|HANDOFF_4808):(.*)$", ln)
+        if m and m.group(2) not in all_refs:
             if m.group(3).strip() == "":
                 continue
             ln = f"{m.group(1)}{m.group(3).lstrip()}"
         out.append(ln)
+    _validate_native(out)
     return out, prefix
 
 

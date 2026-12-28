@@ -395,6 +395,120 @@ class SpuOptTest(unittest.TestCase):
             self.assertEqual(spu_opt.pass_dispq_native(kept, "fixture", ""), 0, name)
             self.assertEqual(kept, before, name)
 
+    # --- dispq native, real lifter shapes (Round 51c) -----------------------------------------------------
+
+    def _lifter_lines(self):
+        return (HERE_TESTS / "dispq" / "spu_recomp_lifter_fixture.c").read_text(encoding="utf-8").split("\n")
+
+    def _native(self, lines):
+        before = list(lines)
+        rc = spu_opt.pass_dispq_native(lines, "fixture", "")
+        if rc == 0:
+            self.assertEqual(lines, before)           # a refusal leaves the lines untouched
+        return rc, "\n".join(lines)
+
+    def test_lifter_shape_single_line_brsl_and_indirect_are_rewritten(self):
+        rc, text = self._native(self._lifter_lines())
+        self.assertEqual(rc, 1)
+        self.assertIn("ctx->gpr[0] = spu_link(0x4818u); si_4818 = (int32_t)ctx->image_id; goto L_3C90;", text)
+        self.assertIn("ctx->gpr[0] = spu_link(0x4734u); si_4734 = (int32_t)ctx->image_id; goto L_C358;", text)
+        self.assertIn("R_4818: ctx->image_id", text)
+        self.assertIn("R_4734: ctx->image_id", text)
+        self.assertIn("ctx->pc = ctx->gpr[2]._u32[0]; goto DISPATCH;", text)
+        self.assertNotIn("g_spu_trampoline_fn = spu_indirect_branch; return 1;\n    ", text.split("DISPATCH:")[0])
+
+    def test_two_line_brsl_and_three_line_indirect_still_match(self):
+        fixture = (HERE_TESTS / "dispq" / "spu_recomp_fixture.c").read_text(encoding="utf-8")
+        rc, text = self._native(fixture.split("\n"))
+        self.assertEqual(rc, 1)
+        self.assertIn("R_4818: ctx->image_id", text)
+        self.assertIn("R_4734: ctx->image_id", text)
+        self.assertIn("ctx->pc = ctx->gpr[2]._u32[0]; goto DISPATCH;", text)
+
+    def test_single_line_brsl_accepts_u_suffix_and_whitespace(self):
+        for link, drain in (("0x4818", "0x4818"), ("0x4818u", "0x4818u"), ("0x4818u", "0x4818"),
+                            ("0x4818", "0x4818u")):
+            with self.subTest(link=link, drain=drain):
+                lines = self._lifter_lines()
+                i = next(k for k, ln in enumerate(lines) if "spu_link(0x4818);" in ln)
+                lines[i] = (f"   ctx->gpr[0] = spu_link( {link} );  {{ int32_t _si = (int32_t)ctx->image_id; "
+                            f"ctx->host_depth++; spu_0001_at_0176C200_spu_func_00003C90(ctx); "
+                            f"spu_drain_call(ctx,  {drain} ); ctx->host_depth--; spu_img_restore(ctx, _si); }}  ")
+                rc, text = self._native(lines)
+                self.assertEqual(rc, 1)
+                self.assertIn("R_4818: ctx->image_id", text)
+
+    def test_namespaced_labels_never_collide_with_chain_entries(self):
+        rc, text = self._native(self._lifter_lines())
+        self.assertEqual(rc, 1)
+        self.assertIn("L_3C90_3D18:", text)
+        self.assertIn("L_C358_C438:", text)
+        self.assertIn("L_C358_C418:", text)
+        self.assertNotIn("L_3D18:", text)                       # the standalone chunk is unreachable: not emitted
+        self.assertNotIn("L_C438:", text)
+        body = text.split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
+        self.assertNotIn("loc_", body)
+        lines = [ln for ln in text.split("\n") if ln.startswith("L_") or ln.startswith("R_")]
+        names = [ln.split(":")[0] for ln in lines]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_tail_return_covers_the_merged_callee_subgraphs(self):
+        rc, text = self._native(self._lifter_lines())
+        self.assertEqual(rc, 1)
+        body = text.split("L_3C90:", 1)[1].split("L_C358:", 1)[0]     # 3C90 and its inline 3D18
+        self.assertIn("goto R_4818; }", body)
+        self.assertNotIn("des_dispq_impossible(ctx, 0x3D18u)", body)
+        tail = text.split("L_C358:", 1)[1].split("DISPATCH:", 1)[0]    # C358 with C438..C418 inline
+        self.assertGreaterEqual(tail.count("goto R_4734; }"), 1)
+        self.assertNotIn("des_dispq_impossible(ctx, 0xC358u)", tail.split("goto R_4734; }", 1)[0])
+
+    def test_reachability_drops_chain_segments_nothing_jumps_to(self):
+        rc, text = self._native(self._lifter_lines())
+        self.assertEqual(rc, 1)
+        for dead in ("L_4804:", "L_3D18:", "L_C438:", "L_C490:", "L_C408:", "L_C418:"):
+            self.assertNotIn(dead, text, dead)
+        for live in ("L_4808:", "L_4618:", "L_4694:", "L_5120:", "L_4958:", "L_49C0:", "L_4A08:", "L_3C90:",
+                     "L_C358:", "DISPATCH:", "HANDOFF_4808:"):
+            self.assertIn(live, text, live)
+
+    def test_lifter_shape_native_references_only_prefixed_symbols(self):
+        rc, text = self._native(self._lifter_lines())
+        self.assertEqual(rc, 1)
+        body = text.split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
+        self.assertIn("spu_0001_at_0176C200_spu_func_00004958", body)
+        self.assertNotRegex(body, r"(?<!_)spu_func_[0-9A-Fa-f]{8}\b")
+
+    def test_conditional_bi_return_is_matched(self):
+        lines = self._lifter_lines()
+        start = next(k for k, ln in enumerate(lines) if ln == "loc_0000C418:")    # the inline C418 in the C358 group
+        i = next(k for k in range(start, len(lines)) if lines[k].strip() == "SPU_RET(ctx);")
+        lines[i] = "    if (ctx->gpr[2]._u32[0] != 0u) { SPU_RET(ctx); }"
+        rc, text = self._native(lines)
+        self.assertEqual(rc, 1)
+        self.assertIn("if (ctx->gpr[2]._u32[0] != 0u) { { ctx->pc = ctx->gpr[0]._u32[0]; goto R_4734; } }", text)
+
+    def test_unknown_indirect_branch_shape_is_refused_untouched(self):
+        lines = self._lifter_lines()
+        i = next(k for k, ln in enumerate(lines) if "spu_indirect_branch; return;" in ln and "gpr[2]" in ln)
+        lines[i] = "    ctx->pc = ctx->gpr[2]._u32[0]; ctx->int_enable = 1; g_spu_trampoline_fn = spu_indirect_branch; return;"
+        rc, _ = self._native(lines)
+        self.assertEqual(rc, 0)
+
+    def test_missing_call_return_label_is_refused(self):
+        # a drop of the R_4734 definition makes the goto undefined: validation refuses the whole pass
+        with self.assertRaises(spu_opt._DispqNoMatch):
+            spu_opt._validate_native(["L_4808:", "    goto R_4818;", "R_4818: x;", "DISPATCH:", "    goto DISPATCH;"])
+        with self.assertRaises(spu_opt._DispqNoMatch):
+            spu_opt._validate_native(["L_4808:", "R_4818: x;", "R_4734: y;", "DISPATCH:", "    goto DISPATCH;",
+                                      "L_4808:"])
+        with self.assertRaises(spu_opt._DispqNoMatch):
+            spu_opt._validate_native(["R_4818: x;", "R_4734: y;", "DISPATCH:", "    goto DISPATCH;", "    goto L_4618;"])
+        spu_opt._validate_native(["R_4818: x;", "R_4734: y;", "DISPATCH:", "    goto DISPATCH;"])
+
+    def test_leftover_lifter_label_is_refused(self):
+        with self.assertRaises(spu_opt._DispqNoMatch):
+            spu_opt._validate_native(["R_4818: x;", "R_4734: y;", "DISPATCH:", "    goto DISPATCH;", "loc_00001234:"])
+
     # --- dispq: Fix 145 (function 00005120 or a loc_ label) and Fix 111 (PUTLLC wrch) ----------------------
 
     def test_dispq_rewrites_the_fn_00005120_read_and_the_exact_putllc_wrch(self):
