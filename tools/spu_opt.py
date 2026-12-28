@@ -518,9 +518,9 @@ DISPQ_GOTO_LOC_RE = re.compile(r"\bloc_([0-9A-Fa-f]{8})\b")
 # A single-line brsl: link, then a braced call block (spu_drain_call(ctx, 0x..) or legacy SPU_DRAIN(ctx); the
 # image save/restore may be int or int32_t, with or without spu_img_restore). The callee is checked by _inline_call.
 DISPQ_CALL1_RE = re.compile(
-    r"^(\s*)ctx->gpr\[0\]\s*=\s*spu_link\(\s*(0x[0-9A-Fa-f]+)u?\s*\);\s*\{[^}]*\b(\w*spu_func_[0-9A-Fa-f]{8})\(ctx\);[^}]*\}\s*$")
+    r"^(\s*)ctx->gpr\[(\d+)\]\s*=\s*spu_link\(\s*(0x[0-9A-Fa-f]+)u?\s*\);\s*\{[^}]*\b(\w*spu_func_[0-9A-Fa-f]{8})\(ctx\);[^}]*\}\s*$")
 # The two-line brsl: the link statement, then the call block on the next line.
-DISPQ_LINK_RE = re.compile(r"^(\s*)ctx->gpr\[0\]\s*=\s*spu_link\(\s*(0x[0-9A-Fa-f]+)u?\s*\);\s*$")
+DISPQ_LINK_RE = re.compile(r"^(\s*)ctx->gpr\[(\d+)\]\s*=\s*spu_link\(\s*(0x[0-9A-Fa-f]+)u?\s*\);\s*$")
 DISPQ_CALL_BLOCK_RE = re.compile(r"^\s*\{[^}]*\b(\w*spu_func_[0-9A-Fa-f]{8})\(ctx\);[^}]*\}\s*$")
 DISPQ_DRAIN_RE = re.compile(r"\bspu_drain_call\(ctx,\s*(0x[0-9A-Fa-f]+)u?\s*\)")
 DISPQ_DRAIN_LEGACY_RE = re.compile(r"\bSPU_DRAIN\(ctx\)")
@@ -635,15 +635,30 @@ def _call_ok(code, ret):
 
 
 def _inline_call(ind, ret, callee):
-    """The brsl of a chain member (returns to an R_ label) or of the one external call (impossible on this path)."""
+    """The brsl of a chain member: it returns to an R_ label, so the callee is the one inlined there (strict)."""
+    if DISPQ_INLINE_CALLS.get(ret) != callee:
+        raise _DispqNoMatch("unexpected_chain_call")
+    return [f"{ind}ctx->gpr[0] = spu_link(0x{ret:X}u); si_{ret:X} = (int32_t)ctx->image_id; goto L_{callee:04X};",
+            f"R_{ret:X}: ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : si_{ret:X};"]
+
+
+def _call_stmt(ind, reg, ret, callee, raw):
+    """One brsl, after its drain was checked. raw: the lifted text of its line(s), kept verbatim.
+
+    - a chain member: link through gpr[0] and inline it (strict, see _inline_call);
+    - the C438 call to 129F0 (DISPQ_EXTERNAL_CALLS): impossible on this path, halt if it is ever reached;
+    - any other call: a complete, self-contained statement (the callee is declared where the chain already calls it,
+      and spu_drain_call restores host_depth and the image id before the next statement): kept verbatim, any link reg.
+    """
     if callee in DISPQ_CHAIN:
-        if DISPQ_INLINE_CALLS.get(ret) != callee:
+        if reg != 0:
             raise _DispqNoMatch("unexpected_chain_call")
-        return [f"{ind}ctx->gpr[0] = spu_link(0x{ret:X}u); si_{ret:X} = (int32_t)ctx->image_id; goto L_{callee:04X};",
-                f"R_{ret:X}: ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : si_{ret:X};"]
-    if DISPQ_EXTERNAL_CALLS.get(ret) != callee:
-        raise _DispqNoMatch("unexpected_ext_call")
-    return [f"{ind}des_dispq_impossible(ctx, 0x{ret:X}u); return 1;"]
+        return _inline_call(ind, ret, callee)
+    if DISPQ_EXTERNAL_CALLS.get(ret) == callee:
+        if reg != 0:
+            raise _DispqNoMatch("unexpected_ext_call")
+        return [f"{ind}des_dispq_impossible(ctx, 0x{ret:X}u); return 1;"]
+    return list(raw)
 
 
 def _dispatch_stmt(addr, indent, pre, reg):
@@ -680,17 +695,17 @@ def _dispq_segment(body, addr):
             continue
         m = DISPQ_CALL1_RE.match(line)
         if m:
-            ret = int(m.group(2), 16)
+            reg, ret = int(m.group(2)), int(m.group(3), 16)
             _call_ok(line, ret)
-            out.extend(_inline_call(m.group(1), ret, int(m.group(3)[-8:], 16)))
+            out.extend(_call_stmt(m.group(1), reg, ret, int(m.group(4)[-8:], 16), [body[i]]))
             i += 1
             continue
         m = DISPQ_LINK_RE.match(line)
         if m and i + 1 < n and DISPQ_CALL_BLOCK_RE.match(code[i + 1]):
-            ret = int(m.group(2), 16)
+            reg, ret = int(m.group(2)), int(m.group(3), 16)
             _call_ok(code[i + 1], ret)
             callee = int(DISPQ_CALL_BLOCK_RE.match(code[i + 1]).group(1)[-8:], 16)
-            out.extend(_inline_call(m.group(1), ret, callee))
+            out.extend(_call_stmt(m.group(1), reg, ret, callee, [body[i], body[i + 1]]))
             i += 2
             continue
         m = DISPQ_INDIRECT1_RE.match(line)

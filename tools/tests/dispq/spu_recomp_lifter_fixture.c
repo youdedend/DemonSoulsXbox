@@ -121,6 +121,11 @@ void spu_0001_at_0176C200_spu_func_00004A08(spu_context* ctx) {
 void spu_0001_at_0176C200_spu_func_00003C90(spu_context* ctx) {
     if (spu_ls_read32(ctx, 0x13384u) <= spu_ls_read32(ctx, 0x13388u)) { SPU_DIRECT(ctx, 0x3D68, spu_0001_at_0176C200_spu_func_00003D68); }
     if ((ctx->gpr[5]._u32[0] & 255u) == 35u) { SPU_DIRECT(ctx, 0x4130, spu_0001_at_0176C200_spu_func_00004130); }
+    if (spu_ls_read32(ctx, 0x13390u) == 0xBEEF0001u) goto loc_00003C9C;
+    goto loc_00003D18;
+/* A brsl to 129F0 from 3C90 at 0x3C9C (not the C438 call): never taken (guard word 0xBEEF0001), kept verbatim. */
+loc_00003C9C:
+    ctx->gpr[0] = spu_link(0x3CA0); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; spu_0001_at_0176C200_spu_func_000129F0(ctx); spu_drain_call(ctx, 0x3CA0); ctx->host_depth--; spu_img_restore(ctx, _si); }
     goto loc_00003D18;
 loc_00003D18:
     if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) { ctx->pc = 0x3D18; g_spu_trampoline_fn = spu_0001_at_0176C200_spu_func_00003D18; return; }

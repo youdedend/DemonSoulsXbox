@@ -454,6 +454,38 @@ class SpuOptTest(unittest.TestCase):
         self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
         self.assertIn("des_dispq_impossible(ctx, 0xC488u); return 1;", "\n".join(lines))
 
+    def test_external_brsl_is_kept_verbatim_with_any_link_register(self):
+        # the rare call in 3C90 (to 129F0, return 0x3CA0) is not a chain member and not the C438 call: copied as lifted
+        raw = ("ctx->gpr[0] = spu_link(0x3CA0); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; "
+               "spu_0001_at_0176C200_spu_func_000129F0(ctx); spu_drain_call(ctx, 0x3CA0); ctx->host_depth--; "
+               "spu_img_restore(ctx, _si); }")
+        lines = self._shape_lines()
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        body = "\n".join(lines).split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
+        self.assertIn(raw, body)
+        self.assertNotIn("des_dispq_impossible(ctx, 0x3CA0u)", body)
+        # the same call linking through another register is still a complete statement: kept as well
+        lines = self._shape_lines(("ctx->gpr[0] = spu_link(0x3CA0);", "ctx->gpr[5] = spu_link(0x3CA0);"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        body = "\n".join(lines).split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
+        self.assertIn(raw.replace("gpr[0]", "gpr[5]"), body)
+
+    def test_external_brsl_with_a_wrong_drain_is_refused_before_the_copy(self):
+        lines = self._shape_lines(("spu_drain_call(ctx, 0x3CA0)", "spu_drain_call(ctx, 0x3CA4)"))
+        before = list(lines)
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (0, "call_mismatch"))
+        self.assertEqual(lines, before)
+
+    def test_legacy_drain_inside_a_validated_external_call_is_kept(self):
+        lines = self._shape_lines(("spu_drain_call(ctx, 0x3CA0)", "SPU_DRAIN(ctx)"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (1, None))
+        body = "\n".join(lines).split("static int des_dispq_native(spu_context* ctx, int entry)\n{", 1)[1]
+        self.assertIn("SPU_DRAIN(ctx);", body)
+
+    def test_chain_member_with_a_non_r0_link_is_refused(self):
+        lines = self._shape_lines(("ctx->gpr[0] = spu_link(0x4734);", "ctx->gpr[5] = spu_link(0x4734);"))
+        self.assertEqual(spu_opt._pass_dispq_native(lines, "real", ""), (0, "unexpected_chain_call"))
+
     def test_unexpected_call_is_no_longer_a_code_and_the_split_codes_exist(self):
         self.assertNotIn("unexpected_call", spu_opt.DISPQ_SKIP_CODES)
         self.assertIn("unexpected_chain_call", spu_opt.DISPQ_SKIP_CODES)
@@ -471,8 +503,7 @@ class SpuOptTest(unittest.TestCase):
                                   "    ctx->pc = ctx->gpr[5]._u32[0]; g_spu_trampoline_fn = spu_indirect_branch; return;"),),
             "unexpected_chain_call": (("spu_link(0x4734);", "spu_link(0x4738);"),
                                       ("spu_drain_call(ctx, 0x4734)", "spu_drain_call(ctx, 0x4738)")),
-            "unexpected_ext_call": (("spu_link(0xC48C);", "spu_link(0xC490);"),
-                                    ("spu_drain_call(ctx, 0xC48C)", "spu_drain_call(ctx, 0xC490)")),
+            "unexpected_ext_call": (("ctx->gpr[0] = spu_link(0xC48C);", "ctx->gpr[5] = spu_link(0xC48C);"),),
             "missing_R_4734": (("    ctx->gpr[0] = spu_link(0x4734); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; "
                                 "spu_0001_at_0176C200_spu_func_0000C358(ctx); spu_drain_call(ctx, 0x4734); "
                                 "ctx->host_depth--; spu_img_restore(ctx, _si); }", "    /* gone */"),),
