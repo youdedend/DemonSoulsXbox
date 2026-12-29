@@ -376,6 +376,50 @@ static void boot_abort_signal(int) {
 /* Emergency path: no g_log_mutex, std::string, guest memory, stack scan, or
  * CRT stream flush (the fault may hold any of those locks). A 64 KiB stack
  * guarantee on the guest thread leaves room even after stack overflow. */
+/* Round 55 (Task 1B): helpers for the crash log. Stack buffers only: no heap, no locks, no CRT stream calls. */
+extern "C" int ppu_crash_diag_line(char* out, size_t cap);   /* ps3recomp/runtime/ppu/ppu_loader.cpp */
+
+static const char* crash_op_name(const EXCEPTION_RECORD* rec) {
+    if (rec->NumberParameters < 1) return "other";
+    switch (rec->ExceptionInformation[0]) {
+    case 0: return "read";
+    case 1: return "write";
+    case 8: return "exec";
+    default: return "other";
+    }
+}
+
+/* Up to 16 bytes at rip as "XX XX ...", only when VirtualQuery says the page is committed, readable and not guarded and
+ * at least 16 bytes remain in its region. Anything else, and a fault while reading, writes "unreadable". */
+static void crash_code_at_rip(uintptr_t rip, char* out, size_t cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    if (cap < 4) return;
+    out[0] = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (VirtualQuery(reinterpret_cast<void*>(rip), &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT ||
+        !(mbi.Protect & readable) || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+        rip < reinterpret_cast<uintptr_t>(mbi.BaseAddress)) {
+        strcpy_s(out, cap, "unreadable"); return;
+    }
+    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (rip >= region_end || region_end - rip < 16) { strcpy_s(out, cap, "unreadable"); return; }
+    __try {
+        const volatile uint8_t* p = reinterpret_cast<const volatile uint8_t*>(rip);
+        size_t o = 0;
+        for (int i = 0; i < 16 && o + 3 <= cap - 1; i++) {
+            const uint8_t b = p[i];
+            if (i) out[o++] = ' ';
+            out[o++] = hex[b >> 4];
+            out[o++] = hex[b & 15];
+        }
+        out[o] = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        strcpy_s(out, cap, "unreadable");
+    }
+}
+
 static volatile LONG g_crashLogging;
 static LONG boot_seh_filter(EXCEPTION_POINTERS* ep) {
     if (InterlockedCompareExchange(&g_crashLogging, 1, 0) != 0)
@@ -406,6 +450,49 @@ static LONG boot_seh_filter(EXCEPTION_POINTERS* ep) {
             DWORD written;
             WriteFile(g_log, line, (DWORD)std::min<int>(n, sizeof line - 1), &written, nullptr);
             FlushFileBuffers(g_log);
+        }
+        /* Round 55 (Task 1B): the registers and the function that faulted, then the code bytes at RIP and the guest
+         * context. Each is written and flushed on its own, so a fault in a later part keeps the earlier lines. */
+        if (g_log != INVALID_HANDLE_VALUE) {
+            DWORD64 imgBase = 0;
+            const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(ctx->Rip, &imgBase, nullptr);
+            const unsigned long fnBegin = rf ? (unsigned long)rf->BeginAddress : 0ul;
+            const unsigned long fnEnd = rf ? (unsigned long)rf->EndAddress : 0ul;
+            char regs[896];
+            const int rn = snprintf(regs, sizeof regs,
+                "[crash] op=%s tid=%lu fn_rva=[0x%lX,0x%lX) regs RAX=0x%llX RBX=0x%llX RCX=0x%llX RDX=0x%llX "
+                "RSI=0x%llX RDI=0x%llX RBP=0x%llX R8=0x%llX R9=0x%llX R10=0x%llX R11=0x%llX R12=0x%llX "
+                "R13=0x%llX R14=0x%llX R15=0x%llX\r\n",
+                crash_op_name(rec), (unsigned long)GetCurrentThreadId(), fnBegin, fnEnd,
+                (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rbx, (unsigned long long)ctx->Rcx,
+                (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rsi, (unsigned long long)ctx->Rdi,
+                (unsigned long long)ctx->Rbp, (unsigned long long)ctx->R8, (unsigned long long)ctx->R9,
+                (unsigned long long)ctx->R10, (unsigned long long)ctx->R11, (unsigned long long)ctx->R12,
+                (unsigned long long)ctx->R13, (unsigned long long)ctx->R14, (unsigned long long)ctx->R15);
+            if (rn > 0) {
+                DWORD written;
+                WriteFile(g_log, regs, (DWORD)std::min<int>(rn, sizeof regs - 1), &written, nullptr);
+                FlushFileBuffers(g_log);
+            }
+            char code[96] = "unreadable";
+            crash_code_at_rip(static_cast<uintptr_t>(ctx->Rip), code, sizeof code);
+            char guest[640];
+            guest[0] = 0;
+            __try {
+                ppu_crash_diag_line(guest, sizeof guest);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                /* a corrupt guest context must not stop the log */
+            }
+            guest[sizeof guest - 1] = 0;
+            if (!guest[0]) strcpy_s(guest, sizeof guest, "guest=unavailable");
+            code[sizeof code - 1] = 0;
+            char rip_line[800];
+            const int cn = snprintf(rip_line, sizeof rip_line, "[crash] code_at_rip=%s | %s\r\n", code, guest);
+            if (cn > 0) {
+                DWORD written;
+                WriteFile(g_log, rip_line, (DWORD)std::min<int>(cn, sizeof rip_line - 1), &written, nullptr);
+                FlushFileBuffers(g_log);
+            }
         }
         /* No stack dereference, even if rsp_in_bounds is true. */
     } __except (EXCEPTION_EXECUTE_HANDLER) {

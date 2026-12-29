@@ -69,4 +69,53 @@ static inline void vc_tag_mark_dynamic(VCTag* t)
     t->dynamic = 1;
 }
 
+/* Round 55 (Task 3): the hot record for one VCACHE entry. It carries exactly the fields a staggered hit reads, so a
+ * hit can be served without dereferencing the 528-byte VCEntry (17 MB table, far larger than the Series S L3).
+ * Parallel to VCEntry: one VCHitHot per entry, 32 bytes each, 1 MB for the 32768-entry table. The backend keeps it in
+ * sync at every mutation site (store, free, tombstone, full hit). last_frame is the LRU clock for the set; a fast hit
+ * updates it here only, so vc_hot_lru_way is the authority for eviction. */
+typedef struct {
+    uint32_t vb_off, ib_off, icount, kept;
+    uint32_t map_gen, last_frame;
+    uint8_t  n_attr, stable, has_bytes, pad;
+    uint32_t pad2;
+} VCHitHot;
+
+/* What a hit consumer reads from an entry (the arena offsets and the counts). Shared by the backend and the host test. */
+typedef struct VCHit { uint32_t vb_off, ib_off, icount, kept; } VCHit;
+
+/* Fails to compile unless the hot record is exactly 32 bytes. */
+typedef char vc_hot_size_is_32[(sizeof(VCHitHot) == 32u) ? 1 : -1];
+
+static inline void vc_hot_set(VCHitHot* h, uint32_t vb_off, uint32_t ib_off, uint32_t icount, uint32_t kept,
+                              uint32_t map_gen, uint32_t last_frame, uint8_t n_attr, uint8_t stable, uint8_t has_bytes)
+{
+    h->vb_off = vb_off; h->ib_off = ib_off; h->icount = icount; h->kept = kept;
+    h->map_gen = map_gen; h->last_frame = last_frame;
+    h->n_attr = n_attr; h->stable = stable; h->has_bytes = has_bytes; h->pad = 0;
+    h->pad2 = 0;
+}
+
+static inline void vc_hot_clear(VCHitHot* h)
+{
+    memset(h, 0, sizeof *h);
+}
+
+/* Way (0..VCTAG_WAYS-1) with the smallest last_frame; the first one wins a tie, as the old scan did. Reads only the hot
+ * records, so an eviction never touches the cold entries. */
+static inline uint32_t vc_hot_lru_way(const VCHitHot* set)
+{
+    uint32_t w = 0;
+    for (uint32_t i = 1; i < VCTAG_WAYS; i++)
+        if (set[i].last_frame < set[w].last_frame) w = i;
+    return w;
+}
+
+/* A staggered hit may be served from the hot record when the map generation and the attribute count still match the
+ * stored ones. stag is the stagger decision for this frame (rsx_vc_stagger_skip). */
+static inline int vc_hot_can_fast_hit(const VCHitHot* h, int stag, uint32_t map_gen, uint32_t nactive)
+{
+    return stag && h->map_gen == map_gen && (uint32_t)h->n_attr == nactive;
+}
+
 #endif /* RSX_VC_TAG_H */

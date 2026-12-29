@@ -71,5 +71,25 @@ for _h in ('SetUnhandledExceptionFilter(boot_seh_filter)',
            '_set_purecall_handler(boot_purecall_handler)',
            '_set_invalid_parameter_handler(boot_invalid_parameter_handler)'):
     assert _h in _w, f'wWinMain must install {_h} before anything can fault'
+# Round 55 (Task 1): the crash log must carry the op, the faulting thread, the
+# containing function, the register dump, the bytes at RIP and the guest context.
+# All of it is UWP-safe: no ReadProcessMemory, no SymFromAddr, no heap or CRT
+# stream calls in the filter body.
+_xs = shell
+_fbody = _xs[_xs.index("static LONG boot_seh_filter"):]
+_fbody = _fbody[:_fbody.index("/* Bootstrap GUI FILE")] if "/* Bootstrap GUI FILE" in _fbody else _fbody
+for _field in ("[crash] op=", "tid=", "fn_rva=", "regs RAX=", "[crash] code_at_rip=", "ppu_crash_diag_line"):
+    assert _field in _xs, f"crash log missing field {_field}"
+for _api in ("VirtualQuery", "RtlLookupFunctionEntry", "GetCurrentThreadId", "FlushFileBuffers"):
+    assert _api in _xs, f"crash log must use {_api}"
+for _bad in ("ReadProcessMemory", "SymFromAddr", "fflush(", "std::lock_guard", "malloc(", "std::string"):
+    assert _bad not in _fbody, f"boot_seh_filter must not use {_bad}"
+_loader_src = (root / 'ps3recomp/runtime/ppu/ppu_loader.cpp').read_text()
+assert 'extern "C" int ppu_crash_diag_line(char* out, size_t cap)' in _loader_src, \
+    "ppu_crash_diag_line must be exported extern C from ppu_loader.cpp"
+_diag_src = (root / 'ps3recomp/runtime/ppu/ppu_crash_diag.h').read_text()
+for _f in ("guest_tid=", "cia=", "lr=", "r3=", "r6=", "vm_base=", "caller="):
+    assert _f in _diag_src, f"guest context line missing {_f}"
+print("crash log carries op/tid/fn_rva/regs/code_at_rip and guest context, UWP-safe PASS")
 print('startup once-only rotation and pre-setup repeat-launch guard PASS')
 print('wWinMain installs the full crash-handler set before the first fault window PASS')

@@ -12068,6 +12068,9 @@ static VCEntry* s_vct;
 /* Round 52: one 32-byte tag per s_vct entry. Allocated, updated and cleared with s_vct: only the helpers in
  * rsx_vc_tag.h change it (vc_store, vc_free_entry, the tombstone in vc_lookup_impl). The probe reads tags. */
 static VCTag*  s_vct_tags;
+/* Round 55 (Task 3): one 32-byte hot record per s_vct entry (rsx_vc_tag.h). Allocated, updated and cleared with
+ * s_vct at every mutation site: vc_store, vc_free_entry, the dynamic tombstone, and the full hit in vc_lookup_impl. */
+static VCHitHot* s_vct_hot;
 typedef char vctag_ways_match[(VCTAG_WAYS == VC_WAYS) ? 1 : -1];
 static VPSlot*  s_vc_stage;         /* miss path converts here, then copies out */
 static u32*     s_vc_istage;        /* indexed miss: slot indices, copied to vp_ib after */
@@ -12138,8 +12141,8 @@ static u64 vc_span_hash(const VCEntry* e)
     return h;
 }
 
-/* DES_VCACHE_STAGGER=1 opts in (OFF by default on every platform, UWP
- * included). Staggering skipped the content hash on 7 of 8 frames for meshes
+/* DES_VCACHE_STAGGER=1 opts in on desktop (OFF by default there). Round 55: ON by default on
+ * PS3RECOMP_UWP; DES_VCACHE_STAGGER=0 turns it off. Staggering skipped the content hash on 7 of 8 frames for meshes
  * that had sat still for 4 frames; a mesh that moved after that stood still for
  * up to 7 frames -- visible as multi-frame stutter on characters and NPCs.
  * Non-indexed draws (kind 0) are never staggered, even when this is on. */
@@ -12148,7 +12151,13 @@ static int vc_stagger_on(void)
     static int on = -1;
     if (on < 0) {
         const char* e = getenv("DES_VCACHE_STAGGER");
+        /* Round 55 (Task 2): on by default on PS3RECOMP_UWP (Series S: vc_hash -62% at 3,104 draws, zero visual glitches,
+         * min active FPS 46.4). DES_VCACHE_STAGGER=0 turns it off. Desktop stays opt-in (DES_VCACHE_STAGGER=1). */
+#ifdef PS3RECOMP_UWP
+        on = (e && e[0] == '0') ? 0 : 1;
+#else
         on = (e && e[0] == '1') ? 1 : 0;
+#endif
     }
     return on;
 }
@@ -12164,6 +12173,18 @@ static u32 vc_stagger_mask(void)
         m = v > 0xFFFFul ? 0xFFFFll : (long long)v;
     }
     return (u32)m;
+}
+
+/* Round 55 (Task 3): DES_VC_HOT_SKIP (default 1). 0 forces every hit through the full VCEntry path (A/B). The hot
+ * records are kept in sync either way; only the fast hit is switched. Read once and cached. */
+static int vc_hot_skip_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("DES_VC_HOT_SKIP");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on;
 }
 
 /* Round 38 VC_SKIPHASH: fold any vertex-cache invalidate since the last lookup into the sync epoch. Polled,
@@ -12215,6 +12236,7 @@ static void vc_free_entry(VCEntry* e)
     if (e->used) s_dvc_bytes -= e->bytes;
     memset(e, 0, sizeof *e);
     if (s_vct_tags) vc_tag_clear(&s_vct_tags[e - s_vct]);
+    if (s_vct_hot) vc_hot_clear(&s_vct_hot[e - s_vct]);
 }
 
 /* First way of the VC_WAYS-entry set this key maps to. */
@@ -12344,6 +12366,7 @@ static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
             e->bytes = 0;
             e->dynamic = 1;
             vc_tag_mark_dynamic(tag);
+            vc_hot_clear(&s_vct_hot[idx]);
             s_dvc_dyn++;
             return NULL;
         }
@@ -12353,6 +12376,10 @@ static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
         }
         e->hits++;
         e->last_frame = s_vc_frame;
+        /* Round 55: the hot record mirrors the fields a fast hit reads; the full path refreshes them here. */
+        s_vct_hot[idx].map_gen = e->map_gen;
+        s_vct_hot[idx].stable = (uint8_t)e->stable;
+        s_vct_hot[idx].last_frame = s_vc_frame;
         if (e->bytes) vc_touch_slab(e->vb_off);   /* this frame reads the slab (Round 26) */
         return e;
     }
@@ -12431,6 +12458,47 @@ static int vc_arena_reserve(u32 nv, u32 ni, u32* vb_off, u32* ib_off)
 /* Store a freshly converted run. src and idx are heap memory. The table is
  * allocated on the first store. Way choice: the same key, else an empty way,
  * else the way with the oldest last_frame (counted as an eviction). */
+/* Round 55 (Task 3): what a hit consumer needs from an entry: the arena offsets and the counts. */
+static int vc_lookup_hit_impl(int kind, u64 st, u64 ix, u32 first, u32 count, VCHit* out)
+{
+    vc_sync_poll();
+    if (!s_vct_tags) return 0;
+    const u32 base = vc_slot(kind, st, ix, first, count);
+    const int w = vc_tag_probe(&s_vct_tags[base], (u32)kind, st, ix, first, count);
+    if (w < 0) return 0;
+    const u32 idx = base + (u32)w;
+    if (s_vct_tags[idx].dynamic) return 0;
+    /* The hot record is the L3-resident copy of what a staggered hit reads. Same stagger and generation decisions as
+     * vc_check, so a fast hit gives the answer the full path would. The cold entry is not touched. */
+    const VCHitHot* hot = &s_vct_hot[idx];
+    const int stag = vc_stagger_on() &&
+                     rsx_vc_stagger_skip((u32)kind, hot->stable, idx, s_vc_frame, vc_stagger_mask());
+    const u32 gen = s_vfc.map_ok ? s_vfc.map_gen : cellGcmMapGeneration();
+    if (vc_hot_skip_on() && vc_hot_can_fast_hit(hot, stag, gen, s_vfc.nactive)) {
+        s_vct_hot[idx].last_frame = s_vc_frame;
+        if (hot->has_bytes) vc_touch_slab(hot->vb_off);   /* this frame reads the slab (Round 26) */
+        out->vb_off = hot->vb_off; out->ib_off = hot->ib_off;
+        out->icount = hot->icount; out->kept = hot->kept;
+        return 1;
+    }
+    /* Exact path: the full check, with the hot record refreshed by vc_lookup_impl. */
+    const VCEntry* e = vc_lookup_impl(kind, st, ix, first, count);
+    if (!e) return 0;
+    out->vb_off = e->vb_off; out->ib_off = e->ib_off;
+    out->icount = e->icount; out->kept = e->kept;
+    return 1;
+}
+
+static int vc_lookup_hit(int kind, u64 st, u64 ix, u32 first, u32 count, VCHit* out)
+{
+    if (!perf_on()) return vc_lookup_hit_impl(kind, st, ix, first, count, out);
+    const u64 t0 = vt_tsc(), h0 = s_vt_hash_tsc;
+    const int r = vc_lookup_hit_impl(kind, st, ix, first, count, out);
+    const u64 w = vt_tsc() - t0, hh = s_vt_hash_tsc - h0;
+    s_vt_check_tsc += w > hh ? w - hh : 0;
+    return r;
+}
+
 static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
                      u32 vmin, u32 vmax, const VPSlot* src, u32 kept, u32 cuts,
                      const u32* idx, u32 icount)
@@ -12440,6 +12508,8 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
         if (!s_vct) { s_dvc_rej_mem++; return; }
         s_vct_tags = (VCTag*)calloc(VC_TABLE, sizeof(VCTag));
         if (!s_vct_tags) { free(s_vct); s_vct = NULL; s_dvc_rej_mem++; return; }
+        s_vct_hot = (VCHitHot*)calloc(VC_TABLE, sizeof(VCHitHot));
+        if (!s_vct_hot) { free(s_vct_tags); s_vct_tags = NULL; free(s_vct); s_vct = NULL; s_dvc_rej_mem++; return; }
     }
     if (kept == 0 || kept > VC_MAX_VERTS || vmax < vmin) return;
     if (vmax - vmin + 1u > VC_MAX_SPAN) { s_dvc_rej_span++; return; }
@@ -12480,9 +12550,8 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
         if (fw >= 0) e = &s_vct[base + (u32)fw];
     }
     if (!e) {
-        e = &s_vct[base];
-        for (u32 w = 1; w < VC_WAYS; w++)
-            if (s_vct[base + w].last_frame < e->last_frame) e = &s_vct[base + w];
+        /* Round 55: the LRU way comes from the hot records, so the cold entries are not touched. */
+        e = &s_vct[base + vc_hot_lru_way(&s_vct_hot[base])];
         s_dvc_evict++;
     }
     if (e->used) vc_free_entry(e);
@@ -12497,6 +12566,8 @@ static void vc_store(int kind, u64 st, u64 ix, u32 first, u32 count,
     tmp.vb_off = vb_off; tmp.ib_off = ib_off; tmp.icount = icount;
     *e = tmp;
     vc_tag_set(&s_vct_tags[e - s_vct], (u32)kind, st, ix, first, count);
+    vc_hot_set(&s_vct_hot[e - s_vct], tmp.vb_off, tmp.ib_off, tmp.icount, tmp.kept, tmp.map_gen, tmp.last_frame,
+               (uint8_t)tmp.n_attr, 0, tmp.bytes != 0);
     s_dvc_bytes += bytes;
     s_dvc_stored++;
 }
@@ -12508,11 +12579,11 @@ static int vc_fill_nonindexed(const rsx_state* state, u32 first, u32 count, VPSl
     if (vcache_enabled() && count > VC_MAX_VERTS) s_dvc_rej_big++;
     const int vc_ok = vc_eligible(count) && vc_stage_ready();
     if (vc_ok) {
-        VCEntry* e = vc_lookup(0, s_vf_state_id, 0, first, count);
-        if (e) {
-            s_arena_draw = 1; s_arena_vb = e->vb_off;
+        VCHit h;
+        if (vc_lookup_hit(0, s_vf_state_id, 0, first, count, &h)) {
+            s_arena_draw = 1; s_arena_vb = h.vb_off;
             s_dvc_hit++; s_dvc_zc++; s_dvc_k0++;
-            s_dvc_reused += e->kept;
+            s_dvc_reused += h.kept;
             return 1;
         }
     }
@@ -12871,14 +12942,14 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
                                     : rsx_vc_hash_sampled(ixp, ixn, seed);
         }
         if (perf_on()) s_vt_hash_tsc += vt_tsc() - _ixt0;
-        VCEntry* e = vc_lookup(2, s_vf_state_id, key, first, count);
-        if (e) {
+        VCHit h;
+        if (vc_lookup_hit(2, s_vf_state_id, key, first, count, &h)) {
             /* Arena hit: the draw reads the stored run in place (no copy). */
             s_ix_run_valid = 0;
-            s_ix_nverts = e->kept;
-            s_arena_draw = 1; s_arena_vb = e->vb_off; s_arena_ib = e->ib_off;
+            s_ix_nverts = h.kept;
+            s_arena_draw = 1; s_arena_vb = h.vb_off; s_arena_ib = h.ib_off;
             s_dvc_hit++; s_dvc_zc++; s_dvc_k2++;
-            s_dvc_reused += e->kept;
+            s_dvc_reused += h.kept;
             return count;
         }
     }
@@ -13236,15 +13307,15 @@ static int strip_ix_emit(const rsx_state* state, u32 ncorners,
         key = vc_hash_bytes((const u8*)s_rst_out, (u64)ncorners * sizeof(u32),
                             1469598103934665603ull);
         kfirst = 0; kcount = ncorners;
-        VCEntry* e = vc_lookup(3, s_vf_state_id, key, 0, ncorners);
-        if (e) {
+        VCHit h;
+        if (vc_lookup_hit(3, s_vf_state_id, key, 0, ncorners, &h)) {
             /* Zero-copy arena hit: the draw reads the stored run in place. No
              * write to vp_vb/vp_ib and no read from the arena. */
             s_ix_run_valid = 0;
-            s_ix_nverts = e->kept;
-            s_arena_draw = 1; s_arena_vb = e->vb_off; s_arena_ib = e->ib_off;
+            s_ix_nverts = h.kept;
+            s_arena_draw = 1; s_arena_vb = h.vb_off; s_arena_ib = h.ib_off;
             s_dvc_hit++; s_dvc_zc++; s_dvc_k3++;
-            s_dvc_reused += e->kept;
+            s_dvc_reused += h.kept;
             return 1;
         }
     }

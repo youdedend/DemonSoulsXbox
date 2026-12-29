@@ -925,6 +925,22 @@ extern "C" void spu_coh_notify_write_ppu(uint32_t addr);   /* fix 67 */
  * lock is cheap enough; shard by address later if it shows up in a profile.
  * -----------------------------------------------------------------------*/
 extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;   /* fwd (defined below) */
+
+/* Round 55 (Task 1A): one guest-context line for the SEH crash log (xbox/XboxShell.cpp boot_seh_filter). Crash-safe: no
+ * heap, no locks, no fflush/fprintf; it reads the thread-local context and formats into the caller's buffer. The
+ * caller wraps the call in __try, since a corrupt context can fault. Returns bytes written (0 on error). */
+#include "ppu_crash_diag.h"
+extern "C" int ppu_crash_diag_line(char* out, size_t cap)
+{
+    if (!out || cap == 0) return 0;
+    ppu_context* c = g_active_ctx;
+    char who[64] = "?";
+    if (c) ppu_guest_caller(who, sizeof who);
+    const uint32_t r[4] = { c ? (uint32_t)c->gpr[3] : 0u, c ? (uint32_t)c->gpr[4] : 0u,
+                            c ? (uint32_t)c->gpr[5] : 0u, c ? (uint32_t)c->gpr[6] : 0u };
+    return ppu_crash_diag_format(out, cap, c != nullptr, c ? c->thread_id : 0u, c ? c->cia : 0u,
+                                 c ? c->lr : 0u, r, (const void*)vm_base, who);
+}
 #define PPU_RESV_MAX 128
 #define PPU_RESV_INVALID 0x100000000ull   /* out of (uint32_t) ea range */
 static ppu_context* g_resv_ctxs[PPU_RESV_MAX];
