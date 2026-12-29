@@ -313,6 +313,87 @@ int main() {
             self.assertFalse((opt_out / 'spu_opt-private.log').exists())
             self.assertTrue(out2.getvalue().startswith('spu_opt: DES_SPU_OPT=0'))
 
+    def _stub_header_dir(self, tmp):
+        """A lifted-layout directory holding the CI stub ppu_recomp.h (its struct matches the lifter's)."""
+        stub = Path(__file__).resolve().parents[1] / 'ci_stub_recomp' / 'ppu_recomp.h'
+        d = Path(tmp) / 'lifted'
+        d.mkdir()
+        shutil.copy(stub, d / 'ppu_recomp.h')
+        return d
+
+    def test_ppu_resv_filter_injects_once_and_is_idempotent(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'DES_PPU_RESV_FILTER': '1'}):
+            d = self._stub_header_dir(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(p.ensure_ppu_resv_filter(d), 'injected')
+            self.assertEqual(out.getvalue().strip(), 'ppu_resv_filter: injected')
+            text = (d / 'ppu_recomp.h').read_text()
+            self.assertIn('PPU_RESV_ADDR_T reserve_addr;', text)
+            self.assertNotIn('uint64_t reserve_addr;', text)
+            # the block sits before the struct, and the struct's own definition is unchanged otherwise
+            self.assertLess(text.index('struct ppu_resv_addr {'), text.index('typedef struct ppu_context {'))
+            self.assertLess(text.index('#ifndef PPU_RESV_FILTER_WORDS'), text.index('typedef struct ppu_context {'))
+            self.assertIn('static_assert(sizeof(ppu_resv_addr) == sizeof(uint64_t), "ppu_resv_addr size");', text)
+            self.assertIn('#define PPU_RESV_FILTER_WORDS 1024', text)
+            # second run: no change, present
+            before = (d / 'ppu_recomp.h').read_bytes()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(p.ensure_ppu_resv_filter(d), 'present')
+            self.assertEqual(out.getvalue().strip(), 'ppu_resv_filter: present')
+            self.assertEqual((d / 'ppu_recomp.h').read_bytes(), before)
+
+    def test_ppu_resv_filter_opt_out_and_unknown_struct(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._stub_header_dir(tmp)
+            before = (d / 'ppu_recomp.h').read_bytes()
+            out = io.StringIO()
+            with patch.dict(os.environ, {'DES_PPU_RESV_FILTER': '0'}), contextlib.redirect_stdout(out):
+                self.assertEqual(p.ensure_ppu_resv_filter(d), 'skipped')
+            self.assertEqual(out.getvalue().strip(), 'ppu_resv_filter: skipped')
+            self.assertEqual((d / 'ppu_recomp.h').read_bytes(), before)
+            # no reserve_addr inside the struct: nothing is injected
+            (d / 'ppu_recomp.h').write_text('typedef struct ppu_context {\n    uint64_t lr;\n} ppu_context;\n')
+            with patch.dict(os.environ, {'DES_PPU_RESV_FILTER': '1'}), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(p.ensure_ppu_resv_filter(d), 'skipped')
+            self.assertNotIn('PPU_RESV_ADDR_T', (d / 'ppu_recomp.h').read_text())
+
+    def test_ppu_resv_filter_cpp_marks_the_filter(self):
+        import contextlib
+        import io
+        compiler = shutil.which('c++') or shutil.which('g++') or shutil.which('clang++')
+        if compiler is None:
+            self.skipTest('no host C++ compiler')
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._stub_header_dir(tmp)
+            with patch.dict(os.environ, {'DES_PPU_RESV_FILTER': '1'}), contextlib.redirect_stdout(io.StringIO()):
+                p.ensure_ppu_resv_filter(d)
+            src = Path(tmp) / 'check.cpp'
+            src.write_text(
+                '#include "ppu_recomp.h"\n'
+                '#include <cstdio>\n'
+                'uint64_t g_ppu_resv_filter[PPU_RESV_FILTER_WORDS];\n'
+                'static_assert(sizeof(PPU_RESV_ADDR_T) == 8, "size");\n'
+                'int main() {\n'
+                '    ppu_context c{};\n'
+                '    c.reserve_addr = 0x40080ull;\n'
+                '    int marked = ppu_resv_filter_test(0x40080u);\n'
+                '    c.reserve_addr = 0;\n'
+                '    int zero_clear = ppu_resv_filter_test(0u);\n'
+                '    return (sizeof(c.reserve_addr) == 8 && marked == 1 && zero_clear == 0) ? 0 : 1;\n'
+                '}\n')
+            exe = Path(tmp) / 'check'
+            r = subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                                '-I', str(d), str(src), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-800:])
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
 
 
 if __name__ == '__main__':

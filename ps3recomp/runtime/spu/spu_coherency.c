@@ -493,6 +493,39 @@ void ppu_resv_break_line_absent(uint32_t ea) { (void)ea; }
 __attribute__((weak)) void ppu_resv_break_line(uint32_t ea) { (void)ea; }
 #endif
 
+/* Round 54 (TASK 3B): 1 once ppu_loader.cpp has confirmed that the ppu_recomp.h in this build marks g_ppu_resv_filter
+ * (PPU_RESV_ADDR_T). Only then may a clear filter bit skip ppu_resv_break_line: the lifted lwarx/ldarx stores mark
+ * through the injected operator=. Defined here once; ppu_loader.cpp declares it extern "C". */
+int g_ppu_resv_filter_active = 0;
+
+/* Round 54 (TASK 1): 1 once a waiter may be parked on a lockline generation slot (spu_channels.c). Only then does a
+ * lockline write need to bump the slot. Defined here once; spu_channels.c declares it extern. */
+int g_spu_llar_wait_active = 0;
+
+/* Round 54 (TASK 3B): ppu_resv_break_line with the fix 88 filter read inline. Same hash as ppu_resv_filter_test
+ * (ppu_context.h): a clear bit means no PPU thread has reserved this line, which is exactly what the loader's own
+ * filter would conclude, so the cross-TU call is skipped. The bit is read with acquire, as the loader reads it. */
+/* SPU_COH_BREAK_PPU is the call the fast path makes. The default is ppu_resv_break_line; the host test redefines it to
+ * count calls (a second definition of the weak function in the same TU is not possible). Production is unchanged. */
+#ifndef SPU_COH_BREAK_PPU
+#define SPU_COH_BREAK_PPU(ea) ppu_resv_break_line(ea)
+#endif
+
+/* 1 when the fix 88 filter is armed and its bit for `ea` is clear: no PPU thread has reserved the line, so the
+ * loader's own filter would return at once. 0 when the call must be made (filter off, or bit set). */
+static inline __attribute__((always_inline)) int spu_coh_ppu_filter_clear(uint32_t ea)
+{
+    if (__atomic_load_n(&g_ppu_resv_filter_active, __ATOMIC_RELAXED) == 0) return 0;
+    const uint32_t h = (ea >> 7) & (1024u * 64u - 1u);
+    return !((__atomic_load_n(&g_ppu_resv_filter[h >> 6], __ATOMIC_ACQUIRE) >> (h & 63u)) & 1u);
+}
+
+static inline __attribute__((always_inline)) void spu_coh_break_ppu_fast(uint32_t ea)
+{
+    if (spu_coh_ppu_filter_clear(ea)) return;
+    SPU_COH_BREAK_PPU(ea);
+}
+
 /* ===========================================================================
  * GETLLAR without the lock-line lock
  *
@@ -561,7 +594,7 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
-    ppu_resv_break_line(ea);
+    spu_coh_break_ppu_fast(ea);
     spu_coh_writer_fence();
     spu_coh_wake_watches(line);
     spu_context* hs[SPU_COH_SLOTS];
@@ -603,7 +636,7 @@ int spu_coh_line_needs_notify(uint32_t line)
 
 /* fix 111: end the PPU reservations on `ea`'s line, as a commit's notify does (for spu_channels.c,
  * which then needs no declaration of the weak ppu_resv_break_line of its own). */
-void spu_coh_break_ppu_line(uint32_t ea) { ppu_resv_break_line(ea); }
+void spu_coh_break_ppu_line(uint32_t ea) { spu_coh_break_ppu_fast(ea); }
 static SPU_NOINLINE_COLD void spu_coh_stats_note(uint32_t line)
 {
     static uint32_t key[1024]; static uint64_t cnt[1024], calls, walked, held, t0;
@@ -637,20 +670,24 @@ static SPU_NOINLINE_COLD void spu_coh_stats_note(uint32_t line)
 /* from_ppu: a plain PPU store (spu_coh_notify_write_ppu). A parameter rather than a global set
  * around the call, so the notifier touches no shared flag (fix 77). */
 void spu_llar_gen_bump(uint32_t ea);   /* spu_channels.c: Round 33 WAIT relief generation slot */
+extern int g_spu_llar_wait_active;     /* defined above; set by spu_channels.c before any waiter parks */
 
 static inline __attribute__((always_inline)) void spu_coh_notify_write_impl(uint32_t ea, int from_ppu)
 {
     uint32_t line = ea & ~127u;
     if (s_coh_stats < 0) s_coh_stats = getenv("SPU_COH_STATS") ? 1 : 0;
     if (s_coh_stats) spu_coh_stats_note(line);
-    if (!from_ppu || s_coh_ppu_break) ppu_resv_break_line(ea);   /* fix 67: not for PPU plain stores */
+    if (!from_ppu || s_coh_ppu_break) spu_coh_break_ppu_fast(ea);   /* fix 67: not for PPU plain stores */
     spu_coh_writer_fence();
     spu_coh_wake_watches(line);
     spu_context* hs[SPU_COH_SLOTS];
     const int nh = spu_coh_holders(line, hs);   /* fix 67 */
     /* Round 33: every lockline write bumps its generation slot (after the store and the writer fence above), so a
      * GETLLAR parked on the line wakes at once. Before the holder early-out: a line nobody holds still wakes waiters. */
-    spu_llar_gen_bump(ea);
+    /* Round 54 (TASK 1): the bump is only needed while a waiter may be parked. The waiter sets the flag before its own
+     * re-check (spu_channels.c, spu_llar_gen_wait), with a seq_cst fence between the set and the re-check, and this
+     * load follows the writer fence above: either the writer sees the flag, or the waiter's re-check sees the write. */
+    if (__builtin_expect(__atomic_load_n(&g_spu_llar_wait_active, __ATOMIC_RELAXED) != 0, 0)) spu_llar_gen_bump(ea);
     if (nh == 0) { if (s_coh_stats) s_coh_skips++; return; }   /* fix 77: read only by the stats line */
     if (s_coh_stats) s_coh_walks++;
     spu_coh_entry* entry = s_coh_ctxs; int hi = 0;

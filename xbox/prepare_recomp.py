@@ -228,6 +228,76 @@ def run_lift_opt(lifted, repo, work):
     return validate_sources(dst)
 
 
+# fix 88 (Round 54, TASK 3A): the PPU reservation filter, injected into the lifted ppu_recomp.h. The block is the one
+# runtime/ppu/ppu_context.h defines (same guard, same hash), with the lifted struct's reserve_addr made a class whose
+# operator= marks the filter. The SPU side skips its cross-TU ppu_resv_break_line call only when ppu_loader.cpp has seen
+# PPU_RESV_ADDR_T (spu_coherency.c g_ppu_resv_filter_active), so the two parts are added together or not at all.
+PPU_RESV_FILTER_BLOCK = """/* fix 88 (Round 54): lines a PPU thread has reserved (lwarx / ldarx), one bit per line, hashed. Same block as
+ * runtime/ppu/ppu_context.h. Defined in runtime/spu/spu_coherency.c. */
+#ifndef PPU_RESV_FILTER_WORDS
+#define PPU_RESV_FILTER_WORDS 1024
+#ifdef __cplusplus
+extern "C" uint64_t g_ppu_resv_filter[PPU_RESV_FILTER_WORDS];
+#else
+extern uint64_t g_ppu_resv_filter[PPU_RESV_FILTER_WORDS];
+#endif
+static inline void ppu_resv_filter_mark(uint64_t ea)
+{
+    const uint32_t h = (uint32_t)(ea >> 7) & (PPU_RESV_FILTER_WORDS * 64 - 1);
+    uint64_t* w = &g_ppu_resv_filter[h >> 6];
+    const uint64_t m = 1ull << (h & 63);
+    if (!(__atomic_load_n(w, __ATOMIC_ACQUIRE) & m)) __atomic_fetch_or(w, m, __ATOMIC_SEQ_CST);
+}
+static inline int ppu_resv_filter_test(uint32_t ea)
+{
+    const uint32_t h = (ea >> 7) & (PPU_RESV_FILTER_WORDS * 64 - 1);
+    return (int)((__atomic_load_n(&g_ppu_resv_filter[h >> 6], __ATOMIC_ACQUIRE) >> (h & 63)) & 1);
+}
+#endif
+#ifdef __cplusplus
+struct ppu_resv_addr {
+    uint64_t v;
+    operator uint64_t() const { return v; }
+    ppu_resv_addr& operator=(uint64_t a) { if (a) ppu_resv_filter_mark(a); v = a; return *this; }
+};
+static_assert(sizeof(ppu_resv_addr) == sizeof(uint64_t), "ppu_resv_addr size");
+#define PPU_RESV_ADDR_T ppu_resv_addr
+#else
+#define PPU_RESV_ADDR_T uint64_t
+#endif
+
+"""
+
+
+def ensure_ppu_resv_filter(ppu_dir):
+    """Idempotent: add the Fix 88 filter to the lifted ppu_recomp.h. DES_PPU_RESV_FILTER=0 opts out.
+
+    Prints one privacy-safe line: ppu_resv_filter: present | injected | skipped. Returns the same word.
+    'present': the header already has PPU_RESV_ADDR_T. 'skipped': opt-out, or the header has no
+    `uint64_t reserve_addr;` inside `typedef struct ppu_context`, so nothing is changed.
+    """
+    if os.environ.get('DES_PPU_RESV_FILTER', '1') == '0':
+        result = 'skipped'
+    else:
+        header = Path(ppu_dir) / 'ppu_recomp.h'
+        text = header.read_bytes().decode('utf-8', errors='surrogateescape') if header.is_file() else ''
+        if 'PPU_RESV_ADDR_T' in text:
+            result = 'present'
+        else:
+            start = re.search(r'typedef\s+struct\s+ppu_context\s*\{', text)
+            end = text.find('} ppu_context;', start.end()) if start else -1
+            body = text[start.start():end] if start and end >= 0 else ''
+            if body and re.search(r'\buint64_t\s+reserve_addr\s*;', body):
+                body = re.sub(r'\buint64_t\s+reserve_addr\s*;', 'PPU_RESV_ADDR_T reserve_addr;', body, count=1)
+                text = text[:start.start()] + PPU_RESV_FILTER_BLOCK + body + text[end:]
+                header.write_bytes(text.encode('utf-8', errors='surrogateescape'))
+                result = 'injected'
+            else:
+                result = 'skipped'
+    print('ppu_resv_filter: ' + result)
+    return result
+
+
 def run_spu_opt(spu, repo, work):
     """Run the post-lift SPU passes (tools/spu_opt.py) on the lifted SPU tree, into a copy. DES_SPU_OPT=0 opts out.
 
@@ -343,6 +413,7 @@ def main():
             if spu is not None:
                 spu = run_spu_opt(spu, repo, work)
             selected = run_lift_opt(selected, repo, work)
+            ensure_ppu_resv_filter(selected)
         finally:
             payload.unlink(missing_ok=True)
     kind = ('full-static-ppu-spu' if spu else 'full-static-ppu') if private else 'hardware-dry-run'

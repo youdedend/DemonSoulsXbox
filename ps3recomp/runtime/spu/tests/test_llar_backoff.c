@@ -152,6 +152,73 @@ int main(void)
     CHECK(spu_llar_gen_wait_needed(1, 5u, 5u) == 0);  /* the line changed: no wait */
     CHECK(spu_llar_gen_wait_needed(1, 5u, 6u) == 0);
 
+    /* Round 54 (TASK 2A): the yield fast path (spu_llar_yield_need_cmp / spu_llar_yield_count_nocmp) against the full
+     * step. Reads below the compare point take the fast update; the rest take the full step, as spu_channels.c does. */
+    {
+        /* (a) Unchanged line, with ea switches: state equal after every read, actions equal, silent below the point. */
+        spu_llar_bo_state full = SPU_LLAR_BO_STATE_INIT, fast = SPU_LLAR_BO_STATE_INIT;
+        int act_bad = 0, state_bad = 0, sil_bad = 0, reached = 0;
+        for (unsigned i = 0; i < 5000 + 5000 + 300; i++) {
+            const uint32_t ea = i < 5000 ? EA_A : (i < 10000 ? EA_B : EA_A);
+            const int fa = spu_llar_yield_step_w(&full, ea, 0, 1);
+            if (fa == SPU_LLAR_YI_SWITCH && full.unchanged >= SPU_LLAR_YI_START) reached++;
+            if (spu_llar_yield_need_cmp(&fast, ea)) {
+                if (spu_llar_yield_step_w(&fast, ea, 0, 1) != fa) act_bad++;
+            } else {
+                spu_llar_yield_count_nocmp(&fast, ea);
+                if (fa != SPU_LLAR_YI_NONE) sil_bad++;   /* the full step may only act from the compare point on */
+            }
+            if (full.last_ea != fast.last_ea || full.unchanged != fast.unchanged) state_bad++;
+        }
+        CHECK(state_bad == 0);
+        CHECK(act_bad == 0);
+        CHECK(sil_bad == 0);
+        CHECK(reached >= 2);                         /* the run really passed 4096 (and 5120) on both lines */
+
+        /* (b) Random line changes, but only where the fast path compares (the compare point and after): exact everywhere. */
+        uint32_t rng = 0x2545F491u;
+        spu_llar_bo_state f2 = SPU_LLAR_BO_STATE_INIT, g2 = SPU_LLAR_BO_STATE_INIT;
+        int exact_bad = 0;
+        for (unsigned i = 0; i < 40000; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t ea = ((rng >> 8) % 97u) < 3u ? EA_B : EA_A;   /* a rare ea change */
+            const int need = spu_llar_yield_need_cmp(&f2, ea);
+            const int changed = need && ((rng >> 16) % 5u) == 0u;      /* changes seen only where compared */
+            const int fa = spu_llar_yield_step_w(&g2, ea, changed, 1);
+            if (need) { if (spu_llar_yield_step_w(&f2, ea, changed, 1) != fa) exact_bad++; }
+            else spu_llar_yield_count_nocmp(&f2, ea);
+            if (g2.last_ea != f2.last_ea || g2.unchanged != f2.unchanged) exact_bad++;
+        }
+        CHECK(exact_bad == 0);
+
+        /* (c) Random changes anywhere: the fast count may lead the full count, never trail it, and only by at most
+         * SPU_LLAR_YI_CMP_AT reads; the ea stays in step. */
+        rng = 0x9E3779B9u;
+        spu_llar_bo_state f3 = SPU_LLAR_BO_STATE_INIT, g3 = SPU_LLAR_BO_STATE_INIT;
+        int lead_bad = 0, ea_bad = 0;
+        uint32_t max_lead = 0;
+        for (unsigned i = 0; i < 40000; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t ea = ((rng >> 8) % 97u) < 3u ? EA_B : EA_A;
+            const int changed = ((rng >> 16) % 5u) == 0u;
+            const int need = spu_llar_yield_need_cmp(&f3, ea);
+            spu_llar_yield_step_w(&g3, ea, changed, 1);
+            if (need) spu_llar_yield_step_w(&f3, ea, changed, 1);
+            else spu_llar_yield_count_nocmp(&f3, ea);
+            if (f3.last_ea != g3.last_ea) ea_bad++;
+            if (f3.last_ea == g3.last_ea) {
+                if (f3.unchanged < g3.unchanged) lead_bad++;
+                const uint32_t lead = f3.unchanged - g3.unchanged;
+                if (lead > max_lead) max_lead = lead;
+                if (lead > SPU_LLAR_YI_CMP_AT) lead_bad++;
+            }
+        }
+        CHECK(ea_bad == 0);
+        CHECK(lead_bad == 0);
+        CHECK(max_lead <= SPU_LLAR_YI_CMP_AT);
+        printf("test_llar_backoff: fast path lead bound: max %u reads (limit %u)\n", (unsigned)max_lead, (unsigned)SPU_LLAR_YI_CMP_AT);
+    }
+
     printf("test_llar_backoff: %d checks, %d failures\n", checks, fails);
     printf(fails ? "FAILED\n" : "ok all llar backoff checks\n");
     return fails ? 1 : 0;

@@ -1056,6 +1056,10 @@ void spu_llar_gen_bump(uint32_t ea)
  * Why off: PPU raw vm_write stores do not call spu_coh_notify_write(), so no generation bump follows them. A GETLLAR
  * parked on the slot then sleeps the full 1 ms WaitOnAddress timer quantum on every PPU->SPU wakeup. On Xbox Series S
  * that froze stage start: 26-29 s flip gaps (0.08 FPS), spu-job[6] at 0.0-0.3%, HighGraphics spinning. */
+/* Round 54 (TASK 1): defined in spu_coherency.c. Nonzero once a waiter may park on a generation slot, so the
+ * lockline write path (spu_coh_notify_write_impl) only bumps when someone can be waiting. */
+extern int g_spu_llar_wait_active;
+
 static inline int spu_llar_wait_on(void)
 {
     static int on = -1;
@@ -1063,6 +1067,8 @@ static inline int spu_llar_wait_on(void)
     if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("DES_SPU_LLAR_WAIT");
         v = (e && *e == '1') ? 1 : 0;
+        /* Arm the bump before any waiter can park. spu_llar_gen_wait arms it again for direct callers. */
+        if (v) __atomic_store_n(&g_spu_llar_wait_active, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&on, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -1073,6 +1079,11 @@ static inline int spu_llar_wait_on(void)
 static __attribute__((noinline)) void spu_llar_gen_wait(spu_context* ctx, uint32_t ea, const uint8_t* mem)
 {
     const uint32_t slot = spu_llar_gen_slot(ea);
+    /* Round 54 (TASK 1): arm the lockline bump before the re-check below. The fence orders the flag store before the
+     * memcmp, and the writer's fence (spu_coh_notify_write_impl) orders its data store before its flag load. Either
+     * the writer sees the flag and bumps, or this re-check sees its write, so no wake-up is lost. */
+    __atomic_store_n(&g_spu_llar_wait_active, 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     __atomic_add_fetch(&s_llar_waiters[slot], 1u, __ATOMIC_SEQ_CST);
     const uint32_t g = __atomic_load_n(&s_llar_gen[slot], __ATOMIC_SEQ_CST);
     const int changed = memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) != 0;
@@ -1206,14 +1217,17 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
          * It is taken from the same register copy that fills ls and resv_line, before the snapshot is overwritten. */
         /* bo_on is read once here. Off (the default) takes the plain copy, with no compare. */
         const int bo_on = spu_spin_backoff_on();
-        /* The yield-only relief (default on) also needs line_changed, so the compare runs when either is on. */
-        const int cmp_on = bo_on | spu_llar_yield_on();
+        /* Round 54 (TASK 2A): the yield-only relief (default on, and only when the opt-in backoff is off) needs
+         * line_changed only from its compare point on: the same ea with SPU_LLAR_YI_CMP_AT unchanged reads already
+         * counted (spu_llar_backoff.h). Every earlier read takes the plain copy with no compare and no old-line load. */
+        const int yi_on = !bo_on && spu_llar_yield_on();
+        const int need_cmp = bo_on || (yi_on && spu_llar_yield_need_cmp(&t_llar_yi, ea));
         int line_changed = 0;
         {   typedef uint8_t spu_llar16 __attribute__((vector_size(16), aligned(1), may_alias));
             const volatile spu_llar16* const src = (const volatile spu_llar16*)mem;
             spu_llar16* const dl = (spu_llar16*)ls;
             spu_llar16* const ds = (spu_llar16*)ctx->resv_line;
-            if (__builtin_expect(cmp_on, 0)) {
+            if (__builtin_expect(need_cmp, 0)) {
                 for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) {
                     const spu_llar16 v = src[i];
                     uint64_t old[2], nw[2];
@@ -1254,14 +1268,21 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
           else if (++t_spin.n == 4000000) spu_spin_report(ctx, ea); }
         if (!llar_fast) spu_lockline_unlock();
         /* Progressive backoff for a spin on an unchanged line (spu_llar_backoff.h). It runs only here, after the
-         * unlock, so the thread never yields or pauses while it holds spu_lockline_lock(). */
-        { const int act = spu_llar_backoff_step(&t_llar_bo, ea, line_changed, bo_on);
-          if (__builtin_expect(act != SPU_LLAR_BO_NONE, 0)) spu_llar_bo_wait(act); }
-        /* Yield-only relief (DES_SPU_LLAR_YIELD): only when the opt-in backoff is off, so the two never both act. */
-        if (!bo_on && spu_llar_yield_on()) {
-            const int yi = spu_llar_yield_step_w(&t_llar_yi, ea, line_changed, spu_llar_wait_on());
-            if (__builtin_expect(yi == SPU_LLAR_YI_WAIT, 0)) spu_llar_gen_wait(ctx, ea, mem);
-            else if (__builtin_expect(yi != SPU_LLAR_YI_NONE, 0)) spu_llar_yi_wait(yi);
+         * unlock, so the thread never yields or pauses while it holds spu_lockline_lock(). Only when the opt-in is on. */
+        if (__builtin_expect(bo_on, 0)) {
+            const int act = spu_llar_backoff_step(&t_llar_bo, ea, line_changed, 1);
+            if (__builtin_expect(act != SPU_LLAR_BO_NONE, 0)) spu_llar_bo_wait(act);
+        } else if (yi_on) {
+            /* Yield-only relief (DES_SPU_LLAR_YIELD): the opt-in backoff is off, so the two never both act.
+             * Round 54 (TASK 2A): a read below the compare point only counts (no sleep and no yield can come from it,
+             * since the relief starts at SPU_LLAR_YI_START). The full step runs from the compare point on, as before. */
+            if (__builtin_expect(need_cmp, 0)) {
+                const int yi = spu_llar_yield_step_w(&t_llar_yi, ea, line_changed, spu_llar_wait_on());
+                if (__builtin_expect(yi == SPU_LLAR_YI_WAIT, 0)) spu_llar_gen_wait(ctx, ea, mem);
+                else if (__builtin_expect(yi != SPU_LLAR_YI_NONE, 0)) spu_llar_yi_wait(yi);
+            } else {
+                spu_llar_yield_count_nocmp(&t_llar_yi, ea);
+            }
         }
         /* SPU_LLARWATCH (fix 77: out of line). */
         if (spu_wrch_diag_on()) spu_atomic_diag_llarwatch(ctx, ea, lsa, ls, mem);

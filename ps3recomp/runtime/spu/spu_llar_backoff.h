@@ -113,6 +113,32 @@ static inline int spu_llar_yield_step(spu_llar_bo_state* s, uint32_t ea, int lin
     return spu_llar_yield_step_w(s, ea, line_changed, 0);
 }
 
+/* ---- Yield-only fast path (Round 54, TASK 2A) -----------------------------------------------------------------
+ *
+ * The yield relief can only act from SPU_LLAR_YI_START reads on, so the first reads of a run need no line compare.
+ * spu_channels.c takes the compare only when spu_llar_yield_need_cmp() is true: the same ea with at least
+ * SPU_LLAR_YI_CMP_AT unchanged reads already counted. Every other read takes spu_llar_yield_count_nocmp(), which
+ * updates the state exactly as the full step does for an unchanged line, without the compare.
+ *
+ * The one difference: a changed line inside an uncompared window is not seen, so the count keeps running. Within one
+ * ea-run the count can therefore lead the full machine by at most SPU_LLAR_YI_CMP_AT reads, and the first compared
+ * read ends that lead when the line really changed. The relief still never sleeps, so this only lets the yield start
+ * earlier. Changes that happen while the compare runs are seen exactly as before. */
+#define SPU_LLAR_YI_CMP_AT 64u
+
+static inline int spu_llar_yield_need_cmp(const spu_llar_bo_state* s, uint32_t ea)
+{
+    return s->last_ea == ea && s->unchanged >= SPU_LLAR_YI_CMP_AT;
+}
+
+/* One read of the fast path: no compare, line taken as unchanged. The same state update as the full step with
+ * line_changed == 0 (which is the only case that reaches here). A new ea starts a new run at 0, as the full step does. */
+static inline void spu_llar_yield_count_nocmp(spu_llar_bo_state* s, uint32_t ea)
+{
+    if (s->last_ea != ea) { s->last_ea = ea; s->unchanged = 0u; return; }
+    if (s->unchanged < UINT32_MAX) s->unchanged++;
+}
+
 /* Generation slot of a guest line. */
 static inline uint32_t spu_llar_gen_slot(uint32_t ea)
 {

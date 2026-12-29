@@ -4223,6 +4223,11 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
 
 extern "C" ppu_context* volatile g_ppu_main_ctx = nullptr;
 
+/* Round 54 (TASK 3B): defined in spu_coherency.c. The SPU side may skip the cross-TU ppu_resv_break_line only when the
+ * filter bits are known to be maintained, which is the case exactly when this build's ppu_recomp.h defines
+ * PPU_RESV_ADDR_T (the injected operator= marks the filter). */
+extern "C" int g_ppu_resv_filter_active;
+
 extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
 {
     /* HLE logs mix printf (stdout) with probe fprintf (stderr); with a
@@ -4235,6 +4240,13 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      * killed run loses at most one interval (runtime/platform/ps3_stdio.h).
      * PS3_STDIO_UNBUFFERED=1 restores the old unbuffered stdout. */
     ps3_stdio_init();
+
+#ifdef PPU_RESV_ADDR_T   /* Round 54 (TASK 3B): arm the SPU-side filter before any SPU thread can write a line */
+    __atomic_store_n(&g_ppu_resv_filter_active, 1, __ATOMIC_RELEASE);
+    fprintf(stderr, "[PPU-BOOT] resv_filter=%d\n", __atomic_load_n(&g_ppu_resv_filter_active, __ATOMIC_RELAXED));
+#else
+    fprintf(stderr, "[PPU-BOOT] resv_filter=0\n");
+#endif
 
     g_ppu_thread_entry_trampoline = ppu_thread_entry_trampoline;
     uint32_t code = 0, toc = 0;

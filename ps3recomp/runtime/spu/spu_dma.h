@@ -581,7 +581,9 @@ static inline void mfc_put_coherent(spu_context* spu, uint64_t ea, uint8_t* ea_p
             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
             /* Round 37: one range test over the span (was a per-line loop). The bitmap is only ever set, so 0 means no
              * line of the span is reserved right now and the copy below needs no lock. */
-            const int span_reserved = spu_coh_range_reserved(a0, a1);
+            /* Round 54 (TASK 2B): a one-line put tests its line in place (spu_coh_bitmap.h); the range call, which is in
+             * another TU, only runs for a multi-line span. Same bit either way. */
+            const int span_reserved = (a0 == a1) ? spu_coh_line_reserved_now(a0) : spu_coh_range_reserved(a0, a1);
             /* Lines the unlocked pass left for the locked one: a 16 KiB
              * transfer spans at most 129 lines. */
             uint64_t locked_lines[3] = {0, 0, 0};
@@ -625,13 +627,22 @@ static inline void mfc_put_coherent(spu_context* spu, uint64_t ea, uint8_t* ea_p
                 spu_lockline_unlock();
             } else {
                 memcpy(ea_ptr, ls_ptr, size);
-                for (uint32_t a = a0; ; a += 128u) {
-                    if (spu_coh_line_reserved_now(a)) {
+                if (a0 == a1) {
+                    /* Round 54 (TASK 2B): one line, no loop. */
+                    if (__builtin_expect(spu_coh_line_reserved_now(a0), 0)) {
                         spu_lockline_lock();
-                        spu_coh_notify_write_except(a, spu);
+                        spu_coh_notify_write_except(a0, spu);
                         spu_lockline_unlock();
                     }
-                    if (a == a1) break;
+                } else {
+                    for (uint32_t a = a0; ; a += 128u) {
+                        if (spu_coh_line_reserved_now(a)) {
+                            spu_lockline_lock();
+                            spu_coh_notify_write_except(a, spu);
+                            spu_lockline_unlock();
+                        }
+                        if (a == a1) break;
+                    }
                 }
             }
         }

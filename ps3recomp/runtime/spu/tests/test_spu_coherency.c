@@ -24,8 +24,20 @@
 
 /* The unit under test, compiled straight in: it is one small file whose only
  * dependency on the rest of the runtime is spu_ch_wake, stubbed below. */
+/* Round 54: count the PPU break calls the fix 88 fast path makes (seam in spu_coherency.c, SPU_COH_BREAK_PPU). */
+#include <stdint.h>
+#include <string.h>
+static int g_break_calls;
+static uint32_t g_break_last;
+static void test_count_break(uint32_t ea) { g_break_calls++; g_break_last = ea; }
+#define SPU_COH_BREAK_PPU(ea) test_count_break(ea)
+
 #include "../spu_coherency.c"
 #include "../../../tests/spu_ls_watch_fixture.h"
+
+/* Round 54: spu_channels.c's generation bump (WAIT relief). Counted here; the real one is one atomic add and a wake. */
+static int g_gen_bumps;
+void spu_llar_gen_bump(uint32_t ea) { (void)ea; g_gen_bumps++; }
 
 /* The real PPU store and store-conditional path the hook lives in. */
 #include "../../ppu/ppu_memory.h"
@@ -421,6 +433,96 @@ static void test_many_contexts(void)
 }
 
 /* ===========================================================================
+ * Round 54 (TASK 1, TASK 3B): the lockline generation bump is gated on g_spu_llar_wait_active, and the PPU break
+ * is gated on the fix 88 filter (g_ppu_resv_filter_active + the line's bit). Wake-ups must not depend on either gate.
+ * ===========================================================================*/
+static void filter_set_bit(uint32_t ea)
+{
+    const uint32_t h = (ea >> 7) & (1024u * 64u - 1u);
+    g_ppu_resv_filter[h >> 6] |= 1ull << (h & 63u);
+}
+
+static void test_llar_bump_gate(void)
+{
+    spu_reset(&g_spu_a, 0);
+    spu_coh_unregister(&g_spu_a);   /* a clean listing for this test */
+    g_gen_bumps = 0;
+
+    TEST("TASK 1: with g_spu_llar_wait_active == 0, a lockline write skips spu_llar_gen_bump (both writers)");
+    g_spu_llar_wait_active = 0;
+    spu_coh_notify_write(LINE_A);
+    spu_coh_notify_write_ppu(LINE_B);
+    CHECK_EQ_U32(g_gen_bumps, 0);
+
+    TEST("TASK 1: with g_spu_llar_wait_active == 1, every lockline write bumps its generation slot once");
+    g_spu_llar_wait_active = 1;
+    spu_coh_notify_write(LINE_A);
+    spu_coh_notify_write_ppu(LINE_B);
+    CHECK_EQ_U32(g_gen_bumps, 2);
+    g_spu_llar_wait_active = 0;
+
+    TEST("TASK 1: the flag decides the bump only, not the wake-up: the reserving SPU gets LR either way");
+    unsigned long raised = 0;
+    for (int on = 0; on <= 1; on++) {
+        spu_reset(&g_spu_a, 0);
+        g_wakes = 0;
+        g_spu_llar_wait_active = on;
+        spu_getllar(&g_spu_a, LINE_A);
+        raised = g_spu_lr_raise;
+        vm_write32(LINE_A + 16, 0x11223344u + (uint32_t)on);
+        CHECK_EQ_U32(g_spu_a.event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+        CHECK(g_spu_a.resv_valid == 0);
+        CHECK(g_wakes == 1);
+        CHECK(g_spu_lr_raise == raised + 1);
+    }
+    g_spu_llar_wait_active = 0;
+    spu_coh_unregister(&g_spu_a);
+}
+
+static void test_ppu_break_filter(void)
+{
+    spu_coh_unregister(&g_spu_a);
+    memset(g_ppu_resv_filter, 0, sizeof g_ppu_resv_filter);
+
+    TEST("TASK 3B: filter inactive (0) always calls the PPU break, bits or not");
+    g_ppu_resv_filter_active = 0;
+    g_break_calls = 0;
+    spu_coh_notify_write(LINE_C);
+    CHECK_EQ_U32(g_break_calls, 1);
+    CHECK_EQ_U32(g_break_last, LINE_C);
+    spu_coh_break_ppu_line(LINE_C);
+    CHECK_EQ_U32(g_break_calls, 2);
+
+    TEST("TASK 3B: filter active (1), bit 0 skips the PPU break in notify and in the line helper");
+    g_ppu_resv_filter_active = 1;
+    g_break_calls = 0;
+    spu_coh_notify_write(LINE_C);
+    spu_coh_break_ppu_line(LINE_C);
+    spu_coh_notify_write_except(LINE_C, NULL);
+    CHECK_EQ_U32(g_break_calls, 0);
+
+    TEST("TASK 3B: filter active (1), bit 1 calls the PPU break");
+    filter_set_bit(LINE_A);
+    spu_coh_notify_write(LINE_A);
+    CHECK_EQ_U32(g_break_calls, 1);
+    CHECK_EQ_U32(g_break_last, LINE_A);
+
+    TEST("TASK 3B: a PPU plain store (from_ppu) keeps the Round 40 rule: no break unless SPU_COH_PPU_BREAK");
+    g_break_calls = 0;
+    spu_coh_notify_write_ppu(LINE_A);
+    CHECK_EQ_U32(g_break_calls, 0);
+
+    TEST("TASK 3B: the filter gate still lets a reserved line's break through (fast path == loader filter)");
+    CHECK(spu_coh_ppu_filter_clear(LINE_A) == 0);
+    CHECK(spu_coh_ppu_filter_clear(LINE_C) == 1);
+    g_ppu_resv_filter_active = 0;
+    CHECK(spu_coh_ppu_filter_clear(LINE_C) == 0);
+
+    g_ppu_resv_filter_active = 0;
+    memset(g_ppu_resv_filter, 0, sizeof g_ppu_resv_filter);
+}
+
+/* ===========================================================================
  * main: run all and report
  * ===========================================================================*/
 int main(void)
@@ -434,6 +536,8 @@ int main(void)
     spu_coh_unregister(&g_spu_a);
     spu_coh_unregister(&g_spu_b);
     test_many_contexts();
+    test_llar_bump_gate();
+    test_ppu_break_filter();
 
     printf("\nSPU lock-line coherence tests: %d passed, %d failed\n",
            g_pass, g_fail);

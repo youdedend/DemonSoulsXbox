@@ -180,21 +180,37 @@ static uint64_t usleep_spin_max(void)
 }
 
 /* Round 52 (Task 3): DES_USLEEP_YIELD_US, the shortest sub-millisecond usleep that yields inside its spin. Waits
- * shorter than this (Havok's usleep(1) included) keep the Round 43 path exactly. Default 20 under PS3RECOMP_UWP,
- * 0 (off) elsewhere; DES_USLEEP_YIELD_US=0 turns it off. Set values below 20 are raised to 20, so usec < 20 is
- * never changed. */
+ * shorter than this (Havok's usleep(1) included) keep the Round 43 path exactly. Round 54: off by default on every
+ * platform, UWP included (Round 52's default 20 made HighGraphics usleep slightly slower on Series S, 7.37 -> 7.74
+ * ms/frame). Set DES_USLEEP_YIELD_US to opt in; values below 20 are raised to 20, so usec < 20 is never changed. */
 static uint64_t usleep_yield_us(void)
 {
     static long v = -1;
     if (v < 0) {
         const char* e = getenv("DES_USLEEP_YIELD_US");
+        v = e ? atol(e) : 0;
+        if (v < 0) v = 0;
+        if (v > 0 && v < 20) v = 20;
+    }
+    return (uint64_t)v;
+}
+
+/* Round 54 (TASK 4): DES_USLEEP_POLL_CAP_US, the spin length for a sub-millisecond wait of 15..60 us (the range of
+ * HighGraphics' usleep(30) poll). Default 6 under PS3RECOMP_UWP, 0 (off) elsewhere. 0 disables it. A cap below the
+ * wait's own length is what makes it apply: waits of usec < 15 or usec > 60, and any wait not longer than the cap,
+ * keep the Round 43 path exactly. Note the deadline itself: a wait in the range returns after the cap, not after
+ * its full length, so this is a deliberate shortening of 15..60 us waits (see the report for Round 54). */
+static uint64_t usleep_poll_cap_us(void)
+{
+    static long v = -1;
+    if (v < 0) {
+        const char* e = getenv("DES_USLEEP_POLL_CAP_US");
 #ifdef PS3RECOMP_UWP
-        v = e ? atol(e) : 20;
+        v = e ? atol(e) : 6;
 #else
         v = e ? atol(e) : 0;
 #endif
         if (v < 0) v = 0;
-        if (v > 0 && v < 20) v = 20;
     }
     return (uint64_t)v;
 }
@@ -305,7 +321,11 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
             pt_used++;
         }
         if (i < PT_MAX) { pt_n[i]++; pt_us[i] += usec; }
-        { extern unsigned long long ps3_qpc_us(void);
+        /* Round 54 (TASK 4): the window clock is read every 256th call, not on each poll (a QPC read per HighGraphics
+         * poll cost more than the histogram it feeds). The window is still checked against the same clock. */
+        { static uint32_t pt_ticks;
+          extern unsigned long long ps3_qpc_us(void);
+          if ((++pt_ticks & 255u) == 0u || !pt_win) {
           unsigned long long now = ps3_qpc_us();
           if (!pt_win) pt_win = now;
           else if (now - pt_win >= (unsigned long long)s_pt * 1000000ull) {
@@ -323,7 +343,7 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
             fflush(stderr);
             for (int j = 0; j < pt_used; j++) { pt_n[j] = 0; pt_us[j] = 0; }
             pt_win = now;
-          } } } }
+          } } } } }
 
     /* PS3_WAIT_OBJ=<lr-hex>: when a usleep spin is reached from this return
      * address, dump the registers and the object they point at. A poll loop
@@ -414,9 +434,29 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
          * wait that runs past 15 us calls SwitchToThread() every 32 iterations. */
         static _Thread_local int64_t tls_last_end;
         static _Thread_local uint32_t tls_streak;
+        static _Thread_local uint32_t tls_poll_streak;   /* Round 54 (TASK 4): consecutive short polls */
         LARGE_INTEGER qpc_start, qpc_now;
         QueryPerformanceCounter(&qpc_start);
         const int64_t qpc_freq = s_qpc_freq.QuadPart;
+        const uint64_t poll_cap = usleep_poll_cap_us();
+        /* Round 54 (TASK 4): a 15..60 us wait longer than the cap spins for the cap only, with YieldProcessor() and
+         * no SwitchToThread() on the way (a quick handshake is not preempted); every 4th back-to-back poll yields
+         * once at its end. Everything else takes the path below. */
+        const int poll_mode = poll_cap > 0 && usec >= 15 && usec <= 60 && poll_cap < usec;
+        if (poll_mode) {
+            if (qpc_start.QuadPart - tls_last_end <= qpc_freq / 20000) tls_poll_streak++;   /* <= 50 us apart */
+            else tls_poll_streak = 0;
+            const int64_t qpc_poll_deadline = qpc_start.QuadPart +
+                (int64_t)((poll_cap * (uint64_t)qpc_freq) / 1000000ULL);
+            for (;;) {
+                QueryPerformanceCounter(&qpc_now);
+                if (qpc_now.QuadPart >= qpc_poll_deadline) break;
+                YieldProcessor();
+            }
+            if ((tls_poll_streak & 3u) == 3u) SwitchToThread();
+            tls_last_end = qpc_now.QuadPart;
+            return CELL_OK;
+        }
         if (qpc_start.QuadPart - tls_last_end < qpc_freq / 20000) tls_streak++;
         else tls_streak = 0;
         const int64_t qpc_deadline = qpc_start.QuadPart +
