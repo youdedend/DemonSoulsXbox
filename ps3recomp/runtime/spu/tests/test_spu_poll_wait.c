@@ -237,14 +237,10 @@ static void test_kill_switch(void)
     spu_active_configure(2);
 }
 
-/* ---- 7. spin defaults: 5/15 us on PS3RECOMP_UWP, 20/100 us elsewhere; both env overrides, 0 included ---- */
+/* ---- 7. spin defaults: 20/100 us on every platform (Round 57: UWP included); both env overrides, 0 included ---- */
 static void test_spin_defaults(void)
 {
-#ifdef PS3RECOMP_UWP
-    const uint64_t want_spin = 5000ull, want_next = 15000ull;
-#else
     const uint64_t want_spin = 20000ull, want_next = 100000ull;
-#endif
     unsetenv("SPU_POLL_SPIN_US");
     unsetenv("SPU_POLL_SPIN_NEXT_US");
     spu_pw_cfg();

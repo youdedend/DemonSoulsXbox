@@ -1,10 +1,12 @@
 /* spu_active_cap.h - DES_SPU_MAX_ACTIVE: a counting limit on how many SPU tasks run at once.
  *
- * On UWP the default is 3 (Round 45: was 5). The Series S has 3 cores / 6 SMT threads, and synth2 takes one at
- * ABOVE_NORMAL; 3 active SPU tasks leave two SMT threads for main, HighGraphics, Havok PPU, RSX FIFO and the render thread,
- * while still above the measured ~260% total SPURS demand. Six or more concurrent spu-job threads on the 3-core Series S
- * starved the Havok PPU thread and the main thread, so the limit is the cap of actual SPU execution. DES_SPU_MAX_ACTIVE=0
- * turns it off (every call is then a no-op); the value is clamped to 0..32. Elsewhere the default is 0.
+ * The default is 0 (off) on every platform. Round 57: UWP was 3 (Round 45). Round 56 Series S hardware showed that a
+ * cap of 3 deadlocks Havok: four cooperating SPU workers (spu-job[12,14,18,19]) needed four tokens. Three of them held
+ * all three tokens spinning on the fourth, which sat in spu_active_acquire(INFINITE) at 0% CPU (ds_runtime-pkntg8.log).
+ * With the cap off (DES_SPU_MAX_ACTIVE=0) and SPU_POLL_SPIN_US=20 / SPU_POLL_SPIN_NEXT_US=100, the same Series S build ran
+ * 4.5 min at 1440p with 0 crashes, 0 freezes (0 stalls >= 1000 ms), 0 audio underruns, peak commit 2806/5120 MiB, locked
+ * 60.0 FPS up to 1,988 draws and 56.0 FPS at 3,729 draws (ds_boot-sn3bv7.log, ds_runtime-agv98o.log). DES_SPU_MAX_ACTIVE=<N>
+ * still sets an explicit cap (opt-in testing). The value is clamped to 0..32.
  *
  * A token is held by a thread from spu_active_enter() to the matching spu_active_leave() (outermost pair only; nested
  * enters count depth). A thread that is parked in a wait gives its token back with spu_active_suspend_for_wait() and
@@ -51,11 +53,11 @@ static inline void spu_active_configure(int cap)
 
 static inline int spu_active_env_default(void)
 {
-#ifdef PS3RECOMP_UWP
-    return 3;   /* Round 45: 5 -> 3 (see header comment). DES_SPU_MAX_ACTIVE=<N> still overrides. */
-#else
+    /* Round 57: 0 on every platform, UWP included. The Round 45 cap of 3 deadlocked on Series S hardware (Round 56,
+     * ds_runtime-pkntg8.log): four cooperating Havok SPU workers (spu-job[12,14,18,19]) needed four tokens. Three of
+     * them held all three tokens spinning on the fourth, which sat in spu_active_acquire(INFINITE) at 0% CPU.
+     * DES_SPU_MAX_ACTIVE=<N> still overrides, for opt-in testing. */
     return 0;
-#endif
 }
 
 static inline void spu_active_ready(void)

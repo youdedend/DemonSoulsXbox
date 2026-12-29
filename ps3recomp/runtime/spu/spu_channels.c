@@ -2142,15 +2142,11 @@ static inline int spu_dqw_done(spu_context* ctx)
  *   Lost-wake: the waiter registers the watch, snapshots lr_seq, then re-reads now_serving. A release that lands after
  *   the snapshot runs the callback after its own store, so it bumps lr_seq and the sleep returns at once.
  * SPU_POLL_WAIT=0 = off. Off under SPU_LOCKSTEP (the sleep would hold the run token).
- * Spin defaults: 20 / 100 us on desktop; 5 / 15 us on PS3RECOMP_UWP (Series S, Round 53 hardware A/B, where the
- * shorter spin left more of the token pool free while the lock was still contended). Both env vars override. */
-#ifdef PS3RECOMP_UWP
-#define SPU_POLL_SPIN_DEFAULT_US      5
-#define SPU_POLL_SPIN_NEXT_DEFAULT_US 15
-#else
+ * Spin defaults: 20 / 100 us on every platform, UWP included. Round 57: the UWP 5 / 15 us default (Round 53) is
+ * retired. Round 56 Series S hardware ran 4.5 min at 1440p with 20 / 100 us and no freeze, stall or underrun.
+ * SPU_POLL_SPIN_US / SPU_POLL_SPIN_NEXT_US override both (0 included). */
 #define SPU_POLL_SPIN_DEFAULT_US      20
 #define SPU_POLL_SPIN_NEXT_DEFAULT_US 100
-#endif
 static volatile int s_pw_state;                 /* 0 = not read yet, 1 = off, 2 = on */
 static uint64_t s_pw_spin_ns, s_pw_spin_next_ns;
 

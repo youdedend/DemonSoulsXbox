@@ -207,14 +207,11 @@ static void test_disabled_and_clamp(void)
     spu_active_configure(2);
 }
 
-/* Round 45: the built-in default. UWP (Series S, 3 cores / 6 SMT) is 3; everything else is 0 (off). */
+/* Round 57: the built-in default is 0 (off) on every platform, UWP included (Round 56: a cap of 3 deadlocked Havok). */
 static void test_env_default(void)
 {
-#ifdef PS3RECOMP_UWP
-    CHECK(spu_active_env_default() == 3);
-#else
+    /* Round 57: 0 on every platform, UWP included (see spu_active_cap.h). */
     CHECK(spu_active_env_default() == 0);
-#endif
 }
 
 /* ---- 6. an exempt thread (Command Dispatcher) never blocks and gives its token back ----------------------- */
