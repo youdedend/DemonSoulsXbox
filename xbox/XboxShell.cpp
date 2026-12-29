@@ -396,8 +396,9 @@ static void crash_code_at_rip(uintptr_t rip, char* out, size_t cap) {
     if (cap < 4) return;
     out[0] = 0;
     MEMORY_BASIC_INFORMATION mbi{};
+    /* No RWX in the mask (W^X): a RIP on a read-write-execute page reports "unreadable". */
     const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+                           PAGE_EXECUTE_WRITECOPY;
     if (VirtualQuery(reinterpret_cast<void*>(rip), &mbi, sizeof mbi) == 0 || mbi.State != MEM_COMMIT ||
         !(mbi.Protect & readable) || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
         rip < reinterpret_cast<uintptr_t>(mbi.BaseAddress)) {
