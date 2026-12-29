@@ -53,6 +53,10 @@ uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
 void spu_thread_publish_ctx(uint32_t tid, void* ctx) { (void)tid; (void)ctx; }
 int  ps3_hot_cores_reserved(void)                        { return 0; }
 int  lv2_spu_receive_event(spu_context* c, int try_only) { (void)c; (void)try_only; return 0; }
+#ifdef PS3RECOMP_UWP
+#include <stdarg.h>
+void ds_boot_log_c(const char* fmt, ...) { (void)fmt; }   /* UWP: the app provides this; the test does not log */
+#endif
 
 /* ---- harness ---- */
 static int checks, fails;
@@ -229,6 +233,41 @@ static void test_kill_switch(void)
     spu_active_configure(2);
 }
 
+/* ---- 7. spin defaults: 5/15 us on PS3RECOMP_UWP, 20/100 us elsewhere; both env overrides, 0 included ---- */
+static void test_spin_defaults(void)
+{
+#ifdef PS3RECOMP_UWP
+    const uint64_t want_spin = 5000ull, want_next = 15000ull;
+#else
+    const uint64_t want_spin = 20000ull, want_next = 100000ull;
+#endif
+    unsetenv("SPU_POLL_SPIN_US");
+    unsetenv("SPU_POLL_SPIN_NEXT_US");
+    spu_pw_cfg();
+    CHECK(s_pw_spin_ns == want_spin);
+    CHECK(s_pw_spin_next_ns == want_next);
+    setenv("SPU_POLL_SPIN_US", "0", 1);
+    setenv("SPU_POLL_SPIN_NEXT_US", "0", 1);
+    spu_pw_cfg();
+    CHECK(s_pw_spin_ns == 0);                           /* 0 disables the spin */
+    CHECK(s_pw_spin_next_ns == 0);
+    setenv("SPU_POLL_SPIN_US", "42", 1);
+    setenv("SPU_POLL_SPIN_NEXT_US", "7", 1);
+    spu_pw_cfg();
+    CHECK(s_pw_spin_ns == 42000ull);
+    CHECK(s_pw_spin_next_ns == 7000ull);
+    unsetenv("SPU_POLL_SPIN_US");
+    unsetenv("SPU_POLL_SPIN_NEXT_US");
+    spu_pw_cfg();                                       /* leave the defaults in place */
+    printf("  spin defaults (%s): spin=%llu ns next=%llu ns\n",
+#ifdef PS3RECOMP_UWP
+           "UWP",
+#else
+           "desktop",
+#endif
+           (unsigned long long)s_pw_spin_ns, (unsigned long long)s_pw_spin_next_ns);
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -243,6 +282,7 @@ int main(int argc, char** argv)
     test_wake_on_becoming_next(); printf("  wake on next: %d checks\n", checks); fflush(stdout);
     test_no_wake_on_far_move();   printf("  far move: %d checks\n", checks); fflush(stdout);
     test_token_while_parked();    printf("  token while parked: %d checks\n", checks); fflush(stdout);
+    test_spin_defaults();         printf("  spin defaults: %d checks\n", checks); fflush(stdout);
     printf("test_spu_poll_wait: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }

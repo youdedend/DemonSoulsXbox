@@ -1909,7 +1909,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     return rc;
 }
 
-/* fix 119: mfc_submit(mfc, spu, cmd) for a plain GET (0x40) or PUT (0x20) that none of mfc_submit's or
+/* fix 119: mfc_submit(mfc, spu, cmd) for a plain GET/GETB/GETF (0x40-0x42), PUT/PUTB/PUTF (0x20-0x22), or a sync
+ * (BARRIER 0xC0, EIEIO 0xC8, SYNC 0xCC) that none of mfc_submit's or
  * mfc_do_transfer's special cases can touch: the DMA diagnostics off (this TU's mfc_diag_on), no policy-module
  * trace, not the YDKJ cri-chain probe pair, not malformed, EA >= 0x10000 (no LBP / DSP-image low-EA GETs), inside
  * local store, not a 368-byte GET (its EA feeds the DSP-image log), not the wws-batch probe, not a PUT into the
@@ -1921,7 +1922,11 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
  * added here too. */
 static inline int mfc_submit_lean(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
-    if (cmd != MFC_GET_CMD && cmd != MFC_PUT_CMD) return 0;
+    /* Lean covers the plain GET/GETB/GETF, PUT/PUTB/PUTF and BARRIER/EIEIO/SYNC opcodes. List forms (GETL/PUTL)
+     * and anything else return 0 and take mfc_submit. */
+    const int is_sync = (cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD);
+    if (!is_sync && cmd != MFC_GET_CMD && cmd != MFC_GETB_CMD && cmd != MFC_GETF_CMD &&
+        cmd != MFC_PUT_CMD && cmd != MFC_PUTB_CMD && cmd != MFC_PUTF_CMD) return 0;
     if (mfc_diag_on() || spu->policy_mode) return 0;
     uint32_t lsa  = spu->mfc_lsa;
     uint64_t ea   = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
@@ -1929,10 +1934,18 @@ static inline int mfc_submit_lean(mfc_engine* mfc, spu_context* spu, uint32_t cm
     uint32_t tag  = spu->mfc_tag & 0x1F;
     const uint32_t ea32 = (uint32_t)ea;
     if (lsa == 0xA00u && ea32 == 0x30023680u) return 0;
+    if (is_sync) {
+        /* mfc_submit: mfc_repeat_watch, tag cleared, then the sync branch sets it (no list-stall check there). */
+        mfc_repeat_watch(spu, ea, lsa);
+        mfc->tag_completed &= ~(1u << tag);
+        mfc->tag_completed |= (1u << tag);
+        return 1;
+    }
     if (size == 0 || size > 0x4000 || (size >= 16 && (size & 15)) || ((lsa ^ ea32) & 15) || ea32 < 0x10000u) return 0;
     if ((uint64_t)(lsa & SPU_LS_MASK) + (uint64_t)size > (uint64_t)SPU_LS_SIZE) return 0;
-    if (cmd == MFC_GET_CMD && (size == 368 || (spu->image_id == 2 && lsa == 0xC00u))) return 0;
-    if (cmd == MFC_PUT_CMD && ea32 < 0x40005000u && ea32 + size > 0x40003000u) return 0;
+    if (mfc_is_get(cmd) && size == 368) return 0;                       /* DSP-descriptor probe, any GET */
+    if (cmd == MFC_GET_CMD && spu->image_id == 2 && lsa == 0xC00u) return 0;  /* wws-batch probe, 0x40 only */
+    if (mfc_is_put(cmd) && ea32 < 0x40005000u && ea32 + size > 0x40003000u) return 0;  /* POISON range */
     if (!vm_base || (uint64_t)ea32 + (uint64_t)size > 0x100000000ull) return 0;
     { extern uint8_t g_vm_page_bitmap[65536 / 8];
       const uint32_t pg0 = ea32 >> 16, pg1 = (ea32 + size - 1) >> 16;

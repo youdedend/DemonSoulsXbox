@@ -893,8 +893,13 @@ static int spurs_guest_range_valid(u32 ea, u32 bytes)
  * =====================================================================*/
 
 /* maxContention cap for SPURS workloads and tasksets. DES_SPURS_MAX_CONT=1..6 sets it (des.ini applies it as an
- * environment variable). Unset: 1 on PS3RECOMP_UWP, where a 6-core Series S starved its main thread with the old
- * cap of 4 (Round 40: 5 s freezes with 6-10 SPU jobs at 300-365% CPU), and 6 elsewhere. */
+ * environment variable). Unset: 2 on PS3RECOMP_UWP, and 6 elsewhere.
+ * UWP history: Round 40 set 1 after a 6-core Series S starved its main thread with cap 4 (5 s freezes with 6-10
+ * SPU jobs at 300-365% CPU). Round 53 hardware A/B on the Series S, with DES_SPU_MAX_ACTIVE=3 (spu_active_cap.h):
+ *   cap 1: median 53.4 FPS, min 39.6
+ *   cap 2: median 56.9 FPS, min 45.4; 16 windows at 59.8-60.2 FPS up to 1,943 draws; zero freezes, zero audio dropouts
+ *   cap 3 with DES_SPU_MAX_ACTIVE=4: median 48.8 FPS, over-subscribed (Havok SPU spin 130->192%, cnd#0xD 5.5->7.1 ms)
+ * Cap 2 is therefore the UWP default. DES_SPURS_MAX_CONT still overrides it. */
 static u32 spurs_maxc_cap(void)
 {
     static volatile int s_cap = 0;   /* 0 = not read yet */
@@ -906,7 +911,7 @@ static u32 spurs_maxc_cap(void)
             c = v < 1 ? 1 : (v > 6 ? 6 : (int)v);
         } else {
 #ifdef PS3RECOMP_UWP
-            c = 1;
+            c = 2;
 #else
             c = 6;
 #endif

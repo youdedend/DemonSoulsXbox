@@ -1216,6 +1216,32 @@ else:
               "idempotent (" + (_ac_r.stdout.strip().splitlines()[-1] if _ac_r.stdout.strip() else _ac_r.stderr.strip()[-300:]) + ")")
     _sh.rmtree(_ac_out, ignore_errors=True)
 
+# Round 54: mfc_submit_lean (spu_dma.h) must leave the same memory, LS and tag state as mfc_submit for GET/GETB/GETF,
+# PUT/PUTB/PUTF and BARRIER/EIEIO/SYNC, and return 0 with nothing changed for every excluded case.
+if _ac_cc is None:
+    print("  skip no host C compiler; test_mfc_submit_lean not run")
+else:
+    _ml_dir = os.path.join(ROOT, "ps3recomp", "runtime", "spu", "tests")
+    _ml_out = _tf.mkdtemp(prefix="mfc_submit_lean_")
+    _ml_exe = os.path.join(_ml_out, "test_mfc_submit_lean")
+    _ml_b = subprocess.run([_ac_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+        "-Wno-unused-parameter", "-Wno-misleading-indentation", "-Wno-unused-variable", "-Wno-unused-function",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+        "-I" + os.path.join(ROOT, "ps3recomp", "include"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "runtime", "spu"),
+        "-I" + os.path.join(ROOT, "ps3recomp", "runtime", "platform"),
+        os.path.join(_ml_dir, "test_mfc_submit_lean.c"),
+        os.path.join(ROOT, "ps3recomp", "runtime", "platform", "win32_compat.c"),
+        "-o", _ml_exe, "-lpthread", "-lm"], capture_output=True, text=True)
+    if _ml_b.returncode != 0:
+        check(False, "test_mfc_submit_lean did not compile: " + _ml_b.stderr.strip()[:500])
+    else:
+        _ml_r = subprocess.run([_ml_exe], capture_output=True, text=True, timeout=300)
+        check(_ml_r.returncode == 0 and "PASS" in _ml_r.stdout, "test_mfc_submit_lean: lean path == mfc_submit for "
+              "GET/GETB/GETF, PUT/PUTB/PUTF, sync; excluded cases return 0 with no change (" +
+              (_ml_r.stdout.strip().splitlines()[-2] if _ml_r.stdout.strip() else _ml_r.stderr.strip()[-300:]) + ")")
+    _sh.rmtree(_ml_out, ignore_errors=True)
+
 # Fix 245: spu_getllar_poll_wait (Havok's SPU ticket lock). The test compiles spu_channels.c in (its wait state is
 # file-static), so the runtime objects it links are built here without -Werror: their warnings are pre-existing and not
 # this test's. The test itself, and the spu_channels.c lines it covers, are built with -Werror.

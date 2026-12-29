@@ -66,4 +66,18 @@ static inline int rsx_vc_epoch_verified(uint32_t verified, uint32_t cur)
     return cur != 0u && verified == cur;
 }
 
+/* Round 54 (TASK 4A): staggered verification of a stable vertex-cache entry. Returns 1 when this frame skips the
+ * sample content hash (the map-generation and attribute checks still run), 0 when it runs the full check.
+ *   kind 0 (non-indexed) is never staggered; stable < 4 is not yet stable; stable_mask 0 disables stagger.
+ *   stable >= 8: mask = stable_mask (default 15, DES_VC_STAGGER_MASK), so one frame in 16 is a full check.
+ *   stable 4..7: mask = min(stable_mask, 7), so one frame in 8.
+ * Each slot is offset by its index, so the full checks of different entries land on different frames. */
+static inline int rsx_vc_stagger_skip(uint32_t kind, uint32_t stable, uint32_t slot_idx, uint32_t frame,
+                                      uint32_t stable_mask)
+{
+    if (kind == 0u || stable < 4u || stable_mask == 0u) return 0;
+    const uint32_t mask = (stable >= 8u) ? stable_mask : (stable_mask < 7u ? stable_mask : 7u);
+    return ((slot_idx + frame) & mask) != 0u;
+}
+
 #endif /* RSX_VC_POLICY_H */

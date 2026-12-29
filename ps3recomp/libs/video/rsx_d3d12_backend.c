@@ -12153,6 +12153,19 @@ static int vc_stagger_on(void)
     return on;
 }
 
+/* Round 54 (TASK 4A): the stagger mask for stable entries (rsx_vc_stagger_skip). Default 15: one full check in 16
+ * frames from stable 8 on. DES_VC_STAGGER_MASK=7 restores one in 8; 0 disables staggering. Read once and cached. */
+static u32 vc_stagger_mask(void)
+{
+    static long long m = -1;
+    if (m < 0) {
+        const char* e = getenv("DES_VC_STAGGER_MASK");
+        unsigned long v = (e && *e) ? strtoul(e, NULL, 0) : 15ul;
+        m = v > 0xFFFFul ? 0xFFFFll : (long long)v;
+    }
+    return (u32)m;
+}
+
 /* Round 38 VC_SKIPHASH: fold any vertex-cache invalidate since the last lookup into the sync epoch. Polled,
  * not hooked, so the dispatch path is unchanged: a lookup after an invalidate sees the new epoch before it
  * compares anything. */
@@ -12173,7 +12186,10 @@ static int vc_check(VCEntry* e, int skip_hash)
     /* The resolve is a pure function of (loc, off_base, stride, vmin, vmax) and
      * the DMA tables. When the table generation is unchanged and the attribute
      * inputs match the ones stored, the stored a_ea[] is still the answer. */
-    const u32 gen = cellGcmMapGeneration();
+    /* Round 54 (TASK 4B): vf_begin_draw has read the generation for this draw (s_vfc.map_gen, set by rsx_vf_begin).
+     * Nothing between that call and this one changes the GCM IO map on the draw thread (the backend makes no GCM
+     * mutator calls, and vs_arrays only reads the attribute state), so the stored value is the current one. */
+    const u32 gen = s_vfc.map_ok ? s_vfc.map_gen : cellGcmMapGeneration();
     const int same_map = (e->map_gen == gen);
     for (u32 a = 0; a < e->n_attr; a++) {
         const VFActiveAttr* A = &s_vfc.active[a];
@@ -12319,8 +12335,8 @@ static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
         /* Task 3: a stable entry (passed 4+ full checks) is content-verified on
          * 1 frame in 8, staggered by slot index. The map-generation and
          * attribute checks still run on every hit. */
-        const int stag = kind != 0 && vc_stagger_on() && e->stable >= 4 &&
-                         (((u32)(e - s_vct) + s_vc_frame) & 7u) != 0;
+        const int stag = vc_stagger_on() &&
+                         rsx_vc_stagger_skip((u32)kind, e->stable, (u32)(e - s_vct), s_vc_frame, vc_stagger_mask());
         if (!vc_check(e, stag)) {
             /* Guest bytes changed in place: dynamic/skinned. Keep the key as a
              * 0-byte tombstone so vc_store does not re-reserve arena space. */

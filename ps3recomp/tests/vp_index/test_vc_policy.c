@@ -210,6 +210,58 @@ static void test_vp_const_slots(void)
     CHECK(rsx_vp_const_slots_needed(rd_dup) == 8);
 }
 
+/* Round 54 (TASK 4A): rsx_vc_stagger_skip. 1 = skip the sample hash this frame, 0 = full check. */
+static void test_stagger_skip(void)
+{
+    /* kind 0 is never staggered, whatever the stable count or mask */
+    for (uint32_t st = 0; st < 256; st++)
+        for (uint32_t f = 0; f < 16; f++)
+            CHECK(rsx_vc_stagger_skip(0u, st, 3u, f, 15u) == 0);
+    /* stable 0..3: not yet stable, always a full check */
+    for (uint32_t st = 0; st < 4; st++)
+        for (uint32_t f = 0; f < 16; f++)
+            CHECK(rsx_vc_stagger_skip(2u, st, 3u, f, 15u) == 0);
+    /* stable 4..7: mask min(stable_mask, 7). With 15 that is one full check in 8 */
+    for (uint32_t st = 4; st < 8; st++) {
+        int full = 0;
+        for (uint32_t f = 0; f < 64; f++) full += rsx_vc_stagger_skip(1u, st, 0u, f, 15u) == 0;
+        CHECK(full == 8);
+        CHECK(rsx_vc_stagger_skip(1u, st, 0u, 0u, 15u) == 0);     /* (0+0)&7 == 0: full check */
+        CHECK(rsx_vc_stagger_skip(1u, st, 0u, 1u, 15u) == 1);     /* skip */
+        CHECK(rsx_vc_stagger_skip(1u, st, 0u, 8u, 15u) == 0);     /* 8&7 == 0: full again */
+        int full7 = 0;
+        for (uint32_t f = 0; f < 64; f++) full7 += rsx_vc_stagger_skip(1u, st, 0u, f, 7u) == 0;
+        CHECK(full7 == 8);
+        int full3 = 0;
+        for (uint32_t f = 0; f < 64; f++) full3 += rsx_vc_stagger_skip(1u, st, 0u, f, 3u) == 0;
+        CHECK(full3 == 16);                                        /* min(3,7)=3: one in 4 */
+        for (uint32_t f = 0; f < 64; f++) CHECK(rsx_vc_stagger_skip(1u, st, 0u, f, 0u) == 0);
+    }
+    /* stable >= 8: the mask itself. 15 -> one in 16, 7 -> one in 8, 0 -> stagger off */
+    for (uint32_t st = 8; st < 256; st += 37) {
+        int full = 0;
+        for (uint32_t f = 0; f < 64; f++) full += rsx_vc_stagger_skip(1u, st, 0u, f, 15u) == 0;
+        CHECK(full == 4);
+        int full7 = 0;
+        for (uint32_t f = 0; f < 64; f++) full7 += rsx_vc_stagger_skip(1u, st, 0u, f, 7u) == 0;
+        CHECK(full7 == 8);
+        for (uint32_t f = 0; f < 64; f++) CHECK(rsx_vc_stagger_skip(1u, st, 0u, f, 0u) == 0);
+    }
+    /* 1 in 16 exactly over 64 frames, for every slot, with the slot index moving the phase */
+    for (uint32_t slot = 0; slot < 32; slot++) {
+        int full = 0;
+        for (uint32_t f = 0; f < 64; f++) {
+            const int skip = rsx_vc_stagger_skip(1u, 8u, slot, f, 15u);
+            full += skip == 0;
+            CHECK(skip == (((slot + f) & 15u) != 0u));
+        }
+        CHECK(full == 4);
+    }
+    /* stable 8+ does not fall back to the 1-in-8 rate */
+    CHECK(rsx_vc_stagger_skip(1u, 8u, 0u, 8u, 15u) == 1);
+    CHECK(rsx_vc_stagger_skip(1u, 8u, 1u, 15u, 15u) == 0);         /* (1+15)&15 == 0 */
+}
+
 int main(void)
 {
     test_admit_second_sighting();
@@ -221,6 +273,7 @@ int main(void)
     test_epoch_rules();
     test_epoch_skip_and_invalidation();
     test_acts_table_exhaustive();
+    test_stagger_skip();
     printf("test_vc_policy: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
