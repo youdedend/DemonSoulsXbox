@@ -23,6 +23,7 @@
  * the watch callback bumps: a timeout returns without a bump, so "bumped" means a real wake.
  */
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -74,12 +75,15 @@ static double now_s(void)
 
 static uint32_t lr_seq_now(void) { return (uint32_t)__atomic_load_n(&g_ctx.lr_seq, __ATOMIC_SEQ_CST); }
 
-/* A release: write now_serving, then the coherent notify a PPU store makes on that line. */
+/* A release: write now_serving, then the coherent notify a PPU store makes on that line. Round 56: under the lock-line
+ * lock, as every writer of a guest line must be (spu_coherency.h: notify and the watch list run under it). */
 static void set_serving(uint16_t v)
 {
+    spu_lockline_lock();
     vm_base[LOCK] = (uint8_t)(v >> 8);
     vm_base[LOCK + 1] = (uint8_t)v;
     spu_coh_notify_write_ppu(LOCK);
+    spu_lockline_unlock();
 }
 
 static void reset(uint16_t serving)
@@ -268,6 +272,119 @@ static void test_spin_defaults(void)
            (unsigned long long)s_pw_spin_ns, (unsigned long long)s_pw_spin_next_ns);
 }
 
+/* ---- 8. multi-threaded stress (Round 56): the watch list under contention ----
+ * Two ticket locks share one 128-byte line (LOCK and LOCK+4, the adjacent ticket). Two writer threads each serve one
+ * of them: under the lock-line lock they write now_serving and call spu_coh_notify_write, as the PPU does on a release.
+ * Four waiter threads, each with its own spu_context, take tickets and call spu_getllar_poll_wait with the spin off,
+ * so every waiter parks. The waiter's watch is a stack local, added and removed on its own thread: before the fix
+ * the add and remove ran without the lock, which let a concurrent notify walk a stale watch (Xbox 0xC0000005).
+ * A watchdog fails the test instead of hanging. 2 x STRESS_RELEASES releases in total. */
+#define STRESS_RELEASES 2500u
+#define STRESS_LA 0x00030000u
+#define STRESS_LB 0x00030004u
+static spu_context g_sctx[4];
+static uint32_t s_issued[2], s_released[2];          /* guarded by spu_lockline_lock */
+/* s_holds[k]: tickets whose holder has observed now_serving == its ticket. The writer releases only up to this, as a
+ * real holder releases only after it runs. Without it the writer can move now_serving past a ticket whose waiter has
+ * not yet seen it, and that waiter spins forever on a value that has passed. */
+static uint32_t s_holds[2];
+static const uint32_t s_stress_ea[2] = { STRESS_LA, STRESS_LB };
+static atomic_int s_stress_done_threads;
+
+static uint16_t serving_load(uint32_t ea)
+{
+    return (uint16_t)(((uint32_t)__atomic_load_n(&vm_base[ea], __ATOMIC_ACQUIRE) << 8)
+                      | (uint32_t)__atomic_load_n(&vm_base[ea + 1], __ATOMIC_ACQUIRE));
+}
+
+static void* stress_writer(void* p)
+{
+    const int k = (int)(intptr_t)p;
+    const uint32_t ea = s_stress_ea[k];
+    for (;;) {
+        int did = 0;
+        spu_lockline_lock();
+        if (s_released[k] == STRESS_RELEASES) { spu_lockline_unlock(); break; }
+        if (s_released[k] < s_holds[k]) {                /* release only a ticket whose holder has been served */
+            const uint16_t nxt = (uint16_t)(serving_load(ea) + 1u);
+            __atomic_store_n(&vm_base[ea], (uint8_t)(nxt >> 8), __ATOMIC_RELEASE);
+            __atomic_store_n(&vm_base[ea + 1], (uint8_t)nxt, __ATOMIC_RELEASE);
+            s_released[k]++;
+            spu_coh_notify_write(ea);
+            did = 1;
+        }
+        spu_lockline_unlock();
+        /* Nothing to release: sleep, do not spin. The host has 2 cores and the stress runs 6 threads, so a spinning
+         * writer starves the waiters it is meant to release (measured: near-zero progress). */
+        if (!did) usleep(20);
+    }
+    atomic_fetch_add(&s_stress_done_threads, 1);
+    return NULL;
+}
+
+typedef struct { int k; spu_context* ctx; } stress_waiter_arg;
+
+static void* stress_waiter(void* p)
+{
+    stress_waiter_arg* a = (stress_waiter_arg*)p;
+    const uint32_t ea = s_stress_ea[a->k];
+    for (;;) {
+        spu_lockline_lock();
+        if (s_issued[a->k] == STRESS_RELEASES) { spu_lockline_unlock(); break; }
+        const uint32_t t = s_issued[a->k]++ & 0xFFFFu;   /* take a ticket */
+        spu_lockline_unlock();
+        while ((uint16_t)((uint16_t)t - serving_load(ea)) != 0)
+            spu_getllar_poll_wait(a->ctx, 6, t, ea);     /* parks: the spin is 0 */
+        spu_lockline_lock();
+        s_holds[a->k]++;                                 /* served: the holder may now be released */
+        spu_lockline_unlock();
+    }
+    atomic_fetch_add(&s_stress_done_threads, 1);
+    return NULL;
+}
+
+static void test_stress(void)
+{
+    setenv("SPU_POLL_SPIN_US", "0", 1);
+    setenv("SPU_POLL_SPIN_NEXT_US", "0", 1);
+    spu_pw_cfg();
+    CHECK(s_pw_spin_ns == 0 && s_pw_spin_next_ns == 0);
+    memset(vm_base + STRESS_LA, 0, 8);
+    s_issued[0] = s_issued[1] = s_released[0] = s_released[1] = 0;
+    s_holds[0] = s_holds[1] = 0;
+    for (int i = 0; i < 4; i++) { spu_context_init(&g_sctx[i], 0); g_sctx[i].spu_id = (uint32_t)(i + 2); }
+    atomic_store(&s_stress_done_threads, 0);
+
+    pthread_t wr[2], wt[4];
+    stress_waiter_arg wa[4];
+    const double t0 = now_s();
+    for (int i = 0; i < 2; i++) pthread_create(&wr[i], NULL, stress_writer, (void*)(intptr_t)i);
+    for (int i = 0; i < 4; i++) {
+        wa[i].k = i & 1;                                  /* two waiters per lock */
+        wa[i].ctx = &g_sctx[i];
+        pthread_create(&wt[i], NULL, stress_waiter, &wa[i]);
+    }
+    /* Watchdog: a stuck run fails here rather than hanging the test. */
+    while (atomic_load(&s_stress_done_threads) < 6 && now_s() - t0 < 120.0) usleep(2000);
+    const int finished = atomic_load(&s_stress_done_threads) == 6;
+    if (!finished) {
+        printf("FAIL stress: %d of 6 threads done after 120 s (issued %u/%u released %u/%u)\n",
+               atomic_load(&s_stress_done_threads), s_issued[0], s_issued[1], s_released[0], s_released[1]);
+        fflush(stdout);
+        _exit(1);
+    }
+    for (int i = 0; i < 2; i++) pthread_join(wr[i], NULL);
+    for (int i = 0; i < 4; i++) pthread_join(wt[i], NULL);
+    CHECK(s_released[0] == STRESS_RELEASES && s_released[1] == STRESS_RELEASES);
+    CHECK(s_issued[0] == STRESS_RELEASES && s_issued[1] == STRESS_RELEASES);
+    CHECK(serving_load(STRESS_LA) == STRESS_RELEASES && serving_load(STRESS_LB) == STRESS_RELEASES);
+    printf("  stress: %u releases, 4 waiters, 2 writers, %.2f s\n",
+           2u * STRESS_RELEASES, now_s() - t0);
+    unsetenv("SPU_POLL_SPIN_US");
+    unsetenv("SPU_POLL_SPIN_NEXT_US");
+    spu_pw_cfg();
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -283,6 +400,7 @@ int main(int argc, char** argv)
     test_no_wake_on_far_move();   printf("  far move: %d checks\n", checks); fflush(stdout);
     test_token_while_parked();    printf("  token while parked: %d checks\n", checks); fflush(stdout);
     test_spin_defaults();         printf("  spin defaults: %d checks\n", checks); fflush(stdout);
+    test_stress();                printf("  stress: %d checks\n", checks); fflush(stdout);
     printf("test_spu_poll_wait: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }

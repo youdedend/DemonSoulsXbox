@@ -71,29 +71,45 @@ static inline void vc_tag_mark_dynamic(VCTag* t)
 
 /* Round 55 (Task 3): the hot record for one VCACHE entry. It carries exactly the fields a staggered hit reads, so a
  * hit can be served without dereferencing the 528-byte VCEntry (17 MB table, far larger than the Series S L3).
- * Parallel to VCEntry: one VCHitHot per entry, 32 bytes each, 1 MB for the 32768-entry table. The backend keeps it in
- * sync at every mutation site (store, free, tombstone, full hit). last_frame is the LRU clock for the set; a fast hit
- * updates it here only, so vc_hot_lru_way is the authority for eviction. */
+ * Parallel to VCEntry: one VCHitHot per entry, 64 bytes each (Round 56, Task 2), 2 MB for the 32768-entry table. The
+ * backend keeps it in sync at every mutation site (store, free, tombstone, full hit). last_frame is the LRU clock for
+ * the set; a fast hit updates it here only, so vc_hot_lru_way is the authority for eviction.
+ * Round 56: the raw-key strip (kind 3) also carries the rsx_strip_run it leaves behind (run_open, run_seg, run_last0,
+ * run_last1, run_apex), so a raw-byte hit can continue the next chunk. run_open lives in the old pad byte. */
 typedef struct {
     uint32_t vb_off, ib_off, icount, kept;
     uint32_t map_gen, last_frame;
-    uint8_t  n_attr, stable, has_bytes, pad;
-    uint32_t pad2;
+    uint8_t  n_attr, stable, has_bytes, run_open;
+    uint32_t run_seg, run_last0, run_last1, run_apex;
+    uint32_t pad2[5];
 } VCHitHot;
 
-/* What a hit consumer reads from an entry (the arena offsets and the counts). Shared by the backend and the host test. */
-typedef struct VCHit { uint32_t vb_off, ib_off, icount, kept; } VCHit;
+/* What a hit consumer reads from an entry: the arena offsets, the counts, and (kind 3) the carried strip run.
+ * Shared by the backend and the host test. */
+typedef struct VCHit {
+    uint32_t vb_off, ib_off, icount, kept;
+    uint32_t run_open, run_seg, run_last0, run_last1, run_apex;
+} VCHit;
 
-/* Fails to compile unless the hot record is exactly 32 bytes. */
-typedef char vc_hot_size_is_32[(sizeof(VCHitHot) == 32u) ? 1 : -1];
+/* Fails to compile unless the hot record is exactly 64 bytes (one cache line). */
+typedef char vc_hot_size_is_64[(sizeof(VCHitHot) == 64u) ? 1 : -1];
 
 static inline void vc_hot_set(VCHitHot* h, uint32_t vb_off, uint32_t ib_off, uint32_t icount, uint32_t kept,
                               uint32_t map_gen, uint32_t last_frame, uint8_t n_attr, uint8_t stable, uint8_t has_bytes)
 {
     h->vb_off = vb_off; h->ib_off = ib_off; h->icount = icount; h->kept = kept;
     h->map_gen = map_gen; h->last_frame = last_frame;
-    h->n_attr = n_attr; h->stable = stable; h->has_bytes = has_bytes; h->pad = 0;
-    h->pad2 = 0;
+    h->n_attr = n_attr; h->stable = stable; h->has_bytes = has_bytes; h->run_open = 0;
+    h->run_seg = 0; h->run_last0 = 0; h->run_last1 = 0; h->run_apex = 0;
+    memset(h->pad2, 0, sizeof h->pad2);
+}
+
+/* Mirror the carried strip run into the hot record. Called right after the k3 store, with the same values as the cold
+ * VCEntry run fields (the only writer of those fields for a hot copy). */
+static inline void vc_hot_set_run(VCHitHot* h, uint32_t open, uint32_t seg, uint32_t last0, uint32_t last1, uint32_t apex)
+{
+    h->run_open = (uint8_t)(open ? 1u : 0u);
+    h->run_seg = seg; h->run_last0 = last0; h->run_last1 = last1; h->run_apex = apex;
 }
 
 static inline void vc_hot_clear(VCHitHot* h)

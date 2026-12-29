@@ -371,7 +371,9 @@ void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
     watch->opaque = opaque;
     watch->next = s_coh_watches;
     s_coh_watches = watch;
-    s_coh_watch_mask.bits |= spu_coh_watch_bit(watch->line);   /* fix 90 */
+    /* Round 56: the mask is read without the lock (spu_coh_line_needs_notify), so the store is a release. */
+    __atomic_store_n(&s_coh_watch_mask.bits, __atomic_load_n(&s_coh_watch_mask.bits, __ATOMIC_RELAXED) | spu_coh_watch_bit(watch->line),
+                     __ATOMIC_RELEASE);   /* fix 90 */
 }
 
 void spu_coh_watch_remove(spu_coh_watch* watch)
@@ -382,14 +384,14 @@ void spu_coh_watch_remove(spu_coh_watch* watch)
         watch->next = NULL;
         { uint64_t m = 0;   /* fix 90: rebuild from the watches left */
           for (spu_coh_watch* w = s_coh_watches; w; w = w->next) m |= spu_coh_watch_bit(w->line);
-          s_coh_watch_mask.bits = m; }
+          __atomic_store_n(&s_coh_watch_mask.bits, m, __ATOMIC_RELEASE); }
         return;
     }
 }
 
 static void spu_coh_wake_watches(uint32_t line)
 {
-    if (!(s_coh_watch_mask.bits & spu_coh_watch_bit(line))) return;   /* fix 90 */
+    if (!(__atomic_load_n(&s_coh_watch_mask.bits, __ATOMIC_ACQUIRE) & spu_coh_watch_bit(line))) return;   /* fix 90; Round 56: acquire, read unlocked */
     for (spu_coh_watch* w = s_coh_watches; w; w = w->next)
         if (w->line == line) w->wake(w->opaque);
 }
@@ -631,7 +633,7 @@ int spu_coh_line_needs_notify(uint32_t line)
     line &= ~127u;
     if (s_coh_stats < 0) s_coh_stats = getenv("SPU_COH_STATS") ? 1 : 0;
     return s_coh_stats || spu_coh_line_maybe_held(line) ||   /* SPU_COH_STATS counts every commit */
-           (__atomic_load_n(&s_coh_watch_mask.bits, __ATOMIC_RELAXED) & spu_coh_watch_bit(line)) != 0;
+           (__atomic_load_n(&s_coh_watch_mask.bits, __ATOMIC_ACQUIRE) & spu_coh_watch_bit(line)) != 0;
 }
 
 /* fix 111: end the PPU reservations on `ea`'s line, as a commit's notify does (for spu_channels.c,

@@ -22,6 +22,7 @@
  *   cc -std=gnu17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -g -O1 \
  *      -I ps3recomp/libs/video ps3recomp/libs/video/tests/test_vc_tag.c -o vc_tag_test
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,7 @@ typedef struct {
     uint32_t last_frame;
     uint32_t vb_off, ib_off, icount, kept;
     uint32_t n_attr, map_gen, stable, chk_frame, hits;
+    uint32_t run_open, run_seg, run_last0, run_last1, run_apex;   /* Round 56: kind-3 carried strip run */
 } MEntry;
 
 static MEntry    ents[NTABLE];
@@ -125,6 +127,8 @@ static int hit_fast(uint32_t kind, uint64_t st, uint64_t ix, uint32_t first, uin
         hot[idx].last_frame = frame;                    /* the hot record owns the LRU clock for a fast hit */
         out->vb_off = hot[idx].vb_off; out->ib_off = hot[idx].ib_off;
         out->icount = hot[idx].icount; out->kept = hot[idx].kept;
+        out->run_open = hot[idx].run_open; out->run_seg = hot[idx].run_seg;
+        out->run_last0 = hot[idx].run_last0; out->run_last1 = hot[idx].run_last1; out->run_apex = hot[idx].run_apex;
         return 2;
     }
     if (stag) n_fallback++;
@@ -132,6 +136,8 @@ static int hit_fast(uint32_t kind, uint64_t st, uint64_t ix, uint32_t first, uin
     if (!e) return 0;
     out->vb_off = e->vb_off; out->ib_off = e->ib_off;
     out->icount = e->icount; out->kept = e->kept;
+    out->run_open = e->run_open; out->run_seg = e->run_seg;
+    out->run_last0 = e->run_last0; out->run_last1 = e->run_last1; out->run_apex = e->run_apex;
     return 1;
 }
 
@@ -168,6 +174,19 @@ static void store_full(uint32_t kind, uint64_t st, uint64_t ix, uint32_t first, 
 static void store(uint32_t kind, uint64_t st, uint64_t ix, uint32_t first, uint32_t count, uint32_t vb_off)
 {
     store_full(kind, st, ix, first, count, vb_off, vb_off + 4u, count, 3u);
+}
+
+/* Round 56: mirror of the k3 store in strip_ix_emit: vc_store, then the run fields go to the cold entry and, through
+ * vc_hot_set_run, to the hot record. */
+static void store_run(uint32_t kind, uint64_t st, uint64_t ix, uint32_t first, uint32_t count, uint32_t vb_off,
+                      uint32_t open, uint32_t seg, uint32_t l0, uint32_t l1, uint32_t apex)
+{
+    store_full(kind, st, ix, first, count, vb_off, vb_off + 4u, count, 3u);
+    const int idx = find_idx(kind, st, ix, first, count);
+    if (idx < 0) return;
+    MEntry* e = &ents[idx];
+    e->run_open = open ? 1u : 0u; e->run_seg = seg; e->run_last0 = l0; e->run_last1 = l1; e->run_apex = apex;
+    vc_hot_set_run(&hot[idx], open, seg, l0, l1, apex);
 }
 
 /* Mirror of vc_slab_advance's sweep: free every live entry whose VB offset lies in [lo, hi). */
@@ -207,6 +226,9 @@ static int hot_in_sync(void)
         if (h->vb_off != e->vb_off || h->ib_off != e->ib_off || h->icount != e->icount || h->kept != e->kept) return 0;
         if (h->map_gen != e->map_gen || h->n_attr != e->n_attr || h->stable != e->stable) return 0;
         if (h->has_bytes != 1) return 0;
+        /* Round 56: the run fields mirror the cold entry (the kind-3 carried strip run). */
+        if (h->run_open != e->run_open || h->run_seg != e->run_seg || h->run_last0 != e->run_last0) return 0;
+        if (h->run_last1 != e->run_last1 || h->run_apex != e->run_apex) return 0;
         if (h->last_frame < e->last_frame) return 0;
     }
     return 1;
@@ -242,7 +264,8 @@ static int check_fast(uint32_t kind, uint64_t st, uint64_t ix, uint32_t first, u
 {
     const int idx = find_idx(kind, st, ix, first, count);
     const MEntry before = idx >= 0 ? ents[idx] : (MEntry){ 0 };
-    VCHit h = { 0, 0, 0, 0 };
+    VCHit h;
+    memset(&h, 0, sizeof h);
     const int r = hit_fast(kind, st, ix, first, count, &h);
     if (r == 2) {
         n_fast++;
@@ -449,6 +472,16 @@ static void case_hot_lru_way(void)
 static void case_hot_helpers(void)
 {
     VCHitHot h;
+    /* Round 56: the run fields are cleared by vc_hot_set and set by vc_hot_set_run (open normalised to 0/1). */
+    vc_hot_set(&h, 1, 2, 3, 4, 5, 6, 2, 1, 1);
+    vc_hot_set_run(&h, 7u, 8u, 9u, 10u, 11u);
+    CHECK(h.run_open == 1u && h.run_seg == 8u && h.run_last0 == 9u && h.run_last1 == 10u && h.run_apex == 11u);
+    vc_hot_set_run(&h, 0u, 0u, 0u, 0u, 0u);
+    CHECK(h.run_open == 0u && h.run_seg == 0u && h.run_apex == 0u);
+    vc_hot_set_run(&h, 5u, 1u, 2u, 3u, 4u);
+    CHECK(h.run_open == 1u);
+    vc_hot_set(&h, 1, 2, 3, 4, 5, 6, 2, 1, 1);
+    CHECK(h.run_open == 0u && h.run_seg == 0u && h.run_last0 == 0u && h.run_last1 == 0u && h.run_apex == 0u);
     vc_hot_set(&h, 1, 2, 3, 4, 5, 6, 2, 1, 1);
     CHECK(h.vb_off == 1 && h.ib_off == 2 && h.icount == 3 && h.kept == 4);
     CHECK(h.map_gen == 5 && h.last_frame == 6 && h.n_attr == 2 && h.stable == 1 && h.has_bytes == 1);
@@ -471,6 +504,64 @@ static void case_negative_control(void)
     g_mutate_no_hot_clear = 0;
     CHECK(!hot_in_sync());                              /* detected */
     memset(hot, 0, sizeof hot);                         /* clean up the injected stale record */
+    check_sync();
+}
+
+/* Round 56: the run fields the k3 consumer reads come back identical from the fast path and from the exact path, across
+ * stagger decisions and a map-generation change (which forces the exact path to refresh the hot record). */
+static void case_run_parity(void)
+{
+    reset_all();
+    stagger_on = 1;
+    store_run(3, 0x5151, 0x7, 16, 24, 4096, 1u, 9u, 3u, 5u, 11u);
+    uint32_t fast = 0, exact = 0;
+    for (uint32_t f = 0; f < 64; f++) {
+        frame = f;
+        if (f == 40) gen++;                             /* the map moves: the stored address is re-resolved */
+        VCHit h;
+        memset(&h, 0, sizeof h);
+        const int r = hit_fast(3, 0x5151, 0x7, 16, 24, &h);
+        CHECK(r != 0);
+        if (r == 2) fast++;
+        if (r == 1) exact++;
+        CHECK(h.run_open == 1u && h.run_seg == 9u && h.run_last0 == 3u && h.run_last1 == 5u && h.run_apex == 11u);
+        CHECK(h.vb_off == 4096u && h.icount == 24u);
+        check_sync();
+    }
+    CHECK(fast > 0);                                    /* the fast path was exercised */
+    CHECK(exact > 0);                                   /* and so was the exact one */
+    /* A rebuild with a different run replaces the carried run: no stale run field survives. */
+    store_run(3, 0x5151, 0x7, 16, 24, 8192, 0u, 2u, 1u, 1u, 1u);
+    VCHit h2;
+    CHECK(hit_fast(3, 0x5151, 0x7, 16, 24, &h2) != 0);
+    CHECK(h2.run_open == 0u && h2.run_seg == 2u && h2.run_last0 == 1u && h2.run_last1 == 1u && h2.run_apex == 1u);
+    check_sync();
+    stagger_on = 0;
+}
+
+/* Round 56: a dynamic tombstone clears the whole hot record, run fields included, and a fast hit is refused. A later
+ * store of the same key is skipped (the tombstone keeps the key), so the run cannot come back. */
+static void case_run_tombstone(void)
+{
+    reset_all();
+    stagger_on = 0;
+    store_run(3, 0x6161, 0x2, 0, 8, 512, 1u, 7u, 2u, 4u, 6u);
+    frame = 1;
+    CHECK(lookup(3, 0x6161, 0x2, 0, 8, 1) == NULL);     /* the bytes changed in place: tombstone */
+    const int idx = find_idx(3, 0x6161, 0x2, 0, 8);
+    CHECK(idx >= 0);                                    /* the key stays as a tombstone */
+    if (idx >= 0) {
+        CHECK(tags[idx].dynamic == 1);
+        const uint8_t* b = (const uint8_t*)&hot[idx];
+        int zero = 1;
+        for (size_t k = 0; k < sizeof hot[idx]; k++) if (b[k]) zero = 0;
+        CHECK(zero);                                    /* hot record cleared, run fields included */
+    }
+    VCHit h;
+    memset(&h, 0, sizeof h);
+    CHECK(hit_fast(3, 0x6161, 0x2, 0, 8, &h) == 0);     /* a tombstone is a miss */
+    store_run(3, 0x6161, 0x2, 0, 8, 512, 0u, 0u, 0u, 0u, 0u);   /* skipped: the tombstone stays */
+    CHECK(hit_fast(3, 0x6161, 0x2, 0, 8, &h) == 0);
     check_sync();
 }
 
@@ -529,9 +620,10 @@ static void case_layout(void)
 {
     CHECK(sizeof(VCTag) == 32u);
     CHECK(VCTAG_WAYS * sizeof(VCTag) == 128u);          /* one set = two 64-byte cache lines (VCTAG_WAYS = 4) */
-    CHECK(sizeof(VCHitHot) == 32u);                     /* Round 55: the hot record is 32 bytes */
+    CHECK(sizeof(VCHitHot) == 64u);                     /* Round 56: the hot record is 64 bytes, one cache line */
+    CHECK(offsetof(VCHitHot, run_open) == 27u);         /* run_open lives in the old pad byte */
     CHECK(32768u * sizeof(VCTag) == 1u << 20);          /* the backend table (VC_TABLE = 32768): 1 MB of tags */
-    CHECK(32768u * sizeof(VCHitHot) == 1u << 20);       /* and 1 MB of hot records */
+    CHECK(32768u * sizeof(VCHitHot) == 2u << 20);       /* and 2 MB of hot records (Round 56) */
 }
 
 int main(void)
@@ -547,6 +639,8 @@ int main(void)
     case_nattr_change();
     case_hot_lru_way();
     case_hot_helpers();
+    case_run_parity();
+    case_run_tombstone();
     case_negative_control();
     case_random();
     printf("test_vc_tag: %s (%d checks, %d failures)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);

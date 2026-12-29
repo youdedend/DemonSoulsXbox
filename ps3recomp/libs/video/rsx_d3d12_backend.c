@@ -12329,16 +12329,7 @@ static int vc_full_hash_on(void)
 }
 
 static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count);
-/* Round 31: [VTX-SPLIT] check time = this lookup minus the hashing it did (its span hash). */
-static VCEntry* vc_lookup(int kind, u64 st, u64 ix, u32 first, u32 count)
-{
-    if (!perf_on()) return vc_lookup_impl(kind, st, ix, first, count);
-    const u64 t0 = vt_tsc(), h0 = s_vt_hash_tsc;
-    VCEntry* e = vc_lookup_impl(kind, st, ix, first, count);
-    const u64 w = vt_tsc() - t0, hh = s_vt_hash_tsc - h0;
-    s_vt_check_tsc += w > hh ? w - hh : 0;
-    return e;
-}
+/* Round 56: vc_lookup (the VCEntry* wrapper) had no callers left once the k3 lookups moved to vc_lookup_hit. */
 
 static VCEntry* vc_lookup_impl(int kind, u64 st, u64 ix, u32 first, u32 count)
 {
@@ -12479,6 +12470,8 @@ static int vc_lookup_hit_impl(int kind, u64 st, u64 ix, u32 first, u32 count, VC
         if (hot->has_bytes) vc_touch_slab(hot->vb_off);   /* this frame reads the slab (Round 26) */
         out->vb_off = hot->vb_off; out->ib_off = hot->ib_off;
         out->icount = hot->icount; out->kept = hot->kept;
+        out->run_open = hot->run_open; out->run_seg = hot->run_seg;
+        out->run_last0 = hot->run_last0; out->run_last1 = hot->run_last1; out->run_apex = hot->run_apex;
         return 1;
     }
     /* Exact path: the full check, with the hot record refreshed by vc_lookup_impl. */
@@ -12486,6 +12479,8 @@ static int vc_lookup_hit_impl(int kind, u64 st, u64 ix, u32 first, u32 count, VC
     if (!e) return 0;
     out->vb_off = e->vb_off; out->ib_off = e->ib_off;
     out->icount = e->icount; out->kept = e->kept;
+    out->run_open = e->run_open; out->run_seg = e->run_seg;
+    out->run_last0 = e->run_last0; out->run_last1 = e->run_last1; out->run_apex = e->run_apex;
     return 1;
 }
 
@@ -13349,6 +13344,9 @@ static int strip_ix_emit(const rsx_state* state, u32 ncorners,
                 ne->run_open = (u32)(run_out->open ? 1u : 0u); ne->run_seg = run_out->seg_len;
                 ne->run_last0 = run_out->last0; ne->run_last1 = run_out->last1;
                 ne->run_apex = run_out->apex;
+                /* Round 56: mirror the run into the hot record, the copy vc_lookup_hit reads. */
+                vc_hot_set_run(&s_vct_hot[(u32)(ne - s_vct)], run_out->open ? 1u : 0u, ne->run_seg,
+                               ne->run_last0, ne->run_last1, ne->run_apex);
             }
         }
     }
@@ -13413,7 +13411,8 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     const u32 cap = (maxv / 3) * 3;
     const int rkeyed = vc_eligible(count) && vc_stage_ready();
     u64 rkey = 0;
-    VCEntry* rhit = NULL;
+    VCHit rhit_v;                       /* Round 56: the k3 raw-strip hit, read through vc_lookup_hit */
+    VCHit* rhit = NULL;
     int pre = 0;   /* 1: the key came from the raw bytes, before materialize */
     if (rkeyed) {
         const int local = ((state->index_array_dma & 0xF) == 0);
@@ -13433,7 +13432,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
                 const u64 _rkt0 = perf_on() ? vt_tsc() : 0;
                 rkey = rsx_raw_strip_key(vm_base + ea_first, (u64)count * esz, &kf, vc_full_hash_on());
                 if (perf_on()) s_vt_hash_tsc += vt_tsc() - _rkt0;
-                rhit = vc_lookup(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count);
+                rhit = vc_lookup_hit(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count, &rhit_v) ? &rhit_v : NULL;
                 if (rhit && rhit->icount > cap) rhit = NULL;
                 pre = 1;
             }
@@ -13449,7 +13448,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
         if (!pre && rkeyed) {
             /* Fallback: the materialized-sequence key, as before this round. */
             rkey = vc_raw_strip_key(s_rst_ix, count, rst, state->restart_index, fan, &run);
-            rhit = vc_lookup(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count);
+            rhit = vc_lookup_hit(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count, &rhit_v) ? &rhit_v : NULL;
             if (rhit && rhit->icount > cap) rhit = NULL;
         }
     }

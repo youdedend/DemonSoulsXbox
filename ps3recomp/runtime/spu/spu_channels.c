@@ -2235,11 +2235,21 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     spu_pw_watch w = { ctx, lock_ea, ticket, dist };
     spu_coh_watch watch;
     spu_active_suspend_for_wait();
+    /* Round 56 (crash fix): spu_coh_watch_add/remove require the lock-line lock (spu_coherency.h). Without it, a
+     * concurrent spu_coh_notify_write walks s_coh_watches while this stack-local watch is linked or unlinked, and a
+     * freed watch stays on the list (0xC0000005 in spu_coh_wake_watches on Xbox). The lock covers the add, the
+     * seq snapshot and the wake decision. It is released before the sleep, so a parked waiter holds nothing.
+     * spu_pw_wake takes no locks (atomics and WakeByAddressAll only), so the callback cannot deadlock this. */
+    spu_lockline_lock();
     spu_coh_watch_add(&watch, lock_ea, spu_pw_wake, &w);
     const long seq = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST);
-    if (!spu_pw_wakes(__atomic_load_n(&w.was_dist, __ATOMIC_RELAXED), spu_pw_dist(lock_ea, ticket)))
+    const int wake_now = spu_pw_wakes(__atomic_load_n(&w.was_dist, __ATOMIC_RELAXED), spu_pw_dist(lock_ea, ticket));
+    spu_lockline_unlock();
+    if (!wake_now)
         WaitOnAddress((volatile void*)&ctx->lr_seq, (void*)&seq, sizeof seq, 16);
+    spu_lockline_lock();
     spu_coh_watch_remove(&watch);
+    spu_lockline_unlock();
     spu_active_resume_after_wait();
     e->last_ns = spu_host_ns();
 }
