@@ -382,6 +382,36 @@ else:
         except OSError:
             pass
 print()
+print("== PS3 ISO reader: AES/dkey, ISO9660, Joliet, UDF, encryption, >4 GiB, malformed images ==")
+# ppu_iso.h is the header-only disc reader. Its test builds every image in memory from synthetic bytes (FIPS-197 and
+# SP 800-38A vectors only, no game keys) and writes its temporary .iso/.dkey files into a scratch directory.
+_iso_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _iso_cc is None:
+    print("  skip no host C compiler; PS3 ISO reader test not run")
+else:
+    import tempfile as _iso_tmp
+    _iso_exe = os.path.join(ROOT, "ps3recomp", "runtime", "ppu", "tests", ".ppu_iso_test_bin")
+    _iso_b = subprocess.run([_iso_cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                             "-I" + os.path.join(ROOT, "ps3recomp", "runtime", "ppu"),
+                             os.path.join(ROOT, "ps3recomp", "runtime", "ppu", "tests", "test_ppu_iso.c"),
+                             "-o", _iso_exe], capture_output=True, text=True)
+    if _iso_b.returncode != 0:
+        check(False, "PS3 ISO reader test did not compile: " + _iso_b.stderr.strip()[:400])
+    else:
+        _iso_scratch = _iso_tmp.mkdtemp(prefix="ppu_iso_")
+        _iso_r = subprocess.run([_iso_exe], capture_output=True, text=True, cwd=_iso_scratch)
+        check(_iso_r.returncode == 0 and " 0 failed" in _iso_r.stdout,
+              "PS3 ISO reader: AES KAT, dkey forms, ISO9660/Joliet/UDF trees, encrypted discs, >4 GiB offsets, fuzzing")
+        try:
+            os.remove(_iso_exe)
+        except OSError:
+            pass
+        try:
+            import shutil as _iso_sh
+            _iso_sh.rmtree(_iso_scratch, ignore_errors=True)
+        except OSError:
+            pass
+print()
 print("== Xbox filesystem roots: custom selection and EBOOT layout ==")
 _path_test = os.path.join(XBOX, "tests", "test_xbox_paths.cpp")
 if _cc is None:
