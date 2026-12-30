@@ -1961,9 +1961,11 @@ static inline int spu_lrw_done(spu_context* ctx)
     return memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0;
 }
 
-/* Stats per site (0-3 = images 6-9, 4 = the command dispatcher's idle poll, fix 145). how: 0 ended
- * while spinning, 1 notify, 2 re-poll saw the line change (a writer that bypasses the notifier), 3 cap / stop. */
-enum { LRW_SITES = 5, LRW_BUCKETS = 7 };
+/* Stats per site. Round 58: sites 0..15 are the lr_wait sites the optimizer assigns (spu_opt.py lr_wait_site: image 6 +
+ * site; site 3 = image 9, hkaSpu, off unless SPU_LR_WAIT_IMG9=1). LRW_DISPQ_SITE (16) is the command dispatcher's idle
+ * poll (fix 145). how: 0 ended while spinning, 1 notify, 2 re-poll saw the line change (a writer that bypasses the
+ * notifier), 3 cap / stop. */
+enum { LRW_IMG_SITES = 16, LRW_DISPQ_SITE = 16, LRW_SITES = 17, LRW_BUCKETS = 7 };
 static const uint64_t s_lrw_edge_us[LRW_BUCKETS - 1] = { 10, 50, 200, 1000, 5000, 16000 };
 static volatile long long s_lrw_n[LRW_SITES][4], s_lrw_hist[LRW_SITES][LRW_BUCKETS];
 static volatile long long s_lrw_lat_n[LRW_SITES], s_lrw_lat_ns[LRW_SITES], s_lrw_lat_hi[LRW_SITES];
@@ -1997,12 +1999,19 @@ static SPU_NOINLINE_COLD void spu_lrw_note(int site, int how, uint64_t wait_ns, 
         fprintf(stderr, "[lr-wait] %s%d: %.0f waits/s, ended spinning %.0f / notify %.0f / re-poll %.0f / cap %.0f; "
                 "length <10us %lld <50 %lld <200 %lld <1ms %lld <5ms %lld <16ms %lld more %lld; "
                 "wake latency mean %.0f us, %lld over 200 us\n",
-                i < 4 ? "img" : "dispq img", i < 4 ? i + 6 : 1, tot / s, n[0] / s, n[1] / s, n[2] / s, n[3] / s,
+                i < LRW_IMG_SITES ? "img" : "dispq img", i < LRW_IMG_SITES ? i + 6 : 1, tot / s, n[0] / s, n[1] / s, n[2] / s, n[3] / s,
                 h[0], h[1], h[2], h[3], h[4], h[5], h[6], ln ? (double)lt / 1000.0 / (double)ln : 0.0, lh);
     }
 }
 
 u128 spu_rdch(spu_context* ctx, uint32_t channel);
+/* Round 58: the lr_wait gate. Sites 0..15 wait; site 3 (image 9) only with SPU_LR_WAIT_IMG9=1. Site 16 (the dispatcher,
+ * which has its own function) and anything outside 0..15 fall through to the plain read. */
+static inline int spu_lrw_site_ok(int site)
+{
+    return (site != 3 || s_lrw_img9) && site >= 0 && site < LRW_IMG_SITES;
+}
+
 u128 spu_rdch_lr_wait(spu_context* ctx, int site);
 u128 spu_rdch_lr_wait(spu_context* ctx, int site)
 {
@@ -2013,7 +2022,7 @@ u128 spu_rdch_lr_wait(spu_context* ctx, int site)
             spu_lrw_cfg();
         while ((st = __atomic_load_n(&s_lrw_state, __ATOMIC_ACQUIRE)) == 0 || st == 3) YieldProcessor();
     }
-    if (st == 2 && (site != 3 || s_lrw_img9) && site >= 0 && site < 4 && !yz_lockstep_enabled() &&
+    if (st == 2 && spu_lrw_site_ok(site) && !yz_lockstep_enabled() &&
         ctx->event_mask == 0x400u && ctx->resv_valid && vm_base && ctx->resv_ea && !spu_lrw_done(ctx)) {
         const uint64_t t0 = spu_host_ns();
         const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
@@ -2148,6 +2157,7 @@ static inline int spu_dqw_done(spu_context* ctx)
 #define SPU_POLL_SPIN_DEFAULT_US      20
 #define SPU_POLL_SPIN_NEXT_DEFAULT_US 100
 static volatile int s_pw_state;                 /* 0 = not read yet, 1 = off, 2 = on */
+static int s_pw_stats;                          /* Round 58: SPU_LR_WAIT_STATS=1, set in spu_pw_cfg */
 static uint64_t s_pw_spin_ns, s_pw_spin_next_ns;
 
 static SPU_NOINLINE_COLD void spu_pw_cfg(void)
@@ -2155,9 +2165,33 @@ static SPU_NOINLINE_COLD void spu_pw_cfg(void)
     const char* e = getenv("SPU_POLL_WAIT");
     const char* a = getenv("SPU_POLL_SPIN_US");
     const char* b = getenv("SPU_POLL_SPIN_NEXT_US");
+    const char* st = getenv("SPU_LR_WAIT_STATS");
     s_pw_spin_ns = (uint64_t)(a ? (atoi(a) > 0 ? atoi(a) : 0) : SPU_POLL_SPIN_DEFAULT_US) * 1000ull;
     s_pw_spin_next_ns = (uint64_t)(b ? (atoi(b) > 0 ? atoi(b) : 0) : SPU_POLL_SPIN_NEXT_DEFAULT_US) * 1000ull;
+    s_pw_stats = (st && st[0] == '1');   /* Round 58: read here, so poll telemetry does not depend on lr_wait having run */
     __atomic_store_n(&s_pw_state, (e && *e == '0') ? 1 : 2, __ATOMIC_RELEASE);
+}
+
+/* Round 58: Fix 245 telemetry, on only with SPU_LR_WAIT_STATS=1. With it off, each call site costs one branch on
+ * s_pw_stats and no atomic write. One "[poll-wait]" line every 5 s: calls, spun, woke at once, parked, timed out. */
+enum { PW_CALLS, PW_SPUN, PW_WAKE_NOW, PW_PARKED, PW_TIMED_OUT, PW_N };
+static volatile long long s_pw_cnt[PW_N];
+static volatile uint64_t s_pw_t0;
+
+static SPU_NOINLINE_COLD void spu_pw_note(int k)
+{
+    __atomic_fetch_add(&s_pw_cnt[k], 1, __ATOMIC_RELAXED);
+    const uint64_t now = spu_host_ns();
+    uint64_t w = __atomic_load_n(&s_pw_t0, __ATOMIC_RELAXED);
+    if (!w) { __atomic_compare_exchange_n(&s_pw_t0, &w, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
+    if (now - w < 5000000000ull ||
+        !__atomic_compare_exchange_n(&s_pw_t0, &w, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    const double s = (double)(now - w) / 1e9;
+    long long c[PW_N];
+    for (int i = 0; i < PW_N; i++) c[i] = __atomic_exchange_n(&s_pw_cnt[i], 0, __ATOMIC_RELAXED);
+    fprintf(stderr, "[poll-wait] %.0f calls/s, spun %.0f, woke at once %.0f, parked %.0f, timed out %.0f\n",
+            (double)c[PW_CALLS] / s, (double)c[PW_SPUN] / s, (double)c[PW_WAKE_NOW] / s,
+            (double)c[PW_PARKED] / s, (double)c[PW_TIMED_OUT] / s);
 }
 
 /* (ticket - now_serving) mod 2^16 from the big-endian halfword in the high half of the 32-bit word at lock_ea. */
@@ -2210,6 +2244,7 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     const uint32_t ticket = my_ticket & 0xFFFFu;
     const uint32_t dist = spu_pw_dist(lock_ea, ticket);
     if (dist == 0 || dist >= 64) { s_pw_ep.ctx = NULL; return; }   /* served, or not a waiting ticket lock */
+    if (s_pw_stats) spu_pw_note(PW_CALLS);
 
     const uint64_t now = spu_host_ns();
     spu_pw_episode* e = &s_pw_ep;
@@ -2225,7 +2260,7 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     else e->next_ns = 0;
 
     const int spin = (now - e->start_ns < s_pw_spin_ns) || (dist == 1 && now - e->next_ns < s_pw_spin_next_ns);
-    if (spin) return;
+    if (spin) { if (s_pw_stats) spu_pw_note(PW_SPUN); return; }
 
     /* Park: no token while asleep; the lock line watched so a release wakes us. */
     spu_pw_watch w = { ctx, lock_ea, ticket, dist };
@@ -2241,8 +2276,11 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     const long seq = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST);
     const int wake_now = spu_pw_wakes(__atomic_load_n(&w.was_dist, __ATOMIC_RELAXED), spu_pw_dist(lock_ea, ticket));
     spu_lockline_unlock();
-    if (!wake_now)
-        WaitOnAddress((volatile void*)&ctx->lr_seq, (void*)&seq, sizeof seq, 16);
+    if (s_pw_stats) spu_pw_note(wake_now ? PW_WAKE_NOW : PW_PARKED);
+    if (!wake_now) {
+        const BOOL woke = WaitOnAddress((volatile void*)&ctx->lr_seq, (void*)&seq, sizeof seq, 16);
+        if (s_pw_stats && !woke) spu_pw_note(PW_TIMED_OUT);   /* the 16 ms ended with the value unchanged */
+    }
     spu_lockline_lock();
     spu_coh_watch_remove(&watch);
     spu_lockline_unlock();
@@ -2308,7 +2346,7 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
             if (ft_t1 - ft_t0 >= ps3_ft_min_ns())
                 ps3_ft_span(PS3_FT_SPU_WAIT, ctx->spu_id, SPU_RdEventStat, ctx->pc & SPU_LS_MASK, ft_t0, ft_t1);
         }
-        if (s_lrw_stats) spu_lrw_note(4, how < 0 ? 3 : how, spu_host_ns() - t0, lat);
+        if (s_lrw_stats) spu_lrw_note(LRW_DISPQ_SITE, how < 0 ? 3 : how, spu_host_ns() - t0, lat);
         if (st == 4) {   /* adaptive: this window's waiting share decides how the next waits go */
             const uint64_t now = spu_host_ns();
             if (!s_dqa_win_t0) s_dqa_win_t0 = t0;

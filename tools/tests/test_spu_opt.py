@@ -61,14 +61,17 @@ SYNTH_1090_BODY = SYNTH_BODY + """void spu_func_00001090(spu_context* ctx) {
 }
 """
 
-HAVOK_BODY = """#include "spu_recomp.h"
-void spu_func_00000100(spu_context* ctx) {
-    ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);
-    spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[28]);
-    SPU_DIRECT(ctx, 0x200, spu_func_00000200);
-    ctx->gpr[3] = spu_rdch(ctx, MFC_RdAtomicStat);
-}
-"""
+def havok_body(pc, goto=False):
+    """Round 58: a Fix 144 read whose back-edge targets pc, as SPU_DIRECT(...) or, when the chunk is merged, goto loc_."""
+    edge = f"    goto loc_{pc:08X};" if goto else f"    SPU_DIRECT(ctx, 0x{pc:X}, spu_func_{pc:08X});"
+    return ('#include "spu_recomp.h"\nvoid spu_func_00000100(spu_context* ctx) {\n'
+            '    ctx->gpr[28] = spu_rdch(ctx, SPU_RdEventStat);\n'
+            '    spu_wrch(ctx, SPU_WrEventAck, ctx->gpr[28]);\n'
+            f'{edge}\n'
+            '    ctx->gpr[3] = spu_rdch(ctx, MFC_RdAtomicStat);\n}\n')
+
+
+HAVOK_BODY = havok_body(0x1781C)     # hkpIntegrate: site 0
 
 # A decoy: the same RdEventStat read without the ack and the SPU_DIRECT that make the Fix 144 site.
 HAVOK_DECOY = """#include "spu_recomp.h"
@@ -416,18 +419,75 @@ class SpuOptTest(unittest.TestCase):
         self.assertIn("u128 spu_rdch_lr_wait(spu_context* ctx, int site);", text)
         self.assertEqual(read(dst, SHA_HAVOK[1]), HAVOK_DECOY)                  # decoy untouched
 
-    def test_lr_wait_caps_at_four_images_with_sites_in_order(self):
-        images = {SHA_HAVOK[i]: HAVOK_BODY for i in range(6)}
+    def _sites(self, dst, names):
+        out = []
+        for name in names:
+            out += re.findall(r"spu_rdch_lr_wait\(ctx, (\d+)\)", read(dst, name))
+        return out
+
+    def test_lr_wait_caps_at_sixteen_images(self):
+        images = {"spu_" + (f"{i:x}" * 64)[:64]: havok_body(0x20000 + i * 0x100) for i in range(17)}
         src = self._tree(images)
         dst = self.tmp / "dst"
         c = self._run(src, dst)
-        self.assertEqual(c["lr_wait"], 4)
-        sites = []
-        for name in sorted(images):
-            found = re.findall(r"spu_rdch_lr_wait\(ctx, (\d)\)", read(dst, name))
-            sites += found
-        self.assertEqual(sites, ["0", "1", "2", "3"])
-        self.assertEqual(read(dst, sorted(images)[4]), HAVOK_BODY)  # the fifth image is left as it was
+        self.assertEqual(c["lr_wait"], 16)
+        names = sorted(images)
+        self.assertEqual(len(self._sites(dst, names[:16])), 16)
+        self.assertEqual(read(dst, names[16]), images[names[16]])   # the seventeenth image is left as it was
+
+    def test_lr_wait_known_pcs_get_their_fixed_sites_whatever_the_directory_order(self):
+        # Reverse SHA order: the low-named image holds the hkaSpu site (0xB49C), the high-named one hkpIntegrate.
+        low, high = "spu_" + "0" * 64, "spu_" + "f" * 64
+        src = self._tree({low: havok_body(0xB49C), high: havok_body(0x1781C)})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["lr_wait"], 2)
+        self.assertEqual(self._sites(dst, [low]), ["3"])
+        self.assertEqual(self._sites(dst, [high]), ["0"])
+
+    def test_lr_wait_all_known_pcs_map_to_their_sites(self):
+        known = {0x1781C: "0", 0x11B5C: "1", 0x13E7C: "2", 0xB49C: "3"}
+        images = {f"spu_{i:064x}": havok_body(pc) for i, pc in enumerate(known)}
+        src = self._tree(images)
+        dst = self.tmp / "dst"
+        self.assertEqual(self._run(src, dst)["lr_wait"], 4)
+        for name, (pc, site) in zip(sorted(images), known.items()):
+            self.assertEqual(self._sites(dst, [name]), [site], hex(pc))
+
+    def test_lr_wait_unknown_pcs_take_extra_sites_from_four_and_never_three(self):
+        # 16 images, all with unknown targets: sites 4..15, then the last site repeats (clamped to 15). Never 3.
+        images = {f"spu_{i:064x}": havok_body(0x30000 + i * 0x40) for i in range(16)}
+        src = self._tree(images)
+        dst = self.tmp / "dst"
+        self.assertEqual(self._run(src, dst)["lr_wait"], 16)
+        sites = self._sites(dst, sorted(images))
+        self.assertEqual(sites, [str(s) for s in range(4, 16)] + ["15"] * 4)
+        self.assertNotIn("3", sites)
+        self.assertTrue(all(int(x) >= 4 for x in sites))
+
+    def test_lr_wait_unknown_pc_is_never_site_three_even_when_listed_first(self):
+        src = self._tree({"spu_" + "0" * 64: havok_body(0x40000), "spu_" + "f" * 64: havok_body(0xB49C)})
+        dst = self.tmp / "dst"
+        self.assertEqual(self._run(src, dst)["lr_wait"], 2)
+        self.assertEqual(self._sites(dst, ["spu_" + "0" * 64]), ["4"])
+        self.assertEqual(self._sites(dst, ["spu_" + "f" * 64]), ["3"])
+
+    def test_lr_wait_goto_loc_form_after_ack_matches_and_keeps_its_site(self):
+        src = self._tree({"spu_" + "a" * 64: havok_body(0x1781C, goto=True),
+                          "spu_" + "b" * 64: havok_body(0xB49C, goto=True)})
+        dst = self.tmp / "dst"
+        c = self._run(src, dst)
+        self.assertEqual(c["lr_wait"], 2)
+        self.assertEqual(self._sites(dst, ["spu_" + "a" * 64]), ["0"])
+        self.assertEqual(self._sites(dst, ["spu_" + "b" * 64]), ["3"])
+        self.assertIn("goto loc_0001781C;", read(dst, "spu_" + "a" * 64))   # the guest branch stays
+
+    def test_lr_wait_is_idempotent_for_both_target_forms(self):
+        src = self._tree({"spu_" + "a" * 64: havok_body(0x1781C), "spu_" + "b" * 64: havok_body(0x11B5C, goto=True)})
+        first, second = self.tmp / "first", self.tmp / "second"
+        self.assertEqual(self._run(src, first)["lr_wait"], 2)
+        self.assertEqual(self._run(first, second)["lr_wait"], 0)
+        self.assertEqual(snapshot(first), snapshot(second))
 
     # --- dispq native (Round 51b): Fix 112 + Fix 150 --------------------------------------------------------
 
@@ -822,17 +882,17 @@ class SpuOptTest(unittest.TestCase):
         self.assertIn("    ctx->gpr[30] = spu_ceqh(ctx->gpr[31], ctx->gpr[14]);\n", text)
         self.assertEqual(read(dst, SHA_HAVOK[1]), POLL_DECOY)
 
-    def test_poll_wait_sites_are_distinct_and_capped_at_four_images(self):
-        images = {SHA_HAVOK[i]: POLL_BODY for i in range(6)}
+    def test_poll_wait_sites_are_distinct_and_capped_at_sixteen_images(self):
+        images = {f"spu_{i:064x}": POLL_BODY for i in range(17)}
         src = self._tree(images)
         dst = self.tmp / "dst"
         c = self._run(src, dst)
-        self.assertEqual(c["poll_wait"], 4)
+        self.assertEqual(c["poll_wait"], 16)
         sites = []
         for name in sorted(images):
             sites += re.findall(r"spu_getllar_poll_wait\(ctx, (\d+),", read(dst, name))
-        self.assertEqual(sites, ["6", "7", "8", "9"])
-        self.assertEqual(read(dst, sorted(images)[4]), POLL_BODY)
+        self.assertEqual(sites, [str(s) for s in range(6, 22)])      # 6..21, all distinct
+        self.assertEqual(read(dst, sorted(images)[16]), POLL_BODY)
 
     def test_poll_wait_is_idempotent(self):
         src = self._tree({SHA_HAVOK[0]: POLL_BODY})

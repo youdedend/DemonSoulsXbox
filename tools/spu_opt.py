@@ -51,7 +51,14 @@ import re
 import sys
 from pathlib import Path
 
-LR_WAIT_MAX_IMAGES = 4
+LR_WAIT_MAX_IMAGES = 16
+# Round 58: the lr_wait site is the loop target PC (the back-edge of the Fix 144 semaphore read), never the directory
+# order. The four Havok targets have fixed sites; site 3 is hkaSpu anim sampling, the only site gated by SPU_LR_WAIT_IMG9
+# (spu_channels.c). Any other target gets the next extra site from LR_WAIT_EXTRA_FIRST, clamped to LR_WAIT_EXTRA_LAST,
+# so an unknown PC can never land on site 3. Site 16 is the dispatcher's read, reserved in the runtime (LRW_DISPQ_SITE).
+LR_WAIT_KNOWN_SITES = {0x1781C: 0, 0x11B5C: 1, 0x13E7C: 2, 0xB49C: 3}
+LR_WAIT_EXTRA_FIRST = 4
+LR_WAIT_EXTRA_LAST = 15
 RUNTIME_INCLUDE_DEFAULT = "../../runtime/spu/"
 
 SYNTH2_KEY_RE = re.compile(r"(^|[^0-9a-f])(7185893d626b4efe|336828688|14139910)([^0-9a-f]|$)", re.IGNORECASE)
@@ -77,14 +84,18 @@ INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"')
 HELPERS_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"spu_helpers\.h"')
 CONTEXT_INCLUDE_RE = re.compile(r'#\s*include\s+"([^"]*)spu_context\.h"')
 
-POLL_WAIT_MAX_IMAGES = 4
-POLL_WAIT_FIRST_SITE = 6          # lr_wait uses sites 0..3; poll_wait uses 6..9 (Fix 245)
+POLL_WAIT_MAX_IMAGES = 16
+POLL_WAIT_FIRST_SITE = 6          # Fix 245 sites 6..21 (16 images). Separate namespace from lr_wait sites 0..15.
 POLL_AI_RE = re.compile(r"^\s*ctx->gpr\[33\] = spu_ai\(ctx->gpr\[7\], 14\);\s*$")
 POLL_ROTQBY = "ctx->gpr[31] = spu_rotqby(ctx->gpr[32], ctx->gpr[33]);"
 POLL_CEQH = "ctx->gpr[30] = spu_ceqh(ctx->gpr[31], ctx->gpr[14]);"
 POLL_BRANCH_RE = re.compile(r"^(\s*)if \(ctx->gpr\[30\]\._u16\[0\] == 0\) goto (loc_[0-9A-Fa-f]+);\s*$")
 
 LR_PROTO = "u128 spu_rdch_lr_wait(spu_context* ctx, int site);"
+# Round 58: the lr_wait back-edge target, as the lifter writes it on the line after ACK_LR: SPU_DIRECT(ctx, 0x..., f), or,
+# when the chunk was merged, a goto to the loc_ label of the same PC (8 hex digits, zero-padded).
+LR_TARGET_DIRECT_RE = re.compile(r"SPU_DIRECT\(ctx, (0x[0-9A-Fa-f]+)u?, ")
+LR_TARGET_GOTO_RE = re.compile(r"^\s*goto loc_([0-9A-Fa-f]+);\s*$")
 DISPQ_PROTO = "u128 spu_rdch_dispq_wait(spu_context* ctx);"
 LIGHT_PROTO = "void spu_wrch_light(spu_context* ctx, uint32_t channel, u128 value);"
 POLL_PROTO = "void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea);"
@@ -182,15 +193,44 @@ def ensure_proto(lines, proto):
         lines.insert(last + 1, proto)
 
 
-def pass_lr_wait(lines, site):
-    """Rewrite the Fix 144 semaphore read in one image. Returns the number of replacements."""
+def _lr_target(lines, i, n):
+    """The back-edge target PC of the RdEventStat read at line i: searched on lines i+1..i+2 (the ACK, then the next
+    line, as the original window), SPU_DIRECT or goto loc_. None if absent."""
+    for j in range(i + 1, min(i + 3, n)):
+        m = LR_TARGET_DIRECT_RE.search(lines[j])
+        if m:
+            return int(m.group(1), 16)
+        m = LR_TARGET_GOTO_RE.match(lines[j])
+        if m:
+            return int(m.group(1), 16)
+    return None
+
+
+def lr_wait_site(target, state):
+    """The lr_wait site for a target PC. state is [next_extra], shared by the images of one run.
+
+    Known Havok targets have fixed sites. Any other target takes the next extra site, clamped to LR_WAIT_EXTRA_LAST,
+    and never 3 (the SPU_LR_WAIT_IMG9 site)."""
+    if target in LR_WAIT_KNOWN_SITES:
+        return LR_WAIT_KNOWN_SITES[target]
+    site = min(state[0], LR_WAIT_EXTRA_LAST)
+    state[0] = site + 1
+    return site
+
+
+def pass_lr_wait(lines, state):
+    """Rewrite the Fix 144 semaphore read in one image. Returns the number of replacements.
+
+    The site comes from the matched target PC (lr_wait_site), never from the order the images are visited in."""
     done = 0
     n = len(lines)
     for i in range(n - 1):
         if not (_is(lines[i], RDEVENT_LR) and _is(lines[i + 1], ACK_LR)):
             continue
-        if not any("SPU_DIRECT(" in lines[j] for j in range(i + 1, min(i + 3, n))):
+        target = _lr_target(lines, i, n)
+        if target is None:
             continue
+        site = lr_wait_site(target, state)
         lines[i] = f"{_indent(lines[i])}ctx->gpr[28] = spu_rdch_lr_wait(ctx, {site});"
         done += 1
     if done:
@@ -1025,15 +1065,16 @@ def optimize(src: Path, dst: Path):
         counts["synth2_clear"] += pass_synth2_clear(lines)
         _write_if_changed(source, text, lines)
 
-    # lr_wait: any image, at most LR_WAIT_MAX_IMAGES images; site = order among the matched images.
+    # lr_wait: any image, at most LR_WAIT_MAX_IMAGES images. The site is the matched target PC (lr_wait_site).
     used = 0
+    extra_state = [LR_WAIT_EXTRA_FIRST]
     for image in images:
         if used >= LR_WAIT_MAX_IMAGES:
             break
         source = image / "spu_recomp.c"
         text = source.read_text(encoding="utf-8")
         lines = text.split("\n")
-        done = pass_lr_wait(lines, used)
+        done = pass_lr_wait(lines, extra_state)
         if done:
             counts["lr_wait"] += done
             used += 1

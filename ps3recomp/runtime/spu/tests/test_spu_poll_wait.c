@@ -381,6 +381,139 @@ static void test_stress(void)
     spu_pw_cfg();
 }
 
+/* ---- 9. Round 58: the lr_wait sites (Fix 144) and the poll telemetry ----
+ * spu_rdch_lr_wait accepts sites 0..15 (site 3, image 9, only with SPU_LR_WAIT_IMG9=1); 16 (the dispatcher's read)
+ * and anything outside 0..15 fall through to the plain read. An accepted site sleeps until the reservation line
+ * changes, and that is what the test does, from another thread, after 5 ms. */
+#define LRW_EA 0x00040000u
+static void* lrw_flip_later(void* p)
+{
+    (void)p;
+    usleep(5000);
+    vm_base[LRW_EA] ^= 0x5Au;   /* the reservation line changes: the wait ends (memcmp re-poll, how 2) */
+    return NULL;
+}
+
+static void lrw_arm(void)
+{
+    reset(0);
+    memcpy(g_ctx.resv_line, vm_base + LRW_EA, 128);
+    g_ctx.resv_ea = LRW_EA;
+    g_ctx.resv_valid = 1;
+    g_ctx.event_mask = 0x400u;
+    g_ctx.event_status = 0;
+    g_ctx.stop_request = 0;
+}
+
+static void lrw_clear_counts(void)
+{
+    for (int i = 0; i < LRW_SITES; i++)
+        for (int k = 0; k < 4; k++) s_lrw_n[i][k] = 0;
+    __atomic_store_n(&s_lrw_t0, spu_host_ns(), __ATOMIC_RELAXED);   /* a fresh 5 s window: no line is printed mid-test */
+}
+
+static long long lrw_count(int site)
+{
+    long long n = 0;
+    for (int k = 0; k < 4; k++) n += s_lrw_n[site][k];
+    return n;
+}
+
+static void test_lr_wait_sites(void)
+{
+    /* the gate itself, every site, both settings of SPU_LR_WAIT_IMG9 */
+    s_lrw_img9 = 0;
+    for (int site = -2; site <= 18; site++) {
+        const int want = site >= 0 && site <= 15 && site != 3;
+        CHECK(spu_lrw_site_ok(site) == want);
+    }
+    s_lrw_img9 = 1;
+    CHECK(spu_lrw_site_ok(3) == 1);
+    CHECK(spu_lrw_site_ok(16) == 0);
+    CHECK(spu_lrw_site_ok(-1) == 0);
+    s_lrw_img9 = 0;
+
+    /* end to end: stats on, no spin, so every accepted wait goes to sleep */
+    setenv("SPU_LR_WAIT_STATS", "1", 1);
+    setenv("SPU_LR_WAIT_SPIN_US", "0", 1);
+    unsetenv("SPU_LR_WAIT");
+    unsetenv("SPU_LR_WAIT_IMG9");
+    spu_lrw_cfg();
+    CHECK(s_lrw_stats == 1);
+
+    const int accepted[] = { 0, 1, 2, 4, 15 };
+    for (unsigned a = 0; a < sizeof accepted / sizeof accepted[0]; a++) {
+        const int site = accepted[a];
+        lrw_arm();
+        lrw_clear_counts();
+        pthread_t t;
+        pthread_create(&t, NULL, lrw_flip_later, NULL);
+        (void)spu_rdch_lr_wait(&g_ctx, site);
+        pthread_join(t, NULL);
+        CHECK(lrw_count(site) == 1);                 /* one wait recorded at this site */
+        CHECK(s_lrw_n[site][2] == 1);                /* ended by the re-poll that saw the line change */
+        vm_base[LRW_EA] ^= 0x5Au;                    /* put the line back for the next site */
+    }
+
+    /* site 3: skipped by default, no wait and no record, even with the line unchanged */
+    lrw_arm();
+    lrw_clear_counts();
+    (void)spu_rdch_lr_wait(&g_ctx, 3);
+    CHECK(lrw_count(3) == 0);
+
+    /* 16 and out-of-range sites: fall through cleanly, nothing recorded */
+    const int fall[] = { 16, -1, 17 };
+    for (unsigned f = 0; f < sizeof fall / sizeof fall[0]; f++) {
+        lrw_arm();
+        lrw_clear_counts();
+        (void)spu_rdch_lr_wait(&g_ctx, fall[f]);
+        CHECK(lrw_count(fall[f] >= 0 && fall[f] < LRW_SITES ? fall[f] : 0) == 0);
+    }
+
+    /* SPU_LR_WAIT_IMG9=1 turns site 3 on */
+    s_lrw_img9 = 1;
+    lrw_arm();
+    lrw_clear_counts();
+    pthread_t t;
+    pthread_create(&t, NULL, lrw_flip_later, NULL);
+    (void)spu_rdch_lr_wait(&g_ctx, 3);
+    pthread_join(t, NULL);
+    CHECK(lrw_count(3) == 1);
+    vm_base[LRW_EA] ^= 0x5Au;
+    s_lrw_img9 = 0;
+
+    /* the dispatcher's site is a separate function's site; its stats slot is the last one */
+    CHECK(LRW_DISPQ_SITE == 16 && LRW_SITES == 17 && LRW_IMG_SITES == 16);
+
+    unsetenv("SPU_LR_WAIT_STATS");
+    unsetenv("SPU_LR_WAIT_SPIN_US");
+    s_lrw_stats = 0;
+    spu_lrw_cfg();   /* leave the defaults in place for later tests */
+}
+
+/* Round 58: the poll telemetry counts the decisions with SPU_LR_WAIT_STATS=1: one call, one park, and the 16 ms
+ * sleep ends with the value unchanged (timed out). The flag is off by default, so the counters stay at 0. */
+static void test_poll_telemetry(void)
+{
+    reset(100);
+    for (int k = 0; k < PW_N; k++) s_pw_cnt[k] = 0;
+    __atomic_store_n(&s_pw_t0, spu_host_ns(), __ATOMIC_RELAXED);
+    s_pw_spin_ns = 0;
+    s_pw_spin_next_ns = 0;
+    s_pw_stats = 1;
+    spu_getllar_poll_wait(&g_ctx, 6, 103, LOCK);      /* dist 3: parks, nothing serves it */
+    CHECK(s_pw_cnt[PW_CALLS] == 1);
+    CHECK(s_pw_cnt[PW_PARKED] == 1);
+    CHECK(s_pw_cnt[PW_TIMED_OUT] == 1);
+    CHECK(s_pw_cnt[PW_SPUN] == 0);
+    CHECK(s_pw_cnt[PW_WAKE_NOW] == 0);
+    s_pw_stats = 0;
+    for (int k = 0; k < PW_N; k++) s_pw_cnt[k] = 0;
+    spu_getllar_poll_wait(&g_ctx, 6, 103, LOCK);      /* off: no atomic writes at all */
+    CHECK(s_pw_cnt[PW_CALLS] == 0 && s_pw_cnt[PW_PARKED] == 0);
+    spu_pw_cfg();                                     /* leave the defaults in place */
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -397,6 +530,8 @@ int main(int argc, char** argv)
     test_token_while_parked();    printf("  token while parked: %d checks\n", checks); fflush(stdout);
     test_spin_defaults();         printf("  spin defaults: %d checks\n", checks); fflush(stdout);
     test_stress();                printf("  stress: %d checks\n", checks); fflush(stdout);
+    test_lr_wait_sites();         printf("  lr_wait sites: %d checks\n", checks); fflush(stdout);
+    test_poll_telemetry();        printf("  poll telemetry: %d checks\n", checks); fflush(stdout);
     printf("test_spu_poll_wait: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }
