@@ -183,6 +183,10 @@ struct EbootCandidate {
     uint64_t     size = 0;
     uint8_t      magic[20] = {};
     EbootVerdict verdict = EbootVerdict::Unknown;
+    /* Disc-image backing (PS3_ISO_PATH). Empty for a plain folder EBOOT. For an .iso candidate, path is the
+     * image itself (what launch opens) and isoPath repeats it; isoNote is the line shown on the Play card. */
+    std::string  isoPath;
+    std::string  isoNote;
 };
 
 struct ScanResult {
@@ -192,6 +196,8 @@ struct ScanResult {
     std::string readyPath;
     std::string encryptedPath;
     std::string titleId;
+    std::string isoPath;    /* the image behind readyPath (or encryptedPath); empty for a folder EBOOT */
+    std::string isoNote;
 };
 
 /* Pure path helpers: shared by the UWP picker and host unit tests. */
@@ -328,6 +334,30 @@ inline PortSettings ParseSettings(std::string const& text, PortSettings s = Port
     return s;
 }
 
+/* True for a disc-image file name: ends in ".iso" (any case), with a non-empty stem. */
+inline bool IsIsoFilename(std::string const& name) {
+    if (name.size() <= 4) return false;
+    const char* e = name.c_str() + name.size() - 4;
+    return e[0] == '.' && (((unsigned char)e[1] | 0x20) == 'i') && (((unsigned char)e[2] | 0x20) == 's')
+        && (((unsigned char)e[3] | 0x20) == 'o');
+}
+
+/* Where an extracted copy of an image would keep its game ELF: <dir>\<stem>\PS3_GAME\USRDIR\EBOOT.elf, then
+ * EBOOT.BIN. A folder probe that finds one of these skips the image, so the folder copy is the one used.
+ * Returns an empty list when isoPath is not an image. Either slash style is accepted. */
+inline std::vector<std::string> CompanionEbootPathsForIso(std::string isoPath) {
+    std::vector<std::string> out;
+    if (!IsIsoFilename(isoPath)) return out;
+    for (char& c : isoPath) if (c == '/') c = '\\';
+    const std::string noExt = isoPath.substr(0, isoPath.size() - 4);
+    const size_t sep = noExt.find_last_of('\\');
+    const std::string dir = sep == std::string::npos ? std::string() : noExt.substr(0, sep + 1);
+    const std::string stem = sep == std::string::npos ? noExt : noExt.substr(sep + 1);
+    out.push_back(dir + stem + "\\PS3_GAME\\USRDIR\\EBOOT.elf");
+    out.push_back(dir + stem + "\\PS3_GAME\\USRDIR\\EBOOT.BIN");
+    return out;
+}
+
 inline void ClassifyScan(ScanResult& s) {
     s.status = GameStatus::NotFound;
     s.readyPath.clear();
@@ -338,6 +368,17 @@ inline void ClassifyScan(ScanResult& s) {
     for (auto const& c : s.candidates)
         if (c.verdict == EbootVerdict::EncryptedSelf) { s.encryptedPath = c.path; break; }
     if (!s.encryptedPath.empty()) s.status = GameStatus::Encrypted;
+}
+
+/* Copies the image backing of the chosen candidate (ready first, else encrypted) onto the scan. Call after
+ * ClassifyScan. Leaves isoPath and isoNote empty when that candidate is a folder EBOOT. */
+inline void AttachIsoToScan(ScanResult& s) {
+    s.isoPath.clear();
+    s.isoNote.clear();
+    const std::string& chosen = !s.readyPath.empty() ? s.readyPath : s.encryptedPath;
+    if (chosen.empty()) return;
+    for (auto const& c : s.candidates)
+        if (c.path == chosen) { s.isoPath = c.isoPath; s.isoNote = c.isoNote; return; }
 }
 
 inline std::string ParamSfoPathFor(std::string const& eboot) {
@@ -678,9 +719,11 @@ public:
         if (scan_.status == GameStatus::Ready) {
             rows.push_back({ Tone::Good, "Verified PS3 PPC64 ELF  \xE2\x80\xA2  7F 45 4C 46" });
             rows.push_back({ Tone::Body, "Path      " + scan_.readyPath });
+            if (!scan_.isoPath.empty()) rows.push_back({ Tone::Body, "Image     [ISO] " + scan_.isoNote });
             rows.push_back({ Tone::Body, "Edition   " + (scan_.titleId.empty() ? std::string("BLUS30443 / Custom ELF") : scan_.titleId) });
         } else if (scan_.status == GameStatus::Encrypted) {
             rows.push_back({ Tone::Accent, "Path      " + scan_.encryptedPath });
+            if (!scan_.isoPath.empty()) rows.push_back({ Tone::Warn, "Image     [ISO] " + scan_.isoNote });
             rows.push_back({ Tone::Warn, "Encrypted PlayStation 3 SELF (53 43 45 00) detected." });
             rows.push_back({ Tone::Body, "Decrypt EBOOT.BIN to EBOOT.elf and place it in the same folder." });
         } else {

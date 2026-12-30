@@ -49,6 +49,7 @@ extern "C" void ppu_pgcls_rebuild(void);
 #ifdef PS3RECOMP_UWP
 #include "uwp_fs.h"
 #endif
+#include "ppu_iso.h"   /* PS3 disc image reader: ppu_load_elf accepts a .iso path */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
 #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
@@ -3782,8 +3783,14 @@ static uint64_t ppu_image_overlap_end(uint64_t addr, uint64_t end)
     return next;
 }
 
+/* Parses and loads an ELF image already in memory (file, sz bytes). It does not free file: the caller owns it. */
+static uint32_t ppu_load_elf_buf(uint8_t* file, long sz);
+static bool ppu_path_is_iso(const char* path);
+static uint32_t ppu_load_elf_iso(const char* path);
+
 extern "C" uint32_t ppu_load_elf(const char* path)
 {
+    if (ppu_path_is_iso(path)) return ppu_load_elf_iso(path);
     ds_boot_log_c("[boot] ELF open begin path=%s", path);
 #ifdef PS3RECOMP_UWP
     FILE* f = uwp_fopen(path, "rb");
@@ -3814,10 +3821,16 @@ extern "C" uint32_t ppu_load_elf(const char* path)
         fclose(f); free(file); return 0;
     }
     fclose(f);
+    uint32_t entry = ppu_load_elf_buf(file, sz);
+    free(file);
+    return entry;
+}
 
+static uint32_t ppu_load_elf_buf(uint8_t* file, long sz)
+{
     if (sz < 64 || memcmp(file, "\x7F""ELF", 4) != 0 || file[4] != 2 /*ELFCLASS64*/ || file[5] != 2 /*MSB*/ || be16(file + 18) != 21 /*EM_PPC64*/) {
         ds_boot_log_c("[boot] ERROR not a PS3 PPC64 big-endian ELF");
-        fprintf(stderr, "[ppu] not a 64-bit big-endian ELF\n"); free(file); return 0;
+        fprintf(stderr, "[ppu] not a 64-bit big-endian ELF\n"); return 0;
     }
     uint64_t fsz = (uint64_t)sz;
     uint32_t entry = (uint32_t)be64(file + 24);
@@ -3828,7 +3841,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
     if (!vm_base || !entry || phentsize < 56 || phoff > fsz ||
         (uint64_t)phnum * phentsize > fsz - phoff) {
         ds_boot_log_c("[boot] ERROR ELF entry/program-header table invalid");
-        free(file); return 0;
+        return 0;
     }
     g_tls_vaddr = g_tls_filesz = g_tls_memsz = 0;
     g_ppu_image_ranges.clear();
@@ -3847,7 +3860,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                 be64(ph + 16) >= 0x100000000ull ||
                 be64(ph + 40) > 0x100000000ull - be64(ph + 16)) {
                 ds_boot_log_c("[boot] ERROR ELF TLS template exceeds its bounded guest TLS region");
-                free(file); return 0;
+                return 0;
             }
             g_tls_vaddr  = (uint32_t)be64(ph + 16);
             g_tls_filesz = (uint32_t)be64(ph + 32);
@@ -3871,7 +3884,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                     i, (unsigned long long)p_offset, (unsigned long long)p_filesz, (unsigned long long)fsz);
 #ifdef PS3RECOMP_UWP
             ds_boot_log_c("[boot] ERROR ELF segment %u file range invalid", i);
-            free(file); return 0;
+            return 0;
 #else
             continue;
 #endif
@@ -3885,14 +3898,14 @@ extern "C" uint32_t ppu_load_elf(const char* path)
         if (p_filesz > p_memsz || p_vaddr >= 0x100000000ull ||
             p_memsz > 0x100000000ull - p_vaddr) {
             ds_boot_log_c("[boot] ERROR ELF segment %u exceeds 32-bit guest memory or filesz > memsz", i);
-            free(file); return 0;
+            return 0;
         }
 #ifdef PS3RECOMP_UWP
         /* Commit before memcpy/memset, not by hoping a reserved page is RAM. */
         if (p_memsz > UINT32_MAX || vm_commit((uint32_t)p_vaddr, (uint32_t)p_memsz) != CELL_OK) {
             ds_boot_log_c("[boot] ERROR ELF segment %u commit vaddr=0x%llX bytes=%llu", i,
                           (unsigned long long)p_vaddr, (unsigned long long)p_memsz);
-            free(file); return 0;
+            return 0;
         }
         ds_boot_log_c("[boot] ELF PT_LOAD %u vaddr=0x%llX bytes=%llu committed", i,
                       (unsigned long long)p_vaddr, (unsigned long long)p_memsz);
@@ -3905,14 +3918,14 @@ extern "C" uint32_t ppu_load_elf(const char* path)
          * parsing: verify every file byte and the complete zero-filled BSS. */
         if (memcmp(vm_base + (uint32_t)p_vaddr, file + p_offset, (size_t)p_filesz) != 0) {
             ds_boot_log_c("[boot] ERROR ELF segment %u RAM readback mismatch", i);
-            free(file); return 0;
+            return 0;
         }
         static const uint8_t zeros[4096] = {};
         for (uint64_t off = p_filesz; off < p_memsz;) {
             size_t bytes = (size_t)((p_memsz - off) < sizeof zeros ? (p_memsz - off) : sizeof zeros);
             if (memcmp(vm_base + (uint32_t)p_vaddr + off, zeros, bytes) != 0) {
                 ds_boot_log_c("[boot] ERROR ELF segment %u BSS readback mismatch", i);
-                free(file); return 0;
+                return 0;
             }
             off += bytes;
         }
@@ -3921,7 +3934,6 @@ extern "C" uint32_t ppu_load_elf(const char* path)
         g_ppu_image_ranges.push_back({p_vaddr, p_vaddr + (p_memsz > p_filesz ? p_memsz : p_filesz)});
         loaded++;
     }
-    free(file);
 #ifdef PS3RECOMP_UWP
     if (!loaded) { ds_boot_log_c("[boot] ERROR ELF has no loadable segments"); return 0; }
 #endif
@@ -4027,6 +4039,60 @@ extern "C" uint32_t ppu_load_elf(const char* path)
               }
           }
       } }
+    return entry;
+}
+
+/* A disc image is taken when its name ends in .iso (any case). */
+static bool ppu_path_is_iso(const char* path)
+{
+    size_t n = path ? strlen(path) : 0;
+    if (n < 4) return false;
+    const char* e = path + n - 4;
+    return e[0] == '.' && (((unsigned char)e[1] | 0x20) == 'i') && (((unsigned char)e[2] | 0x20) == 's')
+        && (((unsigned char)e[3] | 0x20) == 'o');
+}
+
+/* Loads the game ELF from a disc image: /PS3_GAME/USRDIR/EBOOT.elf, else EBOOT.BIN. The image is read whole and
+ * closed before the load, so the handle is never held across guest execution. An encrypted image needs
+ * PS3_ISO_DKEY or a .dkey beside it (ppu_iso_open_file). */
+static uint32_t ppu_load_elf_iso(const char* path)
+{
+    ppu_iso iso;
+    const char* dkey = getenv("PS3_ISO_DKEY");
+    int st = ppu_iso_open_file(&iso, path, (dkey && *dkey) ? dkey : NULL);
+    if (st != PPU_ISO_OK) {
+        ds_boot_log_c("[boot] ERROR ISO open status=%d path=%s", st, path);
+        ppu_iso_close(&iso);
+        return 0;
+    }
+    const ppu_iso_entry* e = ppu_iso_find(&iso, "/PS3_GAME/USRDIR/EBOOT.elf");
+    if (!e || e->is_dir) e = ppu_iso_find(&iso, "/PS3_GAME/USRDIR/EBOOT.BIN");
+    if (!e || e->is_dir) {
+        ds_boot_log_c("[boot] ERROR ISO has no PS3_GAME/USRDIR/EBOOT.elf or EBOOT.BIN path=%s", path);
+        ppu_iso_close(&iso);
+        return 0;
+    }
+    if (e->size < 64 || e->size > 512ull * 1024 * 1024) {
+        ds_boot_log_c("[boot] ERROR ISO EBOOT size invalid size=%llu (64 B to 512 MiB)", (unsigned long long)e->size);
+        ppu_iso_close(&iso);
+        return 0;
+    }
+    const size_t sz = (size_t)e->size;
+    uint8_t* file = (uint8_t*)malloc(sz);
+    if (!file) {
+        ds_boot_log_c("[boot] ERROR ISO malloc size=%zu errno=%d", sz, errno);
+        ppu_iso_close(&iso);
+        return 0;
+    }
+    const int64_t got = ppu_iso_read(&iso, e, 0, file, sz);
+    ppu_iso_close(&iso);
+    if (got != (int64_t)sz) {
+        ds_boot_log_c("[boot] ERROR ISO short read got=%lld want=%zu", (long long)got, sz);
+        free(file);
+        return 0;
+    }
+    uint32_t entry = ppu_load_elf_buf(file, (long)sz);
+    free(file);
     return entry;
 }
 

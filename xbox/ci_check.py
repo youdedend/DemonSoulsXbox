@@ -412,6 +412,41 @@ else:
         except OSError:
             pass
 print()
+print("== PS3 ISO mount in ppu_fs: plain and encrypted+dkey discs, cellFs ops, EBOOT, DES_MODS_DIR ==")
+# test_ppu_fs_iso.cpp includes ppu_fs.cpp and needs the lifter-generated ppu_recomp.h preamble. Both the image and the
+# .dkey it uses are written into a scratch directory; the key is synthetic and the dkey is kept out of the image's folder.
+if _cc is None:
+    print("  skip no host C++ compiler; PS3 ISO fs test not run")
+else:
+    import importlib.util as _fsi_ilu
+    import tempfile as _fsi_tmp
+    import shutil as _fsi_sh
+    _fsi_spec = _fsi_ilu.spec_from_file_location("ppu_lifter", os.path.join(ROOT, "ps3recomp", "tools", "ppu_lifter.py"))
+    _fsi_lf = _fsi_ilu.module_from_spec(_fsi_spec)
+    _fsi_spec.loader.exec_module(_fsi_lf)
+    _fsi_inc = _fsi_tmp.mkdtemp(prefix="ppu_fs_iso_inc_")
+    with open(os.path.join(_fsi_inc, "ppu_recomp.h"), "w", encoding="utf-8") as _fsi_h:
+        _fsi_h.write(_fsi_lf.HEADER_PREAMBLE)
+    _fsi_exe = os.path.join(ROOT, "ps3recomp", "runtime", "ppu", "tests", ".ppu_fs_iso_test_bin")
+    _fsi_b = subprocess.run([_cc, "-std=gnu++17", "-Wall", "-Wextra", "-I" + _fsi_inc] +
+                            ["-I" + os.path.join(ROOT, d) for d in ["ps3recomp/include", "ps3recomp/runtime/ppu",
+                                                                     "ps3recomp/runtime/ppu/tests", "xbox/ci_stub_recomp"]] +
+                            [os.path.join(ROOT, "ps3recomp", "runtime", "ppu", "tests", "test_ppu_fs_iso.cpp"),
+                             "-o", _fsi_exe, "-pthread"], capture_output=True, text=True)
+    if _fsi_b.returncode != 0:
+        check(False, "PS3 ISO fs test did not compile: " + _fsi_b.stderr.strip()[:400])
+    else:
+        _fsi_run_dir = _fsi_tmp.mkdtemp(prefix="ppu_fs_iso_")
+        _fsi_r = subprocess.run([_fsi_exe, _fsi_run_dir], capture_output=True, text=True, cwd=_fsi_run_dir)
+        check(_fsi_r.returncode == 0 and "Results: OK" in _fsi_r.stdout,
+              "PS3 ISO fs: plain and encrypted discs, cellFs ops, AioRead, DES_MODS_DIR precedence")
+        try:
+            os.remove(_fsi_exe)
+        except OSError:
+            pass
+        _fsi_sh.rmtree(_fsi_inc, ignore_errors=True)
+        _fsi_sh.rmtree(_fsi_run_dir, ignore_errors=True)
+print()
 print("== Xbox filesystem roots: custom selection and EBOOT layout ==")
 _path_test = os.path.join(XBOX, "tests", "test_xbox_paths.cpp")
 if _cc is None:

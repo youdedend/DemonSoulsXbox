@@ -1376,9 +1376,10 @@ static inline int ppu_iso_probe_eboot(ppu_iso* iso) {
     st = ppu_iso_disc_read(iso, lba, 0, sec, sizeof sec);
     if (st != PPU_ISO_OK) return st;
     kind = ppu_iso_classify_magic(sec);
-    if (kind != PPU_ISO_EBOOT_NONE) {          /* plain: the disc needs no key */
+    if (kind != PPU_ISO_EBOOT_NONE) {          /* readable as an executable: keep the current mode.
+                                                * In encrypted mode this sector is already decrypted, so the mode
+                                                * must not be cleared here (that would make every later read plain). */
         iso->eboot_kind = kind;
-        iso->encrypted = 0;
         return PPU_ISO_OK;
     }
     if (!iso->has_key) {

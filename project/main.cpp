@@ -485,6 +485,27 @@ static int run_guest(uint32_t entry, uint32_t stack_top) { return ppu_run(entry,
 #ifdef PS3RECOMP_UWP
 extern "C"
 #endif
+/* A disc image given as argv[1] (name ends in .iso) becomes PS3_ISO_PATH, unless the caller already set it
+ * (non-empty). ppu_fs.cpp mounts that disc and ppu_load_elf reads the EBOOT from it. */
+static void ps3_iso_path_from_argv(const char* arg)
+{
+    if (!arg) return;
+    const size_t n = strlen(arg);
+    if (n < 4) return;
+    const char* e = arg + n - 4;
+    const bool is_iso = e[0] == '.' && (((unsigned char)e[1] | 0x20) == 'i') && (((unsigned char)e[2] | 0x20) == 's')
+                     && (((unsigned char)e[3] | 0x20) == 'o');
+    if (!is_iso) return;
+    const char* cur = getenv("PS3_ISO_PATH");
+    if (cur && *cur) return;
+#ifdef _WIN32
+    _putenv_s("PS3_ISO_PATH", arg);
+#else
+    setenv("PS3_ISO_PATH", arg, 1);
+#endif
+    ds_boot_log_c("[boot] PS3_ISO_PATH set from argv: %s", arg);
+}
+
 int main(int argc, char** argv)
 {
     ds_boot_log_c("[boot] ds_boot_main entry argc=%d lifted_functions=%llu", argc,
@@ -512,6 +533,7 @@ int main(int argc, char** argv)
 #endif
 
     printf("=== ps3recomp game runner ===\n");
+    ps3_iso_path_from_argv(argv[1]);
     derive_vfs_root(argv[1]);
     ds_boot_log_c("[boot] args EBOOT=%s VFS root=%s", argv[1], ppu_vfs_root);
 #ifdef PS3RECOMP_UWP

@@ -64,6 +64,7 @@
 #include "../ps3recomp/libs/input/cellPad.h"  /* cellPad_silence_all_rumble (PLM) */
 #include "../ps3recomp/libs/video/rsx_d3d12_backend.h" /* Trim on PLM suspend */
 #include "uwp_fs.h"     /* uwp_fs_probe_usb: AppContainer-legal USB probing */
+#include "../ps3recomp/runtime/ppu/ppu_iso.h"  /* disc image reader: .iso scan, probe and EBOOT header */
 
 using namespace winrt::Windows::ApplicationModel::Core;
 using namespace winrt::Windows::UI::Core;
@@ -1481,6 +1482,7 @@ void XboxShell::clear_shader_cache() {
 
 void XboxShell::backup_saves() {
     try {
+        /* An image-backed launch names the .iso itself; its folder decides the storage root, as for a folder EBOOT. */
         std::string const eboot = m_ui.scan().readyPath;
         if (eboot.empty()) {
             m_ui.SetSaveBackupStatus("Select a game first");
@@ -1537,6 +1539,118 @@ void XboxShell::refresh_browser(std::string path) {
     m_ui.SetBrowserState(std::move(path), std::move(entries), std::move(status));
 }
 
+/* ---- disc images (*.iso, launched through PS3_ISO_PATH) ----
+ * The reader is ppu_iso.h: it opens through CreateFile2FromAppW and reads with ReadFile, the same calls the rest
+ * of the shell's UWP-legal file access uses. Nothing here reads the whole image into memory. */
+
+/* The game ELF inside an open image: EBOOT.elf first, then EBOOT.BIN, as ppu_load_elf reads them. */
+static const ppu_iso_entry* iso_find_eboot(ppu_iso const* iso) {
+    const ppu_iso_entry* e = ppu_iso_find(iso, "/PS3_GAME/USRDIR/EBOOT.elf");
+    if (!e || e->is_dir) e = ppu_iso_find(iso, "/PS3_GAME/USRDIR/EBOOT.BIN");
+    return (e && !e->is_dir) ? e : nullptr;
+}
+
+/* The first 20 bytes of an image's game ELF, for the launch-time ELF check (begin_launch). */
+static bool iso_eboot_header(std::string const& isoPath, unsigned char (&out)[20]) {
+    ppu_iso iso;
+    bool ok = false;
+    ppu_iso_open_file(&iso, isoPath.c_str(), nullptr);
+    const ppu_iso_entry* e = iso_find_eboot(&iso);
+    if (e && e->size >= 20 && ppu_iso_read(&iso, e, 0, out, 20) == 20) ok = true;
+    ppu_iso_close(&iso);
+    return ok;
+}
+
+/* Top-level *.iso files in one folder, as (path, size). FindFirstFileExFromAppW keeps the AppContainer token legal. */
+static void find_iso_images(std::string const& root, std::vector<std::pair<std::string, uint64_t>>& out) {
+    std::wstring const base = s2w(root);
+    if (base.empty()) return;
+    std::wstring const pattern = base + (base.back() == L'\\' ? L"*.iso" : L"\\*.iso");
+    WIN32_FIND_DATAW fd{};
+    HANDLE const find = FindFirstFileExFromAppW(pattern.c_str(), FindExInfoBasic, &fd,
+        FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::string const name = ws2s(fd.cFileName);
+        if (!xbox::ui::IsIsoFilename(name)) continue;
+        uint64_t const size = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+        out.push_back({ root + (root.back() == '\\' ? "" : "\\") + name, size });
+        if (out.size() >= 16) break;
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+/* One probed image: the scan candidate and, when readable, the title ID from its PARAM.SFO. */
+struct IsoProbe {
+    xbox::ui::EbootCandidate cand;
+    std::string titleId;
+};
+
+/* Probes one image. path is the .iso itself (what launch opens), isoPath repeats it, the verdict comes from the
+ * game ELF's magic, and isoNote is the Play card line. ppu_iso_open_file looks for a .dkey beside an encrypted image. */
+static IsoProbe probe_iso_image(std::string const& isoPath, uint64_t isoSize) {
+    IsoProbe out;
+    xbox::ui::EbootCandidate& c = out.cand;
+    c.path = isoPath;
+    c.isoPath = isoPath;
+    c.size = isoSize;
+    ppu_iso iso;
+    const int st = ppu_iso_open_file(&iso, isoPath.c_str(), nullptr);
+    const ppu_iso_entry* e = (st == PPU_ISO_OK || st == PPU_ISO_ERR_NEED_KEY) ? iso_find_eboot(&iso) : nullptr;
+    if (e && ppu_iso_read(&iso, e, 0, c.magic, 20) == 20) {
+        c.verdict = xbox::ui::ClassifyMagic(c.magic);
+    }
+    if (c.verdict == xbox::ui::EbootVerdict::ValidElf)
+        c.isoNote = "game ELF inside the image";
+    else if (c.verdict == xbox::ui::EbootVerdict::EncryptedSelf)
+        c.isoNote = "encrypted SELF inside the image: decrypt it first";
+    else if (st == PPU_ISO_ERR_NEED_KEY)
+        c.isoNote = "encrypted image: place a .dkey beside it";
+    else if (st != PPU_ISO_OK)
+        c.isoNote = "image could not be opened (status " + std::to_string(st) + ")";
+    else
+        c.isoNote = "no EBOOT.elf or EBOOT.BIN in the image";
+    if (c.verdict == xbox::ui::EbootVerdict::ValidElf) {
+        const ppu_iso_entry* sfo = ppu_iso_find(&iso, "/PARAM.SFO");
+        if (sfo && !sfo->is_dir && sfo->size > 0 && sfo->size <= 64 * 1024) {
+            std::vector<uint8_t> b((size_t)sfo->size);
+            if (ppu_iso_read(&iso, sfo, 0, b.data(), b.size()) == (int64_t)b.size())
+                out.titleId = xbox::ui::ParseSfoTitleId(b);
+        }
+    }
+    ppu_iso_close(&iso);
+    bootlog("ds_boot: image probe %s -> %s (%s)", isoPath.c_str(),
+            c.verdict == xbox::ui::EbootVerdict::ValidElf ? "ELF" :
+            c.verdict == xbox::ui::EbootVerdict::EncryptedSelf ? "ENCRYPTED" : "not launchable",
+            c.isoNote.c_str());
+    return out;
+}
+
+/* Every image under the given roots, probed. An image is skipped when a folder copy of it is already in the
+ * folder hits (its extracted EBOOT sits beside it), so the folder copy is the one used. */
+static std::vector<IsoProbe> probe_iso_images(std::vector<std::string> const& roots, EbootScan const& folderHits) {
+    std::vector<std::pair<std::string, uint64_t>> images;
+    for (auto const& r : roots) find_iso_images(r, images);
+    std::vector<std::string> seen;
+    std::vector<IsoProbe> out;
+    for (auto const& img : images) {
+        const std::string key = xbox::paths::LowerAscii(img.first);
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+        seen.push_back(key);
+        bool folderCopy = false;
+        for (auto const& comp : xbox::ui::CompanionEbootPathsForIso(img.first))
+            for (auto const& h : folderHits.hits)
+                if (_stricmp(ws2s(h.path).c_str(), comp.c_str()) == 0) folderCopy = true;
+        if (folderCopy) {
+            bootlog("ds_boot: image %s skipped: a folder copy of its EBOOT was found", img.first.c_str());
+            continue;
+        }
+        out.push_back(probe_iso_image(img.first, img.second));
+    }
+    return out;
+}
+
 /* Re-probes the storage roots and game images. Runs at Load and on every X
  * press, so a USB drive plugged in mid-session is found without a restart. */
 void XboxShell::refresh_scan() {
@@ -1580,6 +1694,10 @@ void XboxShell::refresh_scan() {
     };
     probeRoots(activeRoots);
     EbootScan found = scan_roots(wideRoots(activeRoots));
+    /* Disc images (*.iso) in the same roots. A custom folder holding only an image still counts as a hit. */
+    std::vector<std::string> activePaths;
+    for (auto const& n : activeRoots) activePaths.push_back(n.second);
+    std::vector<IsoProbe> isoFound = probe_iso_images(activePaths, found);
 
     if (!m_customGameFolder.empty()) {
         ScanResult customOnly;
@@ -1590,6 +1708,7 @@ void XboxShell::refresh_scan() {
             c.verdict = xbox::ui::ClassifyMagic(c.magic);
             customOnly.candidates.push_back(std::move(c));
         }
+        for (auto const& p : isoFound) customOnly.candidates.push_back(p.cand);
         xbox::ui::ClassifyScan(customOnly);
         if (customOnly.status == xbox::ui::GameStatus::NotFound) {
             std::vector<Named> fallback = autoRoots();
@@ -1597,6 +1716,10 @@ void XboxShell::refresh_scan() {
             probeRoots(fallback);
             EbootScan autoFound = scan_roots(wideRoots(fallback));
             found.hits.insert(found.hits.end(), autoFound.hits.begin(), autoFound.hits.end());
+            std::vector<std::string> fallbackPaths;
+            for (auto const& n : fallback) fallbackPaths.push_back(n.second);
+            std::vector<IsoProbe> autoIso = probe_iso_images(fallbackPaths, found);
+            isoFound.insert(isoFound.end(), autoIso.begin(), autoIso.end());
         }
     }
 
@@ -1608,10 +1731,17 @@ void XboxShell::refresh_scan() {
         c.verdict = xbox::ui::ClassifyMagic(c.magic);
         s.candidates.push_back(c);
     }
+    for (auto const& p : isoFound) s.candidates.push_back(p.cand);
     xbox::ui::ClassifyScan(s);
+    xbox::ui::AttachIsoToScan(s);
     if (!s.readyPath.empty()) {
+        /* An image-backed ready candidate takes its title from the image's PARAM.SFO. */
+        const IsoProbe* isoReady = nullptr;
+        for (auto const& p : isoFound) if (p.cand.path == s.readyPath) isoReady = &p;
         std::vector<uint8_t> sfo;
-        if (app_read_bytes(s2w(xbox::ui::ParamSfoPathFor(s.readyPath)), sfo, 64 * 1024))
+        if (isoReady)
+            s.titleId = isoReady->titleId;
+        else if (app_read_bytes(s2w(xbox::ui::ParamSfoPathFor(s.readyPath)), sfo, 64 * 1024))
             s.titleId = xbox::ui::ParseSfoTitleId(sfo);
     }
     const char* status = s.status == xbox::ui::GameStatus::Ready ? "READY" :
@@ -1728,7 +1858,9 @@ void XboxShell::begin_launch(std::string const& eboot, bool diagnostic) {
         return;
     }
     unsigned char header[20] = {};
-    if (!app_read_elf_header(s2w(eboot), header) ||
+    const bool headerRead = xbox::ui::IsIsoFilename(eboot) ? iso_eboot_header(eboot, header)
+                                                           : app_read_elf_header(s2w(eboot), header);
+    if (!headerRead ||
         xbox::ui::ClassifyMagic(header) != xbox::ui::EbootVerdict::ValidElf) {
         bootlog("ds_boot: ERROR launch blocked: image is not a PS3 PPC64 big-endian ELF");
         return;
@@ -2268,7 +2400,10 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
      * USRDIR, and custom scans can fall back to a different game). */
     std::string root_base = xbox::paths::SelectStorageRootForEboot(
         m_customGameFolder, usb_root, F, eboot_path);
-    std::string const vfs_root = xbox::paths::VfsRootForEboot(eboot_path);
+    /* An image is the disc: its VFS root is the folder that holds it. A folder EBOOT keeps the old rule. */
+    const bool isoLaunch = xbox::ui::IsIsoFilename(eboot_path);
+    std::string const vfs_root = isoLaunch ? xbox::paths::ParentPath(eboot_path)
+                                           : xbox::paths::VfsRootForEboot(eboot_path);
     bootlog("ds_boot: storage root = %s; EBOOT VFS root = %s",
             root_base.c_str(), vfs_root.c_str());
     def("PS3_HDD0_ROOT", (root_base + "\\hdd0").c_str());
@@ -2276,6 +2411,11 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     def("PS3_DEV_FLASH", (root_base + "\\no_flash").c_str());
     def("PS3_GAMEDATA_ROOT", (root_base + "\\gamedata").c_str());
     def("PS3_VFS_ROOT", vfs_root.c_str());
+    /* PS3_ISO_PATH mounts the image (ppu_fs.cpp) and ppu_load_elf reads its EBOOT. Set it for an image launch and
+     * clear it for a folder launch, so a stale image from an earlier pick never shadows this game's disc. An empty
+     * value counts as unset. Written directly rather than with def(), so an old value is replaced. */
+    _putenv_s("PS3_ISO_PATH", isoLaunch ? eboot_path.c_str() : "");
+    bootlog("ds_boot: disc image = %s", isoLaunch ? eboot_path.c_str() : "(none, folder launch)");
 
     for (char const* k : { "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT" }) {
         char const* d = getenv(k);

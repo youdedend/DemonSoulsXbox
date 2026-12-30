@@ -932,6 +932,15 @@ void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     Text(I, m.StatusHeadline(), statusPill.l + 46.0f, statusPill.t + 9.0f, 330.0f, 30.0f,
          21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, stateColor, false, false, true);
 
+    /* Disc-image badge: the chosen game is an .iso (PS3_ISO_PATH mounts it). */
+    if (!m.scan().isoPath.empty()) {
+        const Rect isoBadge = { statusPill.r + 12.0f, statusPill.t, statusPill.r + 112.0f, statusPill.b };
+        FillRound(I, isoBadge, 23.0f, th.surfaceElevated, 0.88f);
+        Outline(I, isoBadge, 23.0f, th.accent, 1.4f, 0.95f);
+        Text(I, "[ISO]", isoBadge.l + 14.0f, isoBadge.t + 9.0f, 84.0f, 30.0f,
+             19.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
+    }
+
     /* Detailed Game Image Diagnostics */
     float dy = 436.0f;
     for (Row const& r : m.HomeDetail()) {

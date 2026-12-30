@@ -671,6 +671,82 @@ int main() {
         CHECK(m.HomeDetail()[0].tone == Tone::Bad, "dry-run failure renders red");
     }
 
+    {
+        /* Disc-image (PS3_ISO_PATH) launcher support. */
+        CHECK(IsIsoFilename("Game.iso"), "IsIsoFilename: lowercase .iso");
+        CHECK(IsIsoFilename("GAME.ISO"), "IsIsoFilename: upper-case .ISO");
+        CHECK(IsIsoFilename("Dir.v2 Game.Iso"), "IsIsoFilename: mixed case with dots in the stem");
+        CHECK(!IsIsoFilename(".iso"), "IsIsoFilename: bare .iso has no stem");
+        CHECK(!IsIsoFilename("Game.isox"), "IsIsoFilename: rejects .isox");
+        CHECK(!IsIsoFilename("Game.iso.bak"), "IsIsoFilename: rejects .iso.bak");
+        CHECK(!IsIsoFilename("EBOOT.elf"), "IsIsoFilename: rejects an ELF");
+        CHECK(!IsIsoFilename(""), "IsIsoFilename: empty name");
+
+        auto comp = CompanionEbootPathsForIso("D:/Games/Foo.iso");
+        CHECK(comp.size() == 2, "companion: two EBOOT probe paths for an image");
+        CHECK(comp.size() == 2 && comp[0] == "D:\\Games\\Foo\\PS3_GAME\\USRDIR\\EBOOT.elf",
+              "companion: EBOOT.elf first, slashes normalised");
+        CHECK(comp.size() == 2 && comp[1] == "D:\\Games\\Foo\\PS3_GAME\\USRDIR\\EBOOT.BIN",
+              "companion: EBOOT.BIN second");
+        auto bare = CompanionEbootPathsForIso("Foo.iso");
+        CHECK(bare.size() == 2 && bare[0] == "Foo\\PS3_GAME\\USRDIR\\EBOOT.elf",
+              "companion: image with no folder");
+        CHECK(CompanionEbootPathsForIso("D:\\Games\\Foo.bin").empty(),
+              "companion: a non-image yields no paths");
+
+        EbootCandidate fresh;
+        ScanResult freshScan;
+        CHECK(fresh.isoPath.empty() && fresh.isoNote.empty() && freshScan.isoPath.empty() && freshScan.isoNote.empty(),
+              "ISO fields default to empty on candidates and scans");
+
+        EbootCandidate iso = Elf("D:\\Games\\Foo.iso");
+        iso.isoPath = "D:\\Games\\Foo.iso";
+        iso.isoNote = "PS3_GAME/USRDIR/EBOOT.elf in image";
+        ScanResult isoScan;
+        isoScan.candidates = { iso };
+        ClassifyScan(isoScan);
+        AttachIsoToScan(isoScan);
+        CHECK(isoScan.status == GameStatus::Ready && isoScan.readyPath == "D:\\Games\\Foo.iso",
+              "ISO candidate with ELF magic is Ready with the image as readyPath");
+        CHECK(isoScan.isoPath == "D:\\Games\\Foo.iso" && !isoScan.isoNote.empty(),
+              "AttachIsoToScan copies the image backing onto the scan");
+        ScanResult isoRows = isoScan;
+        isoRows.titleId = "BLUS30443";
+        {
+            UiModel m;
+            m.SetScan(isoRows);
+            bool sawIso = false;
+            for (auto const& r : m.HomeDetail())
+                if (r.text.find("[ISO]") != std::string::npos) sawIso = true;
+            CHECK(sawIso, "Play card shows the [ISO] indicator for an ISO-backed ready image");
+        }
+
+        ScanResult folderScan;
+        folderScan.candidates = { Elf("D:\\Games\\Foo\\PS3_GAME\\USRDIR\\EBOOT.elf") };
+        ClassifyScan(folderScan);
+        AttachIsoToScan(folderScan);
+        CHECK(folderScan.status == GameStatus::Ready && folderScan.isoPath.empty() && folderScan.isoNote.empty(),
+              "folder EBOOT keeps empty ISO fields");
+        {
+            UiModel m;
+            m.SetScan(folderScan);
+            bool sawIso = false;
+            for (auto const& r : m.HomeDetail())
+                if (r.text.find("[ISO]") != std::string::npos) sawIso = true;
+            CHECK(!sawIso, "Play card shows no [ISO] indicator for a folder EBOOT");
+        }
+
+        ScanResult encIso;
+        EbootCandidate encC = Self("E:\\Games\\Bar.iso");
+        encC.isoPath = "E:\\Games\\Bar.iso";
+        encC.isoNote = "encrypted SELF in image";
+        encIso.candidates = { encC };
+        ClassifyScan(encIso);
+        AttachIsoToScan(encIso);
+        CHECK(encIso.status == GameStatus::Encrypted && encIso.isoPath == "E:\\Games\\Bar.iso",
+              "encrypted ISO candidate keeps its image backing");
+    }
+
     if (failures) {
         std::printf("\nUI MODEL TEST FAILED (%d of %d)\n", failures, checks);
         return 1;
