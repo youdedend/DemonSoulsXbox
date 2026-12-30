@@ -651,6 +651,114 @@ static void test_cb_hits(void)
     spu_lockline_unlock();
 }
 
+/* ---- 14. Round 60: a lock given as an SPU local-store address (the scratch line 0x3F900 + 0x40) resolves to the
+ *          main-memory line the reservation fetched, ctx->resv_ea = 0x50000, so its release wakes the waiter. ---- */
+#define LS_RESV_EA 0x00050000u   /* the main-memory line the GETLLAR fetched */
+#define LS_LINE_EA 0x00050040u   /* the lock: offset 0x40 of that line */
+#define LS_LOCK_EA 0x0003F940u   /* the same halfword as an SPU LS address: scratch line 0x3F900 + 0x40 */
+
+typedef struct { uint32_t ticket; atomic_int done; } ls_arg;
+
+static void* ls_waiter(void* p)
+{
+    ls_arg* a = (ls_arg*)p;
+    for (;;) {
+        const uint32_t now = ((uint32_t)vm_base[LS_LINE_EA] << 8) | (uint32_t)vm_base[LS_LINE_EA + 1];
+        if ((uint16_t)(a->ticket - now) == 0) break;
+        spu_getllar_poll_wait(&g_ctx, 9, a->ticket, LS_LOCK_EA);
+    }
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+/* The state a GETLLAR leaves: the line in main memory with now_serving at offset 0x40, mirrored into resv_line and
+ * the LS scratch line. A DIFFERENT halfword sits at the LS address in guest memory (0x3F940 = the ELF text a real VM
+ * would read if the address were used as an EA). ls_xor corrupts the LS copy to force a false match. */
+static void ls_setup(uint16_t serving, uint8_t ls_xor)
+{
+    reset(0);
+    set_serving_at(LS_LINE_EA, serving);
+    memcpy(g_ctx.resv_line, vm_base + LS_RESV_EA, 128);
+    memcpy(g_ctx.ls + 0x3F900, g_ctx.resv_line, 128);
+    g_ctx.ls[0x3F940] ^= ls_xor;
+    g_ctx.resv_ea = LS_RESV_EA;
+    vm_base[LS_LOCK_EA] = 0x12;                            /* a halfword that is not now_serving */
+    vm_base[LS_LOCK_EA + 1] = 0x34;
+}
+
+static void test_ls_resolve_and_wake(void)
+{
+    ls_setup(100, 0);
+    spu_pw_cfg();                                          /* defaults (stats per env) */
+    CHECK(spu_pw_resolve_ea(&g_ctx, LS_LOCK_EA) == LS_LINE_EA);
+    CHECK(spu_pw_dist(LS_LINE_EA, 103) == 3);
+    const uint32_t saved_max = s_pw_max_ms;
+    s_pw_max_ms = 2000;                                    /* only a callback can end the sleep */
+    s_pw_stats = 1;
+    for (int k = 0; k < PW_N; k++) s_pw_cnt[k] = 0;
+    s_pw_ep.ctx = NULL;
+    pthread_t t;
+    ls_arg a = { 103, 0 };
+    atomic_store(&a.done, 0);
+    pthread_create(&t, NULL, ls_waiter, &a);
+    usleep(60000);                                         /* spun 20 us, now parked on the resolved line */
+    const uint32_t seq0 = lr_seq_now();
+    const double t0 = now_s();
+    set_serving_at(LS_LINE_EA, 103);                       /* release at the EA the LS address names */
+    CHECK(wait_flag(&a.done, 5.0));
+    pthread_join(t, NULL);
+    CHECK(now_s() - t0 < 0.5);
+    CHECK(lr_seq_now() != seq0);                           /* the callback bumped lr_seq: a real wake */
+    CHECK(s_pw_cnt[PW_PARKED] == 1);
+    CHECK(s_pw_cnt[PW_TIMED_OUT] == 0);                    /* zero timeouts: woken by the release */
+    s_pw_max_ms = saved_max;
+    s_pw_stats = 0;
+}
+
+/* ---- 15. Round 60: an LS address whose halfword is not the GETLLAR line's snapshot is a false match: the call returns
+ *          at once, parks nothing and leaves the episode alone. ---- */
+static void test_ls_false_match(void)
+{
+    ls_setup(100, 0x55);                                   /* the LS copy differs from resv_line[0x40] */
+    spu_pw_cfg();
+    s_pw_stats = 1;
+    for (int k = 0; k < PW_N; k++) s_pw_cnt[k] = 0;
+    s_pw_ep.ctx = NULL;
+    const uint32_t seq0 = lr_seq_now();
+    const double t0 = now_s();
+    spu_getllar_poll_wait(&g_ctx, 9, 103, LS_LOCK_EA);
+    CHECK(now_s() - t0 < 0.005);
+    CHECK(lr_seq_now() == seq0);
+    CHECK(s_pw_ep.ctx == NULL);                            /* the episode was not touched */
+    CHECK(s_pw_cnt[PW_CALLS] == 0 && s_pw_cnt[PW_SPUN] == 0 && s_pw_cnt[PW_PARKED] == 0);
+    s_pw_stats = 0;
+}
+
+/* ---- 16. Round 60: a real guest VM (ppu_vm_size set) with no reservation line: a low address is ELF text, never a lock.
+ *          The guest bytes there say ticket 3 away, so a read would park; nothing is read or parked. ---- */
+static void test_low_ea_real_vm_guard(void)
+{
+    reset(100);
+    g_ctx.resv_ea = 0;
+    vm_base[LS_LOCK_EA] = 0x00;
+    vm_base[LS_LOCK_EA + 1] = 0x64;                        /* 100: dist 3 for ticket 103 if it were read */
+    spu_pw_cfg();
+    s_pw_stats = 1;
+    for (int k = 0; k < PW_N; k++) s_pw_cnt[k] = 0;
+    s_pw_ep.ctx = NULL;
+    const uint32_t saved_vm = ppu_vm_size;
+    ppu_vm_size = (uint32_t)sizeof g_guest_mem;
+    const uint32_t seq0 = lr_seq_now();
+    const double t0 = now_s();
+    spu_getllar_poll_wait(&g_ctx, 9, 103, LS_LOCK_EA);
+    CHECK(now_s() - t0 < 0.005);
+    CHECK(lr_seq_now() == seq0);
+    CHECK(s_pw_ep.ctx == NULL);
+    CHECK(s_pw_cnt[PW_CALLS] == 0 && s_pw_cnt[PW_PARKED] == 0 && s_pw_cnt[PW_TIMED_OUT] == 0);
+    ppu_vm_size = saved_vm;                                /* restored: the host tests below run with 0 */
+    s_pw_stats = 0;
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -673,6 +781,9 @@ int main(int argc, char** argv)
     test_poll_cap();              printf("  poll cap: %d checks\n", checks); fflush(stdout);
     test_lr_spin_default();       printf("  lr spin default: %d checks\n", checks); fflush(stdout);
     test_cb_hits();               printf("  cb hits: %d checks\n", checks); fflush(stdout);
+    test_ls_resolve_and_wake();   printf("  ls resolve and wake: %d checks\n", checks); fflush(stdout);
+    test_ls_false_match();        printf("  ls false match: %d checks\n", checks); fflush(stdout);
+    test_low_ea_real_vm_guard();  printf("  low ea real vm guard: %d checks\n", checks); fflush(stdout);
     printf("test_spu_poll_wait: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }

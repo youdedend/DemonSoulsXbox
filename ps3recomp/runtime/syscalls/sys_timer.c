@@ -214,6 +214,40 @@ static uint64_t usleep_poll_cap_us(void)
     }
     return (uint64_t)v;
 }
+/* Round 60: DES_USLEEP_POLL_SLEEP_US, the sleep that replaces the spin once a poll streak is long. HighGraphics
+ * polls sys_timer_usleep(30) 275,801 times in 10 s (4.9-6.7 ms a frame) and burned ~30-35% of a Zen 2 core while the
+ * dispatcher, Havok and ChrInsManThread ran on the same 3 cores. Default 100 us under PS3RECOMP_UWP, 0 (spin only)
+ * elsewhere, clamped to 1000 us. 0 keeps the spin. */
+static uint64_t usleep_poll_sleep_us(void)
+{
+    static long v = -1;
+    if (v < 0) {
+        const char* e = getenv("DES_USLEEP_POLL_SLEEP_US");
+#ifdef PS3RECOMP_UWP
+        v = e ? atol(e) : 100;
+#else
+        v = e ? atol(e) : 0;
+#endif
+        if (v < 0) v = 0;
+        if (v > 1000) v = 1000;
+    }
+    return (uint64_t)v;
+}
+/* Round 60: one high-resolution waitable timer per thread for the poll sleep. The shared timer from usleep_timer()
+ * cannot be used here: every poll would re-arm it, and a later SetWaitableTimer moves the due time of the sleeper that
+ * armed it first, so under several polling threads a sleep could be pushed back indefinitely. The handle is created
+ * lazily and not closed at thread exit (a few handles per process, one per thread that polls). NULL = no high-res
+ * timer on this system: the caller yields instead. */
+static HANDLE usleep_poll_timer(void)
+{
+    static _Thread_local HANDLE tls_timer;
+    static _Thread_local int tls_tried;
+    if (!tls_tried) {
+        tls_tried = 1;
+        tls_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+    return tls_timer;
+}
 static HANDLE usleep_timer(int* high_res)
 {
     if (!s_usleep_made) {
@@ -446,6 +480,23 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
         if (poll_mode) {
             if (qpc_start.QuadPart - tls_last_end <= qpc_freq / 20000) tls_poll_streak++;   /* <= 50 us apart */
             else tls_poll_streak = 0;
+            /* Round 60: a long streak sleeps instead of spinning. The streak survives the sleep (tls_last_end is set after
+             * it), so the guest's next usleep(30), 1-2 us later, is still a poll. Shorter streaks keep the spin below. */
+            const uint64_t psleep = usleep_poll_sleep_us();
+            if (psleep > 0 && tls_poll_streak >= 8) {
+                HANDLE pt = usleep_poll_timer();
+                if (pt) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -((LONGLONG)psleep * 10);   /* 100 ns units, relative */
+                    SetWaitableTimer(pt, &due, 0, NULL, NULL, FALSE);
+                    WaitForSingleObject(pt, INFINITE);
+                } else {
+                    SwitchToThread();
+                }
+                QueryPerformanceCounter(&qpc_now);
+                tls_last_end = qpc_now.QuadPart;
+                return CELL_OK;
+            }
             const int64_t qpc_poll_deadline = qpc_start.QuadPart +
                 (int64_t)((poll_cap * (uint64_t)qpc_freq) / 1000000ULL);
             for (;;) {

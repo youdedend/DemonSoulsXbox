@@ -2259,6 +2259,33 @@ typedef struct spu_pw_episode {
 } spu_pw_episode;
 static _Thread_local spu_pw_episode s_pw_ep;
 
+/* Round 60: the main-memory EA of the lock line. A lock given as a 256 KiB local-store address (the scratch line
+ * 0x3F900 + 0x40 that GETLLAR fills) is resolved through the line the reservation fetched (ctx->resv_ea), and only
+ * when the LS halfword is the snapshot of that line; otherwise the address is not the lock and the call returns
+ * (0 = skip). Round 59's [poll-wait-to] showed ea=0x0003F940, which is read-only ELF text in a real VM, never
+ * woken (cb=0). In a host test (ppu_vm_size == 0) LS-range addresses without a reservation pass through. */
+extern uint32_t ppu_vm_size;
+static inline uint32_t spu_pw_resolve_ea(const spu_context* ctx, uint32_t lock_ea)
+{
+    if (lock_ea < 0x40000u) {
+        if (ctx->resv_ea >= 0x40000u) {
+            const uint32_t ls_off = lock_ea & 0x3FFFEu;
+            const uint32_t ln_off = lock_ea & 126u;
+            const uint32_t ls_hw = ((uint32_t)ctx->ls[ls_off] << 8) | (uint32_t)ctx->ls[ls_off + 1];
+            const uint32_t rv_hw = ((uint32_t)ctx->resv_line[ln_off] << 8) | (uint32_t)ctx->resv_line[ln_off + 1];
+            if (ls_hw != rv_hw) return 0u;               /* not the GETLLAR line: a false match, never spin or sleep */
+            const uint32_t resolved = (ctx->resv_ea & ~127u) | ln_off;
+            if (ppu_vm_size != 0 && resolved + 2u > ppu_vm_size) return 0u;
+            return resolved;
+        }
+        if (ppu_vm_size != 0) return 0u;                 /* a real guest VM: low addresses are ELF/low memory, never a lock */
+        return lock_ea & ~1u;                            /* host test: a plain 1 MiB guest buffer */
+    }
+    if (ppu_vm_size != 0 && lock_ea + 2u > ppu_vm_size) return 0u;
+    return lock_ea & ~1u;
+}
+static volatile int s_pw_skip_logged, s_pw_ls_logged;   /* Round 60: diagnostics, first 8 each, stats only */
+
 void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea);
 void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea)
 {
@@ -2267,15 +2294,25 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     if (!ctx || !vm_base || yz_lockstep_enabled()) return;
 
     const uint32_t ticket = my_ticket & 0xFFFFu;
-    const uint32_t dist = spu_pw_dist(lock_ea, ticket);
+    const uint32_t ea = spu_pw_resolve_ea(ctx, lock_ea);   /* Round 60: LS address -> the main-memory line it names */
+    if (!ea) {
+        if (s_pw_stats && __atomic_fetch_add(&s_pw_skip_logged, 1, __ATOMIC_RELAXED) < 8)
+            fprintf(stderr, "[poll-wait-skip] site=%d lsa=0x%05X resv_ea=0x%08X ticket=%u\n",
+                    site, lock_ea, ctx->resv_ea, my_ticket & 0xFFFFu);
+        return;   /* no lock here: nothing parked, the episode untouched */
+    }
+    const uint32_t dist = spu_pw_dist(ea, ticket);
+    if (s_pw_stats && lock_ea < 0x40000u && ea >= 0x40000u &&
+        __atomic_fetch_add(&s_pw_ls_logged, 1, __ATOMIC_RELAXED) < 8)
+        fprintf(stderr, "[poll-wait-ls] site=%d lsa=0x%05X -> ea=0x%08X ticket=%u dist=%u\n", site, lock_ea, ea, ticket, dist);
     if (dist == 0 || dist >= 64) { s_pw_ep.ctx = NULL; return; }   /* served, or not a waiting ticket lock */
     if (s_pw_stats) spu_pw_note(PW_CALLS);
 
     const uint64_t now = spu_host_ns();
     spu_pw_episode* e = &s_pw_ep;
-    if (e->ctx != ctx || e->line != (lock_ea & ~127u) || e->ticket != ticket || now - e->last_ns > 1000000ull) {
+    if (e->ctx != ctx || e->line != (ea & ~127u) || e->ticket != ticket || now - e->last_ns > 1000000ull) {
         e->ctx = ctx;
-        e->line = lock_ea & ~127u;
+        e->line = ea & ~127u;
         e->ticket = ticket;
         e->start_ns = now;
         e->next_ns = 0;
@@ -2288,7 +2325,7 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     if (spin) { if (s_pw_stats) spu_pw_note(PW_SPUN); return; }
 
     /* Park: no token while asleep; the lock line watched so a release wakes us. */
-    spu_pw_watch w = { ctx, lock_ea, ticket, dist, 0 };
+    spu_pw_watch w = { ctx, ea, ticket, dist, 0 };
     spu_coh_watch watch;
     spu_active_suspend_for_wait();
     /* Round 56 (crash fix): spu_coh_watch_add/remove require the lock-line lock (spu_coherency.h). Without it, a
@@ -2297,9 +2334,9 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
      * seq snapshot and the wake decision. It is released before the sleep, so a parked waiter holds nothing.
      * spu_pw_wake takes no locks (atomics and WakeByAddressAll only), so the callback cannot deadlock this. */
     spu_lockline_lock();
-    spu_coh_watch_add(&watch, lock_ea, spu_pw_wake, &w);
+    spu_coh_watch_add(&watch, ea, spu_pw_wake, &w);
     const long seq = __atomic_load_n(&ctx->lr_seq, __ATOMIC_SEQ_CST);
-    const int wake_now = spu_pw_wakes(__atomic_load_n(&w.was_dist, __ATOMIC_RELAXED), spu_pw_dist(lock_ea, ticket));
+    const int wake_now = spu_pw_wakes(__atomic_load_n(&w.was_dist, __ATOMIC_RELAXED), spu_pw_dist(ea, ticket));
     spu_lockline_unlock();
     if (s_pw_stats) spu_pw_note(wake_now ? PW_WAKE_NOW : PW_PARKED);
     if (!wake_now) {
@@ -2308,7 +2345,7 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
             spu_pw_note(PW_TIMED_OUT);
             if (__atomic_fetch_add(&s_pw_to_logged, 1, __ATOMIC_RELAXED) < 8)   /* first 8 only: bounded log */
                 fprintf(stderr, "[poll-wait-to] site=%d ea=0x%08X ticket=%u dist_in=%u dist_out=%u cb=%u\n",
-                        site, lock_ea, ticket, dist, spu_pw_dist(lock_ea, ticket),
+                        site, ea, ticket, dist, spu_pw_dist(ea, ticket),
                         __atomic_load_n(&w.cb_hits, __ATOMIC_RELAXED));
         }
     }
