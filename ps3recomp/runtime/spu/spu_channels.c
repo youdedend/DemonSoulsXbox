@@ -1904,7 +1904,7 @@ static void spu_idle_backoff(void)
  * (0x178B8, 0x11BF8, 0x13F18), and 9 (0xB538, anim sampling, opt-in) -- spun GETLLAR + memcmp +
  * 16 pauses + ack about once a microsecond: 11.5% of the "spu job" threads' cycles at Boletaria 1-1
  * on a 6-core laptop. Only those lifted sites call this (patches/lifted-code.patch).
- * Spin SPU_LR_WAIT_SPIN_US (default 50) first, then sleep on lr_seq with WaitOnAddress. The wake is
+ * Spin SPU_LR_WAIT_SPIN_US (default SPU_LR_WAIT_SPIN_DEFAULT_US: 10 on UWP, 50 elsewhere) first, then sleep on lr_seq with WaitOnAddress. The wake is
  * the existing one: every coherent writer of the line (PPU store / stwcx., SPU PUTLLC / PUTLLUC /
  * DMA PUT) raises Lr on the holder and calls spu_ch_wake, which bumps lr_seq when lr_waiting is set
  * -- no lock taken there (it runs under the lock-line lock). Lost-wake proof: the waiter sets
@@ -1928,10 +1928,21 @@ static int s_lrw_img9, s_lrw_stats;
 static uint64_t s_lrw_spin_ns, s_lrw_max_ns;
 static DWORD s_lrw_poll_ms;
 
+/* Round 59: the default spin before an lr_wait sleep. Round 58 Series S 1440p telemetry: in heavy scenes img6
+ * (hkpIntegrate) had 0 waits in 10..50 us and 915-1,096 sleeps of 1-5 ms, so 40 us of the 50 us spin was burned
+ * before every sleep on 3 Zen 2 cores. UWP: 10 us. Desktop unchanged at 50 us. SPU_LR_WAIT_SPIN_US overrides (0 included). */
+#ifdef PS3RECOMP_UWP
+#define SPU_LR_WAIT_SPIN_DEFAULT_US 10
+#else
+#define SPU_LR_WAIT_SPIN_DEFAULT_US 50
+#endif
+
+/* Round 59 (Series S telemetry, see SPU_LR_WAIT_SPIN_DEFAULT_US above): the default spin dropped from 50 to 10 us
+ * on UWP only. The sleep path is unchanged. */
 static SPU_NOINLINE_COLD void spu_lrw_cfg(void)
 {
     const char* e = getenv("SPU_LR_WAIT_SPIN_US");
-    int us = e ? atoi(e) : 50;
+    int us = e ? atoi(e) : SPU_LR_WAIT_SPIN_DEFAULT_US;
     if (us < 0) us = 0;
     e = getenv("SPU_LR_WAIT_MAX_MS");
     int mx = (e && atoi(e) > 0) ? atoi(e) : 16;
@@ -2156,8 +2167,14 @@ static inline int spu_dqw_done(spu_context* ctx)
  * SPU_POLL_SPIN_US / SPU_POLL_SPIN_NEXT_US override both (0 included). */
 #define SPU_POLL_SPIN_DEFAULT_US      20
 #define SPU_POLL_SPIN_NEXT_DEFAULT_US 100
+/* Round 59: the longest a parked waiter sleeps before re-checking (was a hard-coded 16 ms). Round 58 Series S:
+ * every park across 9.2 min ended in a 16 ms timeout with zero callback wakes, so a 2 ms re-check costs nothing when
+ * the callback works and bounds the stall when it does not. SPU_POLL_MAX_MS overrides (clamped to 1..1000 ms). */
+#define SPU_POLL_MAX_MS_DEFAULT 2
 static volatile int s_pw_state;                 /* 0 = not read yet, 1 = off, 2 = on */
 static int s_pw_stats;                          /* Round 58: SPU_LR_WAIT_STATS=1, set in spu_pw_cfg */
+static DWORD s_pw_max_ms = SPU_POLL_MAX_MS_DEFAULT;
+static volatile int s_pw_to_logged;             /* Round 59: [poll-wait-to] lines printed so far (cap 8) */
 static uint64_t s_pw_spin_ns, s_pw_spin_next_ns;
 
 static SPU_NOINLINE_COLD void spu_pw_cfg(void)
@@ -2169,6 +2186,10 @@ static SPU_NOINLINE_COLD void spu_pw_cfg(void)
     s_pw_spin_ns = (uint64_t)(a ? (atoi(a) > 0 ? atoi(a) : 0) : SPU_POLL_SPIN_DEFAULT_US) * 1000ull;
     s_pw_spin_next_ns = (uint64_t)(b ? (atoi(b) > 0 ? atoi(b) : 0) : SPU_POLL_SPIN_NEXT_DEFAULT_US) * 1000ull;
     s_pw_stats = (st && st[0] == '1');   /* Round 58: read here, so poll telemetry does not depend on lr_wait having run */
+    const char* mx = getenv("SPU_POLL_MAX_MS");
+    int pmx = (mx && atoi(mx) > 0) ? atoi(mx) : SPU_POLL_MAX_MS_DEFAULT;
+    if (pmx > 1000) pmx = 1000;
+    s_pw_max_ms = (DWORD)pmx;
     __atomic_store_n(&s_pw_state, (e && *e == '0') ? 1 : 2, __ATOMIC_RELEASE);
 }
 
@@ -2197,7 +2218,10 @@ static SPU_NOINLINE_COLD void spu_pw_note(int k)
 /* (ticket - now_serving) mod 2^16 from the big-endian halfword in the high half of the 32-bit word at lock_ea. */
 static inline uint32_t spu_pw_dist(uint32_t lock_ea, uint32_t ticket)
 {
-    const uint32_t ea = lock_ea & ~3u;
+    /* Round 59: ~1u, not ~3u. pass_poll_wait's `rotqby` + `ceqh` read the big-endian halfword at a 2-byte-aligned
+     * lock_ea; masking bit 1 off read the wrong halfword when (lock_ea & 3) == 2 and missed releases. For a
+     * 4-byte-aligned lock_ea, ~1u and ~3u are the same mask. */
+    const uint32_t ea = lock_ea & ~1u;
     const uint32_t now = ((uint32_t)__atomic_load_n(&vm_base[ea], __ATOMIC_RELAXED) << 8)
                        | (uint32_t)__atomic_load_n(&vm_base[ea + 1], __ATOMIC_RELAXED);
     return (uint32_t)((uint16_t)(ticket - now));
@@ -2212,11 +2236,13 @@ typedef struct spu_pw_watch {
     spu_context* ctx;
     uint32_t ea, ticket;
     volatile uint32_t was_dist;          /* last dist seen; the callback updates it under the lock-line lock */
+    volatile uint32_t cb_hits;           /* Round 59: callbacks run on this watch (diagnostics only, see [poll-wait-to]) */
 } spu_pw_watch;
 
 static void spu_pw_wake(void* opaque)
 {
     spu_pw_watch* w = (spu_pw_watch*)opaque;
+    __atomic_fetch_add(&w->cb_hits, 1u, __ATOMIC_RELAXED);
     const uint32_t was = __atomic_load_n(&w->was_dist, __ATOMIC_RELAXED);
     const uint32_t nd = spu_pw_dist(w->ea, w->ticket);
     __atomic_store_n(&w->was_dist, nd, __ATOMIC_RELAXED);
@@ -2236,7 +2262,6 @@ static _Thread_local spu_pw_episode s_pw_ep;
 void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea);
 void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint32_t lock_ea)
 {
-    (void)site;   /* per-site counters live in the lifted job's stats only; the wait does not depend on it */
     if (__atomic_load_n(&s_pw_state, __ATOMIC_ACQUIRE) == 0) spu_pw_cfg();
     if (__atomic_load_n(&s_pw_state, __ATOMIC_ACQUIRE) != 2) return;
     if (!ctx || !vm_base || yz_lockstep_enabled()) return;
@@ -2263,7 +2288,7 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     if (spin) { if (s_pw_stats) spu_pw_note(PW_SPUN); return; }
 
     /* Park: no token while asleep; the lock line watched so a release wakes us. */
-    spu_pw_watch w = { ctx, lock_ea, ticket, dist };
+    spu_pw_watch w = { ctx, lock_ea, ticket, dist, 0 };
     spu_coh_watch watch;
     spu_active_suspend_for_wait();
     /* Round 56 (crash fix): spu_coh_watch_add/remove require the lock-line lock (spu_coherency.h). Without it, a
@@ -2278,8 +2303,14 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     spu_lockline_unlock();
     if (s_pw_stats) spu_pw_note(wake_now ? PW_WAKE_NOW : PW_PARKED);
     if (!wake_now) {
-        const BOOL woke = WaitOnAddress((volatile void*)&ctx->lr_seq, (void*)&seq, sizeof seq, 16);
-        if (s_pw_stats && !woke) spu_pw_note(PW_TIMED_OUT);   /* the 16 ms ended with the value unchanged */
+        const BOOL woke = WaitOnAddress((volatile void*)&ctx->lr_seq, (void*)&seq, sizeof seq, s_pw_max_ms);
+        if (s_pw_stats && !woke) {   /* the sleep ended with the value unchanged (Round 59: s_pw_max_ms, default 2 ms) */
+            spu_pw_note(PW_TIMED_OUT);
+            if (__atomic_fetch_add(&s_pw_to_logged, 1, __ATOMIC_RELAXED) < 8)   /* first 8 only: bounded log */
+                fprintf(stderr, "[poll-wait-to] site=%d ea=0x%08X ticket=%u dist_in=%u dist_out=%u cb=%u\n",
+                        site, lock_ea, ticket, dist, spu_pw_dist(lock_ea, ticket),
+                        __atomic_load_n(&w.cb_hits, __ATOMIC_RELAXED));
+        }
     }
     spu_lockline_lock();
     spu_coh_watch_remove(&watch);
@@ -2288,10 +2319,26 @@ void spu_getllar_poll_wait(spu_context* ctx, int site, uint32_t my_ticket, uint3
     e->last_ns = spu_host_ns();
 }
 
+#ifdef PS3RECOMP_UWP
+/* Round 59: set once per thread: the Command Dispatcher's first idle wait raises its priority (below). */
+static _Thread_local int s_dqw_prio_done;
+#endif
+
 u128 spu_rdch_dispq_wait(spu_context* ctx);
 u128 spu_rdch_dispq_wait(spu_context* ctx)
 {
     spu_active_exempt_thread();   /* Command Dispatcher: never queues behind the DES_SPU_MAX_ACTIVE cap */
+#ifdef PS3RECOMP_UWP
+    /* Round 59 (Series S telemetry): at 3,114 draws, dispq img1 wake latency was 129 us mean, 97 wakes over 200 us
+     * in 5 s: the dispatcher ran at THREAD_PRIORITY_NORMAL behind 6 Havok SPU workers. This thread only ever runs
+     * this function, and it sleeps when idle (SPU_DISPQ_WAIT, 80 us spin), so ABOVE_NORMAL does not starve Havok.
+     * DES_DISPQ_PRIO=0 keeps the old priority. Desktop is untouched. */
+    if (!s_dqw_prio_done) {
+        s_dqw_prio_done = 1;
+        const char* dp = getenv("DES_DISPQ_PRIO");
+        if (!(dp && dp[0] == '0')) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+#endif
     int st = __atomic_load_n(&s_dqw_state, __ATOMIC_ACQUIRE);
     if (st == 0 || st == 3) {
         int expect = 0;

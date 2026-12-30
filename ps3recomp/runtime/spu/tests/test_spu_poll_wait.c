@@ -154,7 +154,7 @@ static void test_wake_on_release(void)
     pthread_t t;
     waiter_arg a;
     start_waiter(&t, &a, 13, 0);                          /* dist 3 */
-    usleep(60000);                                        /* spun 20 us, now parked in a 16 ms sleep loop */
+    usleep(60000);                                        /* spun 20 us, now parked in a sleep loop */
     const uint32_t seq0 = lr_seq_now();
     const double t0 = now_s();
     set_serving(13);
@@ -514,6 +514,143 @@ static void test_poll_telemetry(void)
     spu_pw_cfg();                                     /* leave the defaults in place */
 }
 
+/* ---- 10. Round 59: a 2-byte-aligned ticket lock (LOCK + 2). The halfword at LOCK is deliberately different, so a
+ *          read at the wrong (4-aligned) address gives a different distance and the test fails. ---- */
+static void set_serving_at(uint32_t ea, uint16_t v)
+{
+    spu_lockline_lock();
+    vm_base[ea] = (uint8_t)(v >> 8);
+    vm_base[ea + 1] = (uint8_t)v;
+    spu_coh_notify_write_ppu(ea);
+    spu_lockline_unlock();
+}
+
+typedef struct { uint32_t ticket, lock_ea; atomic_int done; } aligned_arg;
+
+static void* aligned_waiter(void* p)
+{
+    aligned_arg* a = (aligned_arg*)p;
+    for (;;) {
+        const uint32_t now = ((uint32_t)vm_base[a->lock_ea] << 8) | (uint32_t)vm_base[a->lock_ea + 1];
+        if ((uint16_t)(a->ticket - now) == 0) break;
+        spu_getllar_poll_wait(&g_ctx, 6, a->ticket, a->lock_ea);
+    }
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+static void test_two_byte_aligned(void)
+{
+    spu_pw_cfg();                                          /* defaults, stats per env */
+    reset(0);
+    set_serving_at(LOCK, 0x1234);                          /* the halfword a 4-aligned read would pick up */
+    set_serving_at(LOCK + 2, 100);                         /* the real now_serving */
+    CHECK(spu_pw_dist(LOCK + 2, 103) == 3);                /* reads LOCK+2; a read at LOCK gives (103 - 0x1234) & 0xFFFF */
+    CHECK(spu_pw_dist(LOCK + 2, 100) == 0);
+    CHECK(spu_pw_dist(LOCK, 0x1234 + 3) == 3);             /* and the aligned slot is LOCK itself when aligned */
+
+    /* A parked waiter at LOCK+2 is woken by a release at LOCK+2 only (the cap is 2 s, so no timeout can end it). */
+    const uint32_t saved_max = s_pw_max_ms;
+    s_pw_max_ms = 2000;
+    s_pw_stats = 1;
+    for (int k = 0; k < PW_N; k++) s_pw_cnt[k] = 0;
+    pthread_t t;
+    aligned_arg a = { 103, LOCK + 2, 0 };
+    atomic_store(&a.done, 0);
+    pthread_create(&t, NULL, aligned_waiter, &a);
+    usleep(60000);                                         /* spun 20 us, now parked */
+    const double t0 = now_s();
+    set_serving_at(LOCK + 2, 103);                         /* served: the callback must wake it */
+    CHECK(wait_flag(&a.done, 5.0));
+    pthread_join(t, NULL);
+    CHECK(now_s() - t0 < 0.5);
+    CHECK(s_pw_cnt[PW_PARKED] == 1);
+    CHECK(s_pw_cnt[PW_TIMED_OUT] == 0);                    /* ended by the release, not by a timeout */
+    s_pw_max_ms = saved_max;
+    s_pw_stats = 0;
+}
+
+/* ---- 11. Round 59: the default timeout cap is 2 ms; SPU_POLL_MAX_MS overrides (clamped 1..1000); a parked waiter with
+ *          no release returns in well under 16 ms. ---- */
+static void test_poll_cap(void)
+{
+    unsetenv("SPU_POLL_MAX_MS");
+    spu_pw_cfg();
+    CHECK(s_pw_max_ms == 2 && SPU_POLL_MAX_MS_DEFAULT == 2);
+    setenv("SPU_POLL_MAX_MS", "5", 1);    spu_pw_cfg(); CHECK(s_pw_max_ms == 5);
+    setenv("SPU_POLL_MAX_MS", "0", 1);    spu_pw_cfg(); CHECK(s_pw_max_ms == 2);     /* not > 0: default */
+    setenv("SPU_POLL_MAX_MS", "-3", 1);   spu_pw_cfg(); CHECK(s_pw_max_ms == 2);
+    setenv("SPU_POLL_MAX_MS", "5000", 1); spu_pw_cfg(); CHECK(s_pw_max_ms == 1000);  /* clamp */
+    setenv("SPU_POLL_MAX_MS", "1", 1);    spu_pw_cfg(); CHECK(s_pw_max_ms == 1);
+    unsetenv("SPU_POLL_MAX_MS");
+    spu_pw_cfg();                                          /* defaults back */
+
+    /* the timeout really bounds a parked sleep: no release, no callback. Spin 0 so every call parks at once. */
+    reset(60);
+    s_pw_spin_ns = 0;
+    s_pw_spin_next_ns = 0;
+    s_pw_stats = 1;
+    double best = 1e9;
+    for (int i = 0; i < 5; i++) {
+        for (int k = 0; k < PW_N; k++) s_pw_cnt[k] = 0;
+        s_pw_ep.ctx = NULL;
+        const double t0 = now_s();
+        spu_getllar_poll_wait(&g_ctx, 6, 63, LOCK);       /* dist 3, never served */
+        const double dt = now_s() - t0;
+        if (dt < best) best = dt;
+        CHECK(s_pw_cnt[PW_TIMED_OUT] == 1);                /* the one sleep ended by its 2 ms timeout */
+    }
+    CHECK(best < 0.010);                                   /* the minimum of 5: well under the old 16 ms */
+    printf("  poll cap: default %lu ms, best parked-timeout %.2f ms\n", (unsigned long)s_pw_max_ms, best * 1000.0);
+    s_pw_stats = 0;
+    spu_pw_cfg();
+}
+
+/* ---- 12. Round 59: the lr_wait spin default is 10 us on UWP and 50 us elsewhere; the env override (0 included) wins. ---- */
+static void test_lr_spin_default(void)
+{
+#ifdef PS3RECOMP_UWP
+    CHECK(SPU_LR_WAIT_SPIN_DEFAULT_US == 10);
+#else
+    CHECK(SPU_LR_WAIT_SPIN_DEFAULT_US == 50);
+#endif
+    unsetenv("SPU_LR_WAIT_SPIN_US");
+    spu_lrw_cfg();
+    CHECK(s_lrw_spin_ns == (uint64_t)SPU_LR_WAIT_SPIN_DEFAULT_US * 1000u);
+    setenv("SPU_LR_WAIT_SPIN_US", "0", 1);
+    spu_lrw_cfg();
+    CHECK(s_lrw_spin_ns == 0);
+    setenv("SPU_LR_WAIT_SPIN_US", "25", 1);
+    spu_lrw_cfg();
+    CHECK(s_lrw_spin_ns == 25000ull);
+    unsetenv("SPU_LR_WAIT_SPIN_US");
+    spu_lrw_cfg();                                         /* defaults back */
+    printf("  lr_wait spin default: %d us\n", SPU_LR_WAIT_SPIN_DEFAULT_US);
+}
+
+/* ---- 13. Round 59: cb_hits (the diagnostics counter) stays 0 with no notify, and counts a non-waking notify (dist 5 -> 4). ---- */
+static void test_cb_hits(void)
+{
+    reset(30);
+    spu_pw_watch w = { &g_ctx, LOCK, 35, 5, 0 };           /* dist 5 at now_serving 30 */
+    spu_coh_watch watch;
+    spu_lockline_lock();
+    spu_coh_watch_add(&watch, LOCK, spu_pw_wake, &w);
+    spu_lockline_unlock();
+    usleep(3000);
+    CHECK(__atomic_load_n(&w.cb_hits, __ATOMIC_RELAXED) == 0);   /* un-notified: no callback ran */
+    const uint32_t seq0 = lr_seq_now();
+    set_serving(31);                                       /* dist 4: the callback runs, but it is not a wake reason */
+    CHECK(__atomic_load_n(&w.cb_hits, __ATOMIC_RELAXED) == 1);
+    CHECK(lr_seq_now() == seq0);
+    set_serving(32);                                       /* dist 3: another hit, still no wake */
+    CHECK(__atomic_load_n(&w.cb_hits, __ATOMIC_RELAXED) == 2);
+    CHECK(lr_seq_now() == seq0);
+    spu_lockline_lock();
+    spu_coh_watch_remove(&watch);
+    spu_lockline_unlock();
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -532,6 +669,10 @@ int main(int argc, char** argv)
     test_stress();                printf("  stress: %d checks\n", checks); fflush(stdout);
     test_lr_wait_sites();         printf("  lr_wait sites: %d checks\n", checks); fflush(stdout);
     test_poll_telemetry();        printf("  poll telemetry: %d checks\n", checks); fflush(stdout);
+    test_two_byte_aligned();      printf("  two-byte aligned lock: %d checks\n", checks); fflush(stdout);
+    test_poll_cap();              printf("  poll cap: %d checks\n", checks); fflush(stdout);
+    test_lr_spin_default();       printf("  lr spin default: %d checks\n", checks); fflush(stdout);
+    test_cb_hits();               printf("  cb hits: %d checks\n", checks); fflush(stdout);
     printf("test_spu_poll_wait: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }
