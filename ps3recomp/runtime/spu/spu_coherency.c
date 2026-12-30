@@ -103,7 +103,16 @@ void spu_lockline_lock(void)
     if (!_InterlockedExchange(&g_lockline, 1)) return;
     spu_lockline_lock_slow();
 }
+/* Round 63: release on x86 is a plain store (TSO); the xchg was a full barrier for nothing. Other targets keep the xchg. */
+#if defined(_M_X64) || defined(_M_IX86)
+#if defined(__clang__)
+void spu_lockline_unlock(void) { __atomic_store_n(&g_lockline, 0, __ATOMIC_RELEASE); }
+#else
+void spu_lockline_unlock(void) { _ReadWriteBarrier(); g_lockline = 0; }
+#endif
+#else
 void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+#endif
 #elif defined(_WIN32)
 /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
 #include <stdatomic.h>
@@ -215,11 +224,43 @@ static volatile int s_coh_unslotted;                       /* listed contexts wi
 static int s_coh_held_on = -1, s_coh_ppu_break = -1;
 static unsigned long long s_coh_walks, s_coh_skips;        /* SPU_COH_STATS */
 
-static void spu_coh_cfg(void)
+static SPU_NOINLINE_COLD void spu_coh_cfg_init(void)
 {
-    if (s_coh_held_on < 0) { const char* e = getenv("SPU_COH_HELD"); s_coh_held_on = !(e && *e == '0'); }
-    if (s_coh_ppu_break < 0) s_coh_ppu_break = getenv("SPU_COH_PPU_BREAK") ? 1 : 0;
+    const char* e = getenv("SPU_COH_HELD");
+    s_coh_held_on = !(e && *e == '0');
+    s_coh_ppu_break = getenv("SPU_COH_PPU_BREAK") ? 1 : 0;
 }
+/* Round 63: both flags are set by the one cold init, so the hot callers test only s_coh_held_on. */
+static inline void spu_coh_cfg(void)
+{
+    if (__builtin_expect(s_coh_held_on < 0, 0)) spu_coh_cfg_init();
+}
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+/* Round 63: 8 slots per compare. s_coh_held is 64-byte aligned with SPU_COH_SLOTS entries, so the loads at
+ * i = 0, 8, ... are 32-byte aligned and stay inside the array. Lanes at or past n are masked off.
+ * Returns the bit mask of matching lanes (bit b = slot i + b). */
+static inline unsigned spu_coh_eq8(int i, int n, uint32_t want)
+{
+    const __m256i v = _mm256_load_si256((const __m256i*)(const void*)&s_coh_held[i]);
+    const __m256i eq = _mm256_cmpeq_epi32(v, _mm256_set1_epi32((int)want));
+    unsigned m = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(eq));
+    if (n - i < 8) m &= (1u << (n - i)) - 1u;
+    return m;
+}
+static inline int spu_coh_lowbit(unsigned m)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long b; _BitScanForward(&b, m); return (int)b;
+#else
+    return __builtin_ctz(m);
+#endif
+}
+#endif
 
 /* Could any listed context hold `line`? Called after the writer's fence. */
 static int spu_coh_line_maybe_held(uint32_t line)
@@ -228,8 +269,13 @@ static int spu_coh_line_maybe_held(uint32_t line)
     if (!s_coh_held_on || __atomic_load_n(&s_coh_unslotted, __ATOMIC_RELAXED)) return 1;
     const uint32_t want = line | 1u;
     const int n = __atomic_load_n(&s_coh_nslot, __ATOMIC_RELAXED);
+#if defined(__AVX2__)
+    for (int i = 0; i < n; i += 8)
+        if (spu_coh_eq8(i, n, want)) return 1;
+#else
     for (int i = 0; i < n; i++)
         if (__atomic_load_n(&s_coh_held[i], __ATOMIC_RELAXED) == want) return 1;
+#endif
     return 0;
 }
 
@@ -244,9 +290,20 @@ static int spu_coh_holders(uint32_t line, spu_context** out)
     const uint32_t want = line | 1u;
     const int n = __atomic_load_n(&s_coh_nslot, __ATOMIC_RELAXED);
     int k = 0;
+#if defined(__AVX2__)
+    for (int i = 0; i < n; i += 8) {
+        unsigned m = spu_coh_eq8(i, n, want);
+        if (!m) continue;
+        for (; m; m &= m - 1) {
+            const int idx = i + spu_coh_lowbit(m);
+            if (idx < n && s_coh_slot_ctx[idx]) out[k++] = s_coh_slot_ctx[idx];
+        }
+    }
+#else
     for (int i = 0; i < n; i++)
         if (__atomic_load_n(&s_coh_held[i], __ATOMIC_RELAXED) == want && s_coh_slot_ctx[i])
             out[k++] = s_coh_slot_ctx[i];
+#endif
     return k;
 }
 

@@ -1636,26 +1636,30 @@ static PPU_THREAD_LOCAL int      g_dispatch_depth = 0;
 extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
 extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
 
-/* Round 61 (TASK 3): [ppu-hot] telemetry, on only with SPU_LR_WAIT_STATS=1. s_ppu_hot_stats is read once at startup
- * (0 when off). With it off, each hook is one predictable branch on it: no atomics, no clock. */
+/* Round 61 (TASK 3): [ppu-hot] telemetry, on only with PPU_HOT_STATS=1 (Round 63: was SPU_LR_WAIT_STATS). s_ppu_hot_stats
+ * is read at startup and again from ppu_pgcls_rebuild() (0 when off). Round 62: a static constructor runs before XboxShell
+ * applies des.ini, so on Xbox the value must also be read from ppu_pgcls_rebuild() (called after des.ini, from alloc_guest_vm
+ * and vm_null_sweep). With it off, each hook is one predictable branch on it:
+ * no atomics, no clock. With it on, a hook bumps a thread-local accumulator with plain fields; every 4096th hook call on the
+ * thread flushes the accumulator into the globals (relaxed atomic adds), zeroes it, and calls ppu_hot_report(). */
 #include <chrono>
 static int s_ppu_hot_stats = -1;
-/* Round 62: re-read SPU_LR_WAIT_STATS. A static constructor runs before XboxShell applies des.ini, so on Xbox the
- * value must also be read from ppu_pgcls_rebuild() (called after des.ini, from alloc_guest_vm and vm_null_sweep). */
 static void ppu_hot_refresh_env(void)
 {
-    const char* e = getenv("SPU_LR_WAIT_STATS");
+    const char* e = getenv("PPU_HOT_STATS");
     __atomic_store_n(&s_ppu_hot_stats, (e && e[0] == '1') ? 1 : 0, __ATOMIC_RELAXED);
 }
 static struct PpuHotInit { PpuHotInit() { ppu_hot_refresh_env(); } } s_ppu_hot_init;
-static uint64_t s_ph_icall, s_ph_icall_miss, s_ph_vm_w_slow, s_ph_vm_w_coh, s_ph_pgcls_marked, s_ph_gate;
+static uint64_t s_ph_icall, s_ph_icall_miss, s_ph_vm_w_slow, s_ph_vm_w_coh, s_ph_pgcls_marked;
 static uint64_t s_ph_t0_us;   /* 0 = window not started yet */
+struct PpuHotTls { uint64_t icall, icall_miss, vm_w_slow, vm_w_coh, batch; };
+static PPU_THREAD_LOCAL PpuHotTls t_ph;
 static uint64_t ppu_hot_now_us(void)
 {
     return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-/* One line per 5 s. Checked every 4096th icall or vm_w_slow; the window start is a CAS, so only one thread prints. */
+/* One line per 5 s. Called every 4096th hook on a thread, after that thread flushed; the window start is a CAS, so only one thread prints. */
 static void ppu_hot_report(void)
 {
     const uint64_t now = ppu_hot_now_us();
@@ -1677,13 +1681,21 @@ static void ppu_hot_report(void)
             (double)ic / secs, ic ? 100.0 * (double)icm / (double)ic : 0.0,
             (double)vw / secs, vw ? 100.0 * (double)vc / (double)vw : 0.0, (unsigned)pg);
 }
-static inline void ppu_hot_gate(void)
+static void ppu_hot_flush(PpuHotTls& t)
 {
-    if ((__atomic_fetch_add(&s_ph_gate, 1, __ATOMIC_RELAXED) & 4095u) == 0) ppu_hot_report();
+    __atomic_fetch_add(&s_ph_icall, t.icall, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_ph_icall_miss, t.icall_miss, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_ph_vm_w_slow, t.vm_w_slow, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_ph_vm_w_coh, t.vm_w_coh, __ATOMIC_RELAXED);
+    t.icall = 0; t.icall_miss = 0; t.vm_w_slow = 0; t.vm_w_coh = 0;
+}
+static inline void ppu_hot_tick(PpuHotTls& t)
+{
+    if ((++t.batch & 4095u) == 0) { ppu_hot_flush(t); ppu_hot_report(); }
 }
 static inline void ppu_hot_vm_w_hook(void)
 {
-    if (__builtin_expect(s_ppu_hot_stats > 0, 0)) { __atomic_fetch_add(&s_ph_vm_w_slow, 1, __ATOMIC_RELAXED); ppu_hot_gate(); }
+    if (__builtin_expect(s_ppu_hot_stats > 0, 0)) { t_ph.vm_w_slow++; ppu_hot_tick(t_ph); }
 }
 
 /* Every guest store commits through this: on a line no SPU has reserved (all of
@@ -1692,7 +1704,7 @@ static inline void ppu_hot_vm_w_hook(void)
     do {                                                                      \
         if (spu_coh_line_reserved((uint32_t)(a))) {                           \
             if (__builtin_expect(s_ppu_hot_stats > 0, 0))                     \
-                __atomic_fetch_add(&s_ph_vm_w_coh, 1, __ATOMIC_RELAXED);      \
+                t_ph.vm_w_coh++;                                                  \
             spu_lockline_lock();                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
             spu_coh_notify_write_ppu((uint32_t)(a));   /* fix 67 */           \
@@ -1827,7 +1839,7 @@ static struct PpuPgclsInit {
  * that read or its own ppu_pgcls_mark_line runs after the store, so no reserved page stays open. */
 extern "C" void ppu_pgcls_rebuild(void)
 {
-    ppu_hot_refresh_env();   /* Round 62: des.ini is applied by now on Xbox */
+    ppu_hot_refresh_env();   /* Round 62: des.ini is applied by now on Xbox (Round 63: reads PPU_HOT_STATS) */
     ppu_pgcls_in in;
     in.vm_size = ppu_vm_size;
     in.hle_base = ppu_hle_inject_base;
@@ -2769,10 +2781,10 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
         const uint32_t addr = (uint32_t)ctx->ctr;
         /* Round 61: Knuth multiplicative hash. The old (addr >> 2) index aliased every 16 KiB of .text onto one slot. */
         const uint32_t ci = (addr * 2654435761u) >> (32 - ICACHE_BITS);
-        if (__builtin_expect(s_ppu_hot_stats > 0, 0)) { __atomic_fetch_add(&s_ph_icall, 1, __ATOMIC_RELAXED); ppu_hot_gate(); }
+        if (__builtin_expect(s_ppu_hot_stats > 0, 0)) { t_ph.icall++; ppu_hot_tick(t_ph); }
         ppu_fn fn = (g_icache[ci].a == addr && addr) ? g_icache[ci].f : nullptr;
         if (!fn && addr) {
-            if (__builtin_expect(s_ppu_hot_stats > 0, 0)) __atomic_fetch_add(&s_ph_icall_miss, 1, __ATOMIC_RELAXED);
+            if (__builtin_expect(s_ppu_hot_stats > 0, 0)) t_ph.icall_miss++;
             fn = ppu_lookup(addr); if (fn) { g_icache[ci].a = addr; g_icache[ci].f = fn; }
         }
         int& depth = g_dispatch_depth;

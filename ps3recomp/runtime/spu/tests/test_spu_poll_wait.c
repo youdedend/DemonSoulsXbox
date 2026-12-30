@@ -809,6 +809,101 @@ static void test_line_helpers(void)
 #endif
 }
 
+/* ---- 18. Round 63: spu_coh_line_needs_notify and spu_coh_notify_write over slots 0..20, through the public API. Run first,
+ *          in a fresh process: the slot allocator hands out the lowest free slot, so context k takes slot k (coh_slot = k + 1,
+ *          checked below). Under -mavx2 the held-slot scans read 8 slots per compare, so the chunk edges 0, 7, 8, 15, 16, 17
+ *          are all live here. Cases: held, unheld, released (slot still shows the line), moved (holds another line), and two
+ *          holders in different 8-slot chunks. ---- */
+#define COH_T_N 21
+static spu_context g_coh_tc[COH_T_N];   /* 21 x 256 KB of LS: static */
+
+static uint32_t coh_line_of(int k) { return 0x00100000u + (uint32_t)k * 128u; }   /* a distinct line per context */
+
+static void coh_reserve(spu_context* c, uint32_t line, int valid)
+{
+    spu_lockline_lock();
+    spu_coh_reserve(c, line & ~127u);
+    c->resv_ea = line & ~127u;
+    c->resv_valid = valid;
+    spu_lockline_unlock();
+}
+static void coh_notify(uint32_t ea)
+{
+    spu_lockline_lock();
+    spu_coh_notify_write(ea);
+    spu_lockline_unlock();
+}
+static int coh_valid_count(void)
+{
+    int n = 0;
+    for (int k = 0; k < COH_T_N; k++) n += g_coh_tc[k].resv_valid != 0;
+    return n;
+}
+
+static void test_coh_slots(void)
+{
+    /* every context holds its own line: slots 0..20 */
+    for (int k = 0; k < COH_T_N; k++) coh_reserve(&g_coh_tc[k], coh_line_of(k), 1);
+    for (int k = 0; k < COH_T_N; k++) CHECK(g_coh_tc[k].coh_slot == k + 1);
+    CHECK(coh_valid_count() == COH_T_N);
+
+    for (int k = 0; k < COH_T_N; k++) {
+        const uint32_t L = coh_line_of(k), U = L ^ 0x00400000u;   /* U: no context holds it */
+        spu_context* c = &g_coh_tc[k];
+        CHECK(spu_coh_line_needs_notify(L) == 1);                 /* held */
+        CHECK(spu_coh_line_needs_notify(U) == 0);                 /* unheld */
+        /* held: a store to the line releases this holder only, and raises one event */
+        uint32_t r0 = g_spu_lr_raise;
+        coh_notify(L + 8);
+        CHECK(c->resv_valid == 0);
+        CHECK(coh_valid_count() == COH_T_N - 1);
+        CHECK(g_spu_lr_raise == r0 + 1);
+        /* released: the slot still shows the line (a stale slot only costs a walk), but no holder: no wake */
+        CHECK(spu_coh_line_needs_notify(L) == 1);
+        r0 = g_spu_lr_raise;
+        coh_notify(L);
+        CHECK(g_spu_lr_raise == r0);
+        CHECK(coh_valid_count() == COH_T_N - 1);
+        /* moved: valid again, but on another line than the slot shows: not a holder of L */
+        c->resv_valid = 1; c->resv_ea = L + 128;
+        r0 = g_spu_lr_raise;
+        coh_notify(L);
+        CHECK(g_spu_lr_raise == r0 && c->resv_valid == 1);
+        /* unheld line: no wake */
+        r0 = g_spu_lr_raise;
+        coh_notify(U);
+        CHECK(g_spu_lr_raise == r0);
+        /* restore this context's own line */
+        coh_reserve(c, L, 1);
+        CHECK(coh_valid_count() == COH_T_N);
+    }
+
+    /* two holders on one line, in the chunks named above (same chunk, adjacent chunks, the far pair) */
+    static const int pairs[][2] = { {0,7}, {0,8}, {7,8}, {3,12}, {0,20}, {8,16}, {15,17}, {16,20}, {7,15} };
+    const uint32_t M = 0x00200000u;
+    for (unsigned pi = 0; pi < sizeof(pairs) / sizeof(pairs[0]); pi++) {
+        const int a = pairs[pi][0], b = pairs[pi][1];
+        coh_reserve(&g_coh_tc[a], M, 1);
+        coh_reserve(&g_coh_tc[b], M, 1);
+        CHECK(spu_coh_line_needs_notify(M) == 1);
+        const uint32_t r0 = g_spu_lr_raise;
+        coh_notify(M);
+        CHECK(g_coh_tc[a].resv_valid == 0 && g_coh_tc[b].resv_valid == 0);
+        CHECK(coh_valid_count() == COH_T_N - 2);                  /* the other 19 are untouched */
+        CHECK(g_spu_lr_raise == r0 + 2);
+        coh_reserve(&g_coh_tc[a], coh_line_of(a), 1);
+        coh_reserve(&g_coh_tc[b], coh_line_of(b), 1);
+        CHECK(coh_valid_count() == COH_T_N);
+    }
+
+    for (int k = 0; k < COH_T_N; k++) g_coh_tc[k].resv_valid = 0;   /* leave the process as it was found */
+#if defined(__AVX2__)
+    printf("  coh slots: AVX2 path\n");
+#else
+    printf("  coh slots: scalar path\n");
+#endif
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -818,6 +913,7 @@ int main(int argc, char** argv)
         printf("test_spu_poll_wait[SPU_POLL_WAIT=0]: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
         return fails ? 1 : 0;
     }
+    test_coh_slots();         printf("  coh slots: %d checks\n", checks); fflush(stdout);   /* first: fresh slot table (section 18) */
     test_immediate();         printf("  immediate: %d checks\n", checks); fflush(stdout);
     test_wake_on_release();   printf("  wake on release: %d checks\n", checks); fflush(stdout);
     test_wake_on_becoming_next(); printf("  wake on next: %d checks\n", checks); fflush(stdout);
