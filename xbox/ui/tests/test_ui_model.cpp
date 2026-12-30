@@ -312,7 +312,7 @@ static void TestParamSfoAndSystemRows() {
 static void TestUnifiedSettingsAndBrowser() {
     std::printf("unified zero-bloat settings and inline USB browser:\n");
     const auto& f = DesFields();
-    CHECK(f.size() == 16, "des.ini table exposes 16 live engine settings (13 + Sharpening, Gamma, Color)");
+    CHECK(f.size() == 20, "des.ini table exposes 20 live engine settings (16 + four Gameplay & QoL rows)");
     bool hasGamma = false, hasRenderThread = false, hasOcclusion = false, hasAa = false, hasTexpack = false, hasModmenu = false;
     for (auto const& x : f) {
         if (x.key == "DES_GAMMA") hasGamma = true;
@@ -338,7 +338,7 @@ static void TestUnifiedSettingsAndBrowser() {
     m.Apply(Action::TabNext); /* Play -> Settings */
     CHECK(m.tab() == Tab::Settings && m.settingsColumn() == 1, "Settings opens directly in the active category's options list");
     const auto rows = m.SettingsRows();
-    CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 26,
+    CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 30,
           "Settings exposes all 26 unified rows (11 Graphics + 5 Enhancements + 6 Controls + 4 Storage)");
 
     /* Row 0 is DES_RES: invalid falls back to Auto (720p Native); Row 5 is DES_AA=FXAA; Right changes immediately and returns SaveDesIni */
@@ -357,7 +357,7 @@ static void TestUnifiedSettingsAndBrowser() {
     CHECK(m.settingsCategory() == SettingCategory::TexturesMod && m.settingsFocus() == 11,
           "Category 2 focuses Enhancements & Mods");
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 16,
+    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 20,
           "Category 3 focuses Controller & Audio (Stick Deadzone)");
     m.Apply(Action::Right);
     CHECK(m.settingsColumn() == 1, "Right enters Controller & Audio rows");
@@ -374,7 +374,7 @@ static void TestUnifiedSettingsAndBrowser() {
     /* Category 4: Storage & Startup -> Browse USB Folder modal */
     m.Apply(Action::Back);
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 22,
+    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 26,
           "Category 4 focuses Storage & Startup (Game Folder)");
     m.Apply(Action::Select); /* enters column 1 */
     const uint32_t beforeBrowser = m.screenRevision();
@@ -416,16 +416,16 @@ static void TestGraphicsRowsScrollAndRoundTrip() {
     CHECK(cl.defaultValue == "off" && cl.options.size() == 4 && cl.live && cl.options.back().value == "remake",
           "DES_COLOR defaults to off with options off|subtle|vivid|remake");
 
-    /* Layout: Graphics = DesFields 0..10, TexturesMod = 11..15, Controls = 16..21, Storage = 22..25. */
-    CHECK(UiModel::kGraphicsRowCount == 11 && UiModel::kTexturesModRowCount == 5 && UiModel::kControlsRowCount == 6 &&
-          UiModel::kBootStorageRowCount == 4, "category row counts are 11 / 5 / 6 / 4");
+    /* Layout: Graphics = DesFields 0..10, TexturesMod = 11..19, Controls = 20..25, Storage = 26..29. */
+    CHECK(UiModel::kGraphicsRowCount == 11 && UiModel::kTexturesModRowCount == 9 && UiModel::kControlsRowCount == 6 &&
+          UiModel::kBootStorageRowCount == 4, "category row counts are 11 / 9 / 6 / 4");
     CHECK(UiModel::CategoryOfRow(10) == SettingCategory::Graphics && UiModel::CategoryOfRow(11) == SettingCategory::TexturesMod &&
-          UiModel::CategoryOfRow(15) == SettingCategory::TexturesMod && UiModel::CategoryOfRow(16) == SettingCategory::Controls &&
-          UiModel::CategoryOfRow(21) == SettingCategory::Controls && UiModel::CategoryOfRow(22) == SettingCategory::BootStorage &&
-          UiModel::CategoryOfRow(25) == SettingCategory::BootStorage, "category boundaries land on the shifted rows");
+          UiModel::CategoryOfRow(19) == SettingCategory::TexturesMod && UiModel::CategoryOfRow(20) == SettingCategory::Controls &&
+          UiModel::CategoryOfRow(25) == SettingCategory::Controls && UiModel::CategoryOfRow(26) == SettingCategory::BootStorage &&
+          UiModel::CategoryOfRow(29) == SettingCategory::BootStorage, "category boundaries land on the shifted rows");
     CHECK(UiModel::RowRangeOfCategory(SettingCategory::Graphics) == std::make_pair(0, 11) &&
-          UiModel::RowRangeOfCategory(SettingCategory::BootStorage) == std::make_pair(22, 26),
-          "category row ranges are contiguous and cover all 26 rows");
+          UiModel::RowRangeOfCategory(SettingCategory::BootStorage) == std::make_pair(26, 30),
+          "category row ranges are contiguous and cover all 30 rows");
 
     /* Scroll window: 8 rows fit kSetListSlab (784 px tall, rows at y=236 with pitch 82, height 68). */
     CHECK(UiModel::kSettingsVisibleRows == 8, "8 visible rows fit the options slab");
@@ -483,6 +483,151 @@ static void TestGraphicsRowsScrollAndRoundTrip() {
           "des.ini values parse back to the same strings");
 }
 
+static void TestEngineQolSettings() {
+    std::printf("gameplay & QoL des.ini rows (omniroll, easy, mana regen, button icons):\n");
+    auto const& f = DesFields();
+    auto find = [&f](char const* key) -> int {
+        for (int i = 0; i < (int)f.size(); ++i) if (f[(size_t)i].key == key) return i;
+        return -1;
+    };
+    int const iRoll = find("DES_OMNIROLL"), iEasy = find("DES_EASY");
+    int const iMana = find("DES_MANA_REGEN"), iIcons = find("LD_TEX_PAD");
+    CHECK(iRoll == 16 && iEasy == 17 && iMana == 18 && iIcons == 19,
+          "the four QoL rows follow DES_MODMENU at indices 16..19 (rows 0..15 unchanged)");
+    CHECK(f[(size_t)find("DES_MODMENU")].key == "DES_MODMENU" && find("DES_MODMENU") == 15,
+          "DES_MODMENU keeps index 15");
+
+    auto const& ro = f[(size_t)iRoll];
+    CHECK(ro.label == "Omnidirectional Roll" && ro.defaultValue == "0" && ro.live && ro.options.size() == 2 &&
+          ro.options[0].label == "OFF (PS3 4-Way)" && ro.options[1].label == "ON (360-Deg Free Roll)",
+          "DES_OMNIROLL: default 0, options OFF (PS3 4-Way) / ON (360-Deg Free Roll)");
+    auto const& ea = f[(size_t)iEasy];
+    CHECK(ea.label == "Easy Mode (Half Damage)" && ea.defaultValue == "0" && ea.live && ea.options.size() == 2 &&
+          ea.options[0].label == "OFF (Original)" && ea.options[1].label == "ON (50% Damage)",
+          "DES_EASY: default 0, options OFF (Original) / ON (50% Damage)");
+    auto const& ma = f[(size_t)iMana];
+    CHECK(ma.label == "Passive Mana Regen" && ma.defaultValue == "0" && ma.live && ma.options.size() == 2 &&
+          ma.options[0].label == "OFF (Original)" && ma.options[1].label == "ON (3 MP / sec)",
+          "DES_MANA_REGEN: default 0, options OFF (Original) / ON (3 MP / sec)");
+    auto const& ic = f[(size_t)iIcons];
+    CHECK(ic.label == "Controller Button Icons" && ic.defaultValue == "auto" && ic.live && ic.options.size() == 3 &&
+          ic.options[0].value == "auto" && ic.options[0].label == "Auto (Xbox)" &&
+          ic.options[1].value == "xbox" && ic.options[1].label == "Xbox (A/B/X/Y)" &&
+          ic.options[2].value == "ps3" && ic.options[2].label == "PlayStation (PS3)",
+          "LD_TEX_PAD: default auto, options Auto (Xbox) / Xbox (A/B/X/Y) / PlayStation (PS3)");
+
+    bool notesOk = true;
+    for (int i : { iRoll, iEasy, iMana, iIcons }) {
+        auto const& n = f[(size_t)i].note;
+        for (unsigned char c : n) if (c >= 0x80) notesOk = false;
+        const std::string tail = "Applies at next launch.";
+        if (n.size() < tail.size() || n.compare(n.size() - tail.size(), tail.size(), tail) != 0) notesOk = false;
+    }
+    CHECK(notesOk, "the four notes are ASCII and end with \"Applies at next launch.\"");
+
+    /* Defaults show through the settings rows, and the Right key steps each row's option. */
+    UiModel m;
+    m.SetDesFile(DesIniValues(""));
+    const auto rows = m.SettingsRows();
+    CHECK(rows.size() == 30 && rows[16].value == "OFF (PS3 4-Way)" && rows[17].value == "OFF (Original)" &&
+          rows[18].value == "OFF (Original)" && rows[19].value == "Auto (Xbox)",
+          "absent keys show their defaults in the settings rows");
+
+    m.Apply(Action::TabNext);
+    m.Apply(Action::Back);
+    m.Apply(Action::Down);                       /* category rail -> Enhancements & Mods (row 11) */
+    CHECK(m.settingsCategory() == SettingCategory::TexturesMod && m.settingsFocus() == 11, "focus enters TexturesMod");
+    m.Apply(Action::Right);                      /* list column */
+    for (int i = 0; i < 5; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 16, "Down reaches DES_OMNIROLL");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_OMNIROLL") == "1",
+          "Right on DES_OMNIROLL toggles it ON and saves des.ini");
+    m.MarkDesSaved();
+    m.Apply(Action::Down);
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_EASY") == "1",
+          "Right on DES_EASY toggles it ON");
+    m.MarkDesSaved();
+    m.Apply(Action::Down);
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_MANA_REGEN") == "1",
+          "Right on DES_MANA_REGEN toggles it ON");
+    m.MarkDesSaved();
+    m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 19, "Down reaches LD_TEX_PAD (last TexturesMod row)");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("LD_TEX_PAD") == "xbox",
+          "Right on LD_TEX_PAD steps auto -> xbox");
+    m.MarkDesSaved();
+    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 19,
+          "Down stops at the last TexturesMod row and does not leak into Controls");
+
+    /* Loaded values show as their labels. */
+    m.SetDesFile(DesIniValues("DES_OMNIROLL=1\nDES_EASY=1\nDES_MANA_REGEN=1\nLD_TEX_PAD=ps3\n"));
+    const auto loaded = m.SettingsRows();
+    CHECK(loaded[16].value == "ON (360-Deg Free Roll)" && loaded[17].value == "ON (50% Damage)" &&
+          loaded[18].value == "ON (3 MP / sec)" && loaded[19].value == "PlayStation (PS3)",
+          "loaded des.ini values show their option labels");
+
+    /* Round trip: the four keys serialize and parse back unchanged. */
+    const std::string merged = DesIniMerge("# keep me\nFOO=bar\n",
+        {{"DES_OMNIROLL", "1"}, {"DES_EASY", "1"}, {"DES_MANA_REGEN", "1"}, {"LD_TEX_PAD", "ps3"}});
+    CHECK(merged.find("# keep me\nFOO=bar\n") == 0 && merged.find("DES_OMNIROLL=1\n") != std::string::npos &&
+          merged.find("DES_EASY=1\n") != std::string::npos && merged.find("DES_MANA_REGEN=1\n") != std::string::npos &&
+          merged.find("LD_TEX_PAD=ps3\n") != std::string::npos,
+          "DesIniMerge writes the four QoL keys and keeps comments and unknown keys");
+    auto const back = DesIniValues(merged);
+    CHECK(back.at("DES_OMNIROLL") == "1" && back.at("DES_EASY") == "1" && back.at("DES_MANA_REGEN") == "1" &&
+          back.at("LD_TEX_PAD") == "ps3", "the four QoL keys parse back to the same strings");
+}
+
+static void TestTexturesScrollAndDiagnosticActions() {
+    std::printf("enhancements scroll, diagnostic rows 4-5, and status text:\n");
+    /* TexturesMod is 9 rows and the slab shows 8, so the window must scroll. */
+    CHECK(UiModel::ScrollWindowFirst(0, 9, 8) == 0 && UiModel::ScrollWindowFirst(4, 9, 8) == 0 &&
+          UiModel::ScrollWindowFirst(5, 9, 8) == 1 && UiModel::ScrollWindowFirst(8, 9, 8) == 1,
+          "TexturesMod window centres the focused row and clamps at its end (rows 12..19 visible at the bottom)");
+
+    UiModel m;
+    m.SetDesFile(DesIniValues(""));
+    m.Apply(Action::TabNext);
+    m.Apply(Action::Back);
+    m.Apply(Action::Down);
+    m.Apply(Action::Right);
+    for (int i = 0; i < 8; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 19 && m.settingsCategory() == SettingCategory::TexturesMod,
+          "Down in TexturesMod reaches row 19 without leaving the category");
+    CHECK(m.settingsFocus() - UiModel::RowRangeOfCategory(SettingCategory::TexturesMod).first == 8, "focus local index is 8");
+
+    /* Diagnostic Controls: rows 4 and 5 are the new maintenance actions. */
+    UiModel d;
+    CHECK(UiModel::kDebugActionCount == 6, "Diagnostic Controls has six rows");
+    d.Apply(Action::TabPrev);
+    d.Apply(Action::Right);
+    CHECK(d.systemColumn() == 1 && d.debugFocus() == 0, "Diagnostic Controls is focused");
+    for (int i = 0; i < 4; ++i) d.Apply(Action::Down);
+    CHECK(d.debugFocus() == 4, "Down reaches row 4");
+    CHECK(d.Apply(Action::Select) == UiModel::Effect::ClearShaderCache, "Select on row 4 returns ClearShaderCache");
+    d.Apply(Action::Down);
+    CHECK(d.debugFocus() == 5, "Down reaches row 5");
+    CHECK(d.Apply(Action::Select) == UiModel::Effect::BackupSaves, "Select on row 5 returns BackupSaves");
+    for (int i = 0; i < 10; ++i) d.Apply(Action::Down);
+    CHECK(d.debugFocus() == 5, "debugFocus clamps at row 5");
+    d.Apply(Action::Up);
+    CHECK(d.debugFocus() == 4, "Up from the clamped end returns to row 4");
+
+    /* Default status text. */
+    CHECK(d.ShaderCacheStatus() == "Delete cached DXBC/PSO" && d.SaveBackupStatus() == "Copy saves to backup folder",
+          "status rows start with their default text");
+
+    /* Status setters store the text and bump the focus revision. */
+    uint32_t r = d.focusRevision();
+    d.SetShaderCacheStatus("Cleared 3 cached shader file(s)");
+    CHECK(d.focusRevision() != r && d.ShaderCacheStatus() == "Cleared 3 cached shader file(s)",
+          "SetShaderCacheStatus stores the text and bumps focusRev_");
+    r = d.focusRevision();
+    d.SetSaveBackupStatus("Backed up 12 file(s) to USB");
+    CHECK(d.focusRevision() != r && d.SaveBackupStatus() == "Backed up 12 file(s) to USB",
+          "SetSaveBackupStatus stores the text and bumps focusRev_");
+}
+
 static void TestGuide() {
     std::printf("install guide content:\n");
     auto const& ch = GuideChapters();
@@ -504,6 +649,8 @@ int main() {
     TestParamSfoAndSystemRows();
     TestUnifiedSettingsAndBrowser();
     TestGraphicsRowsScrollAndRoundTrip();
+    TestEngineQolSettings();
+    TestTexturesScrollAndDiagnosticActions();
     TestGuide();
 
     /* Dry-run & launch error coverage */

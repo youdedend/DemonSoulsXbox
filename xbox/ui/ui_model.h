@@ -511,17 +511,21 @@ class UiModel {
 public:
     enum class Effect {
         None, Launch, Rescan, BrowserOpen, BrowserEnter, BrowserUp, ChooseFolder,
-        ClearSavedPath, ExportLogs, HardwareDryRun, SettingsChanged, SaveDesIni
+        ClearSavedPath, ExportLogs, HardwareDryRun, SettingsChanged, SaveDesIni,
+        ClearShaderCache, BackupSaves
     };
 
-    /* Unified Settings rows, by category. Graphics = DesFields 0..10 (11 rows), TexturesMod = 11..15,
+    /* Unified Settings rows, by category. Graphics = DesFields 0..10 (11 rows), TexturesMod = 11..19,
      * then Controls (6) and Storage & Startup (4). Every index below derives from these counts. */
     static constexpr int kGraphicsRowCount = 11;
-    static constexpr int kTexturesModRowCount = 5;
-    static constexpr int kEngineRowCount = kGraphicsRowCount + kTexturesModRowCount;   /* 16 des.ini rows */
+    static constexpr int kTexturesModRowCount = 9;
+    static constexpr int kEngineRowCount = kGraphicsRowCount + kTexturesModRowCount;   /* 20 des.ini rows */
     static constexpr int kControlsRowCount = 6;
     static constexpr int kBootStorageRowCount = 4;
-    static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;   /* 26 */
+    static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;   /* 30 */
+    /* System > Diagnostic Controls rows: 0 verbose, 1 force safe, 2 export logs, 3 hardware dry run,
+     * 4 clear shader cache, 5 back up save data. */
+    static constexpr int kDebugActionCount = 6;
     /* Runtime rows follow the des.ini rows. */
     static constexpr int kRowDeadzone = kEngineRowCount;
     static constexpr int kRowCameraSens = kRowDeadzone + 1;
@@ -614,6 +618,11 @@ public:
     }
     void SetCustomGameFolder(std::string path) { settings_.customGameFolder = NormalizeFolderPath(std::move(path)); }
     void SetSafeModeCrashCount(uint32_t n) { safeModeCrashCount_ = n; }
+    /* One-line results shown beside the Diagnostic Controls rows 4 and 5. */
+    void SetShaderCacheStatus(std::string text) { shaderCacheStatus_ = std::move(text); focusRev_++; }
+    void SetSaveBackupStatus(std::string text) { saveBackupStatus_ = std::move(text); focusRev_++; }
+    std::string const& ShaderCacheStatus() const { return shaderCacheStatus_; }
+    std::string const& SaveBackupStatus() const { return saveBackupStatus_; }
     void SetBrowserState(std::string path, std::vector<BrowserEntry> entries, FolderStatus status) {
         browserPath_ = NormalizeFolderPath(std::move(path));
         browserEntries_ = std::move(entries);
@@ -988,7 +997,7 @@ private:
                     focusRev_++;
                 }
             } else if (systemSection_ == 0 && systemColumn_ == 1) {
-                const int v = std::max(0, std::min(3, debugFocus_ + d));
+                const int v = std::max(0, std::min(kDebugActionCount - 1, debugFocus_ + d));
                 if (v != debugFocus_) { debugFocus_ = v; focusRev_++; }
             } else if (systemSection_ == 0 && systemColumn_ == 2) {
                 ScrollLogs(d);
@@ -1078,6 +1087,8 @@ private:
                 }
                 if (debugFocus_ == 2) return Effect::ExportLogs;
                 if (debugFocus_ == 3) return scan_.status == GameStatus::Ready ? Effect::HardwareDryRun : Effect::None;
+                if (debugFocus_ == 4) return Effect::ClearShaderCache;
+                if (debugFocus_ == 5) return Effect::BackupSaves;
             }
         }
         return Effect::None;
@@ -1104,6 +1115,8 @@ private:
     int systemSection_ = 0;   /* 0 = Diagnostics & Logs, 1..5 = Guide chapters 1..5 */
     int systemColumn_ = 0;    /* 0 = left section rail, 1 = debug controls / guide reader, 2 = log reader */
     int debugFocus_ = 0;
+    std::string shaderCacheStatus_ = "Delete cached DXBC/PSO";
+    std::string saveBackupStatus_ = "Copy saves to backup folder";
     int guideScroll_ = 0;
     int guideViewport_ = 18;
 

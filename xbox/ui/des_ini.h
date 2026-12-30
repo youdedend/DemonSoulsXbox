@@ -92,6 +92,20 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"DES_MODMENU", "In-Game Mod Menu", "0",
             "Hold SELECT + L3 in-game to open the Liquid Glass Mod Menu (World Tendency, Teleport, Items, Enemy Spawn, Cheats). Applies at next launch.", true,
             {{"0", "OFF"}, {"1", "ON (SELECT + L3)"}}});
+        /* Round 64: four Gameplay & QoL settings, already consumed (project/launcher, project/ds_modmenu.cpp,
+         * ps3recomp/libs/video/rsx_tex_pack.c). Appended after DES_MODMENU so rows 0..15 keep their indices. */
+        f.push_back({"DES_OMNIROLL", "Omnidirectional Roll", "0",
+            "Locked-on rolls follow the left stick in every direction instead of the four PS3 directions. Applies at next launch.", true,
+            {{"0", "OFF (PS3 4-Way)"}, {"1", "ON (360-Deg Free Roll)"}}});
+        f.push_back({"DES_EASY", "Easy Mode (Half Damage)", "0",
+            "Halves the damage the player takes from enemy hits. Applies at next launch.", true,
+            {{"0", "OFF (Original)"}, {"1", "ON (50% Damage)"}}});
+        f.push_back({"DES_MANA_REGEN", "Passive Mana Regen", "0",
+            "Gradually regenerates MP over time (3 MP per second of game time). Applies at next launch.", true,
+            {{"0", "OFF (Original)"}, {"1", "ON (3 MP / sec)"}}});
+        f.push_back({"LD_TEX_PAD", "Controller Button Icons", "auto",
+            "Picks the button icon set. Auto follows the connected controller; Xbox or PlayStation force one set. Needs the matching icon files. Applies at next launch.", true,
+            {{"auto", "Auto (Xbox)"}, {"xbox", "Xbox (A/B/X/Y)"}, {"ps3", "PlayStation (PS3)"}}});
         return f;
     }();
     return fields;

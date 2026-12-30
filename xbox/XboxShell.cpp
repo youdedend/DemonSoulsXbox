@@ -1374,6 +1374,162 @@ void XboxShell::export_boot_log() {
     bootlog("ds_boot: log export %s -> LocalState\\ds_boot_export.log", ok ? "complete" : "failed");
 }
 
+/* ---- Round 64: Diagnostic Controls maintenance -----------------------------
+ * Only AppContainer-legal calls: FindFirstFileExFromAppW, FindNextFileW,
+ * CreateFile2FromAppW, DeleteFileFromAppW, CreateDirectoryFromAppW (through
+ * make_dirs_leaf_first). No desktop shell file-copy or legacy attribute calls. */
+namespace {
+
+constexpr int kSaveBackupMaxDepth = 4;   /* directory levels entered below the savedata root */
+
+struct MaintTally {
+    unsigned           files  = 0;
+    unsigned           failed = 0;
+    unsigned long long bytes  = 0;
+};
+
+bool maint_dir_exists(std::wstring const& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE const find = FindFirstFileExFromAppW((dir + L"\\*").c_str(), FindExInfoBasic, &fd,
+        FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) return false;
+    FindClose(find);
+    return true;
+}
+
+/* One file, 8 KiB at a time. The destination is flushed before it counts as saved;
+ * a failed copy removes its partial output. */
+bool maint_copy_file(std::wstring const& src, std::wstring const& dst) {
+    CREATEFILE2_EXTENDED_PARAMETERS rp{}; rp.dwSize = sizeof(rp);
+    HANDLE const in = CreateFile2FromAppW(src.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, &rp);
+    if (in == INVALID_HANDLE_VALUE) return false;
+    CREATEFILE2_EXTENDED_PARAMETERS wp{}; wp.dwSize = sizeof(wp); wp.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE const out = CreateFile2FromAppW(dst.c_str(), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, &wp);
+    if (out == INVALID_HANDLE_VALUE) { CloseHandle(in); return false; }
+    char buf[8192];
+    DWORD got = 0;
+    bool ok = true;
+    for (;;) {
+        if (!ReadFile(in, buf, sizeof buf, &got, nullptr)) { ok = false; break; }
+        if (got == 0) break;
+        DWORD written = 0;
+        if (!WriteFile(out, buf, got, &written, nullptr) || written != got) { ok = false; break; }
+    }
+    if (ok) ok = FlushFileBuffers(out) != FALSE;
+    CloseHandle(out);
+    CloseHandle(in);
+    if (!ok) DeleteFileFromAppW(dst.c_str());
+    return ok;
+}
+
+/* Recursive copy. depth 0 is the savedata root; a directory is entered only while
+ * depth < kSaveBackupMaxDepth, so nothing deeper than the cap is copied. */
+void maint_copy_tree(std::wstring const& src, std::wstring const& dst, int depth, MaintTally& t) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE const find = FindFirstFileExFromAppW((src + L"\\*").c_str(), FindExInfoBasic, &fd,
+        FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring const from = src + L"\\" + fd.cFileName;
+        std::wstring const to = dst + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth >= kSaveBackupMaxDepth) continue;
+            if (!make_dirs_leaf_first(to)) { t.failed++; continue; }
+            maint_copy_tree(from, to, depth + 1, t);
+        } else if (maint_copy_file(from, to)) {
+            t.files++;
+            t.bytes += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        } else {
+            t.failed++;
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+} // namespace
+
+void XboxShell::clear_shader_cache() {
+    try {
+        std::wstring const dir = s2w(m_localRoot + "\\shader_cache");
+        WIN32_FIND_DATAW fd{};
+        HANDLE const find = FindFirstFileExFromAppW((dir + L"\\*").c_str(), FindExInfoBasic, &fd,
+            FindExSearchNameMatch, nullptr, 0);
+        if (find == INVALID_HANDLE_VALUE) {
+            m_ui.SetShaderCacheStatus("No shader cache yet");
+            bootlog("ds_boot: shader cache clear: no cache folder");
+            return;
+        }
+        unsigned removed = 0, failed = 0;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (DeleteFileFromAppW((dir + L"\\" + fd.cFileName).c_str())) removed++; else failed++;
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+        std::string text;
+        if (removed == 0 && failed == 0) text = "Shader cache is already empty";
+        else if (failed == 0)            text = "Cleared " + std::to_string(removed) + " cached shader file(s)";
+        else                             text = "Cleared " + std::to_string(removed) + ", " + std::to_string(failed) + " locked";
+        m_ui.SetShaderCacheStatus(text);
+        bootlog("ds_boot: shader cache clear: removed=%u failed=%u", removed, failed);
+    } catch (...) {
+        m_ui.SetShaderCacheStatus("Shader cache clear failed");
+        bootlog("ds_boot: shader cache clear threw (ignored)");
+    }
+}
+
+void XboxShell::backup_saves() {
+    try {
+        std::string const eboot = m_ui.scan().readyPath;
+        if (eboot.empty()) {
+            m_ui.SetSaveBackupStatus("Select a game first");
+            bootlog("ds_boot: save backup skipped: no ready EBOOT");
+            return;
+        }
+        /* The same storage root the launch uses: PS3_GAMEDATA_ROOT = <root>\gamedata. */
+        char usb_root[512] = "";
+        uwp_fs_probe_usb("DemonsSouls", usb_root, sizeof usb_root);
+        std::string const root = xbox::paths::SelectStorageRootForEboot(
+            m_customGameFolder, usb_root, m_localRoot, eboot);
+        std::wstring const src = s2w(root + "\\gamedata\\dev_hdd0\\home\\00000001\\savedata");
+        if (!maint_dir_exists(src)) {
+            m_ui.SetSaveBackupStatus("No save data found");
+            bootlog("ds_boot: save backup: no savedata folder");
+            return;
+        }
+
+        /* USB first when a drive is present; any failure falls back to LocalState. */
+        MaintTally t;
+        std::string where;
+        if (usb_root[0]) {
+            std::wstring const usbDst = s2w(std::string(usb_root) + "\\savedata_backup");
+            if (make_dirs_leaf_first(usbDst)) {
+                maint_copy_tree(src, usbDst, 0, t);
+                if (t.files > 0 && t.failed == 0) where = "USB";
+            }
+            if (where.empty()) bootlog("ds_boot: save backup to USB incomplete; falling back to LocalState");
+        }
+        if (where.empty()) {
+            t = MaintTally{};
+            std::wstring const localDst = s2w(m_localRoot + "\\savedata_backup");
+            if (make_dirs_leaf_first(localDst)) maint_copy_tree(src, localDst, 0, t);
+            where = "LocalState";
+        }
+
+        std::string text;
+        if (t.files == 0 && t.failed == 0) text = "No save files to back up";
+        else if (t.failed == 0)            text = "Backed up " + std::to_string(t.files) + " file(s) to " + where;
+        else                               text = "Backup incomplete: " + std::to_string(t.failed) + " file(s) failed";
+        m_ui.SetSaveBackupStatus(text);
+        bootlog("ds_boot: save backup -> %s files=%u failed=%u bytes=%llu",
+                where.c_str(), t.files, t.failed, t.bytes);
+    } catch (...) {
+        m_ui.SetSaveBackupStatus("Save backup failed");
+        bootlog("ds_boot: save backup threw (ignored)");
+    }
+}
+
 void XboxShell::refresh_browser(std::string path) {
     path = xbox::ui::NormalizeFolderPath(std::move(path));
     std::vector<xbox::ui::BrowserEntry> entries = enumerate_browser_folders(path, m_localRoot);
@@ -1872,6 +2028,10 @@ void XboxShell::Run() {
                     clear_saved_game_path();
                 } else if (effect == Effect::ExportLogs) {
                     export_boot_log();
+                } else if (effect == Effect::ClearShaderCache) {
+                    clear_shader_cache();
+                } else if (effect == Effect::BackupSaves) {
+                    backup_saves();
                 } else if (effect == Effect::SettingsChanged) {
                     persist_preferences();
                 } else if (effect == Effect::SaveDesIni) {

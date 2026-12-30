@@ -127,6 +127,9 @@ private:
     void persist_game_path(std::string const& path);
     void clear_saved_game_path();
     void export_boot_log();
+    /* Round 64 Diagnostic Controls maintenance. Never throws; results go to the row's status text. */
+    void clear_shader_cache();   /* LocalState\shader_cache: delete the cached DXBC/PSO files */
+    void backup_saves();         /* savedata -> USB\savedata_backup, else LocalState\savedata_backup */
     void start_overlay();
     bool recover_graphics();
     void stop_graphics(std::string const& error);

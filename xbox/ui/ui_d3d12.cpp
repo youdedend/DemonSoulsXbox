@@ -373,8 +373,8 @@ Rect SystemRailRect(int idx) {
 }
 
 Rect DebugActionRect(int idx) {
-    const float top = 602.0f + (float)idx * 74.0f;
-    return { kSysTelemetry.l + 24.0f, top, kSysTelemetry.r - 24.0f, top + 62.0f };
+    const float top = 554.0f + (float)idx * 61.0f;
+    return { kSysTelemetry.l + 24.0f, top, kSysTelemetry.r - 24.0f, top + 52.0f };
 }
 
 } // namespace
@@ -1240,21 +1240,25 @@ void DrawSystemAndGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th
         y += 40.0f;
     }
 
-    Text(I, "Diagnostic Controls", kSysTelemetry.l + 28.0f, 554.0f, 480.0f, 34.0f,
+    Text(I, "Diagnostic Controls", kSysTelemetry.l + 28.0f, 516.0f, 480.0f, 34.0f,
          26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
-    const char* labels[4] = {
+    const char* labels[UiModel::kDebugActionCount] = {
         "Verbose Runtime Logging",
         "Safe Mode on Next Boot",
         "Export Boot Log Snapshot",
-        "Run Hardware Dry-Run"
+        "Run Hardware Dry-Run",
+        "Clear Shader Cache",
+        "Backup Save Data"
     };
-    const char* values[4] = {
+    const std::string values[UiModel::kDebugActionCount] = {
         m.verboseLogging() ? "ON" : "OFF",
         m.forceSafeModeNextBoot() ? "ARMED" : "OFF",
         "Save ds_boot_export.log",
-        m.status() == GameStatus::Ready ? "Test Without PPU" : "Needs Valid ELF"
+        m.status() == GameStatus::Ready ? "Test Without PPU" : "Needs Valid ELF",
+        m.ShaderCacheStatus(),
+        m.SaveBackupStatus()
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < UiModel::kDebugActionCount; ++i) {
         const Rect rc = DebugActionRect(i);
         const bool focused = m.systemColumn() == 1 && m.debugFocus() == i;
         DrawGlassRow(I, rc, 12.0f, focused, th, false);
