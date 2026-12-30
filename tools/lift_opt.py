@@ -6,8 +6,10 @@ reads that tree and writes an optimised copy of it to another directory (project
 DS_LIFT_OPT builds from the copy), so the patches never see the rewritten text and
 patch_sync.py's in-place update of port/recompiled keeps working.
 
-Passes this tree runs by default: drain,mem,cs,cr,vscr,vbyte,nan (DEFAULT_PASSES). Anything else is refused by main() with the
-reason in REJECT_REASON; the upstream text transforms stay in the file for their own tests.
+Passes this tree runs by default: drain,mem,cs,cr,vscr,vbyte,nan,tail (DEFAULT_PASSES). Anything else is refused by main()
+with the reason in REJECT_REASON (noalias and so, never enabled); the upstream text transforms stay in the file for their own tests.
+The tail pass skips any function that contains DS_SETJMP( (conservative: a tail call out of a setjmp frame is not verified); such a function keeps
+its g_trampoline_fn writes, so LIFT_OPT_TAIL_NODRAIN is 0 for its chunk and DRAIN_TRAMPOLINE stays.
 
   drain  DRAIN_TRAMPOLINE after a call is one test of the thread-local trampoline pointer, with the
          loop out of line (ppu_drain_slow). The debug TOC-register check the patches added after
@@ -63,12 +65,11 @@ from multiprocessing import Pool
 ALL_PASSES = ('drain', 'mem', 'so', 'cs', 'cr', 'noalias', 'vscr', 'vbyte', 'nan', 'tail')
 
 # What this tree may run. Everything else is refused by main() with the reason given here.
-DEFAULT_PASSES = ('drain', 'mem', 'cs', 'cr', 'vscr', 'vbyte', 'nan')
+DEFAULT_PASSES = ('drain', 'mem', 'cs', 'cr', 'vscr', 'vbyte', 'nan', 'tail')
 ALLOWED_PASSES = frozenset(DEFAULT_PASSES)
 REJECT_REASON = {
     'noalias': 'hangs clang-cl boot (never enabled)',
     'so': 'XER.SO is set by overflow ops and mtxer in this tree (ppu_context.h, lifter), so dropping the term is unsound',
-    'tail': 'needs PPU_TAIL and lift_opt_tail.h, not validated against this tree',
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -259,7 +260,9 @@ SETJMP_MARK = 'DS_SETJMP('
 
 
 def opt_tail(lines):
-    """lines: one lifted function's body."""
+    """lines: one lifted function's body. A function that calls DS_SETJMP( is left alone (conservative, not verified safe as a tail call)."""
+    if any(SETJMP_MARK in l for l in lines):
+        return lines
     out = []
     for l in lines:
         if 'g_trampoline_fn' in l:

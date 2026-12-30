@@ -1640,7 +1640,14 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
  * (0 when off). With it off, each hook is one predictable branch on it: no atomics, no clock. */
 #include <chrono>
 static int s_ppu_hot_stats = -1;
-static struct PpuHotInit { PpuHotInit() { const char* e = getenv("SPU_LR_WAIT_STATS"); s_ppu_hot_stats = (e && e[0] == '1') ? 1 : 0; } } s_ppu_hot_init;
+/* Round 62: re-read SPU_LR_WAIT_STATS. A static constructor runs before XboxShell applies des.ini, so on Xbox the
+ * value must also be read from ppu_pgcls_rebuild() (called after des.ini, from alloc_guest_vm and vm_null_sweep). */
+static void ppu_hot_refresh_env(void)
+{
+    const char* e = getenv("SPU_LR_WAIT_STATS");
+    __atomic_store_n(&s_ppu_hot_stats, (e && e[0] == '1') ? 1 : 0, __ATOMIC_RELAXED);
+}
+static struct PpuHotInit { PpuHotInit() { ppu_hot_refresh_env(); } } s_ppu_hot_init;
 static uint64_t s_ph_icall, s_ph_icall_miss, s_ph_vm_w_slow, s_ph_vm_w_coh, s_ph_pgcls_marked, s_ph_gate;
 static uint64_t s_ph_t0_us;   /* 0 = window not started yet */
 static uint64_t ppu_hot_now_us(void)
@@ -1820,6 +1827,7 @@ static struct PpuPgclsInit {
  * that read or its own ppu_pgcls_mark_line runs after the store, so no reserved page stays open. */
 extern "C" void ppu_pgcls_rebuild(void)
 {
+    ppu_hot_refresh_env();   /* Round 62: des.ini is applied by now on Xbox */
     ppu_pgcls_in in;
     in.vm_size = ppu_vm_size;
     in.hle_base = ppu_hle_inject_base;

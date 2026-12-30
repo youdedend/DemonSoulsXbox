@@ -1411,6 +1411,21 @@ class TailTests(unittest.TestCase):
         got = L.opt_chunk(self.chunk(extra), {'drain', 'tail'})
         self.assertEqual(L.tail_writes(got), 1)
 
+    def test_setjmp_function_is_left_alone(self):
+        # a function that calls setjmp is not a tail-call candidate (conservative guard): opt_tail must not touch it
+        sj = ['void func_00006000(ppu_context* ctx) {',
+              I + 'if (!DS_SETJMP(*(jmp_buf*)_sj)) func_00002000(ctx); } DRAIN_TRAMPOLINE(ctx);',
+              I + '{ g_trampoline_fn = (void(*)(void*))func_00005000; return; }',
+              '}']
+        self.assertEqual(L.opt_tail(list(sj)), sj)
+        got = L.opt_chunk(self.chunk('\n'.join(sj) + '\n'), {'drain', 'tail'})
+        sj_text = got[got.index('void func_00006000'):]
+        sj_text = sj_text[:sj_text.index('\n}')]
+        self.assertNotIn('PPU_TAIL', sj_text)
+        self.assertIn('{ g_trampoline_fn = (void(*)(void*))func_00005000; return; }', sj_text)
+        self.assertIn('PPU_TAIL(func_00005000)', got)     # the other functions still get their tail
+        self.assertEqual(L.tail_writes(got), 1)           # the kept write leaves DRAIN_TRAMPOLINE on for this chunk
+
     def test_no_tail_sites_no_defs(self):
         body = '#include "ppu_recomp.h"\n' + DRAIN_TOC + FNHDR + '\n' + I + 'return;\n}\n'
         got = L.opt_chunk(body, {'drain', 'tail'})
@@ -1434,7 +1449,6 @@ class TailTests(unittest.TestCase):
                     hdr = f.read()
             return r, hdr
 
-    @unittest.skip('tail is refused by the CLI in this tree (REJECT_REASON); the tail library tests still run')
     def test_cli_header(self):
         r, hdr = self.run_cli(self.chunk())
         self.assertEqual(r.returncode, 0, r.stderr)

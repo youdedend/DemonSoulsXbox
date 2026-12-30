@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke test for tools/lift_opt.py as this tree runs it (drain,mem,cs,cr,vscr,vbyte,nan).
+"""Smoke test for tools/lift_opt.py as this tree runs it (drain,mem,cs,cr,vscr,vbyte,nan,tail).
 
 Input is the lifter's real SOURCE_PREAMBLE and HEADER_PREAMBLE (ps3recomp/tools/ppu_lifter.py) plus two functions in its
 output format: a compare feeding a branch with a DRAIN_TRAMPOLINE call, and a _cs_ register-save frame. Checks:
@@ -98,7 +98,7 @@ class LiftOptSmokeTest(unittest.TestCase):
     # --- defaults and refusals -------------------------------------------------------------------------------
 
     def test_default_passes_are_drain_cs_cr_and_never_noalias(self):
-        self.assertEqual(tuple(self.lo.DEFAULT_PASSES), ('drain', 'mem', 'cs', 'cr', 'vscr', 'vbyte', 'nan'))
+        self.assertEqual(tuple(self.lo.DEFAULT_PASSES), ('drain', 'mem', 'cs', 'cr', 'vscr', 'vbyte', 'nan', 'tail'))
         self.assertNotIn('noalias', self.lo.DEFAULT_PASSES)
         self.assertNotIn('noalias', self.lo.ALLOWED_PASSES)
 
@@ -120,7 +120,7 @@ class LiftOptSmokeTest(unittest.TestCase):
                       r'cs/cr: (\d+) lines removed', r.stdout)
         self.assertIsNotNone(m, r.stdout)
         self.assertEqual(m.group(1), '3')
-        self.assertEqual(m.group(3), 'cr,cs,drain,mem,nan,vbyte,vscr')
+        self.assertEqual(m.group(3), 'cr,cs,drain,mem,nan,tail,vbyte,vscr')
         self.assertEqual(m.group(4), '1')
         self.assertGreater(int(m.group(5)), 0)
         with open(os.path.join(dst, 'ppu_recomp_000.cpp')) as f:
@@ -131,6 +131,8 @@ class LiftOptSmokeTest(unittest.TestCase):
         self.assertNotIn('vm_write64(ctx->gpr[1] + 0xD8', out)
         self.assertIn('vm_write64(ctx->gpr[1] + -0xE0', out)      # the stdu itself is not a register save
         self.assertTrue(os.path.exists(os.path.join(dst, 'ppu_opt_rt.cpp')))
+        with open(os.path.join(dst, 'lift_opt_tail.h')) as f:      # tail: header written, no trampoline writes left
+            self.assertIn('#define LIFT_OPT_TAIL_NODRAIN 1', f.read())
 
     # --- determinism ------------------------------------------------------------------------------------------
 

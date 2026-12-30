@@ -204,8 +204,8 @@ def validate_spu(root):
 def run_lift_opt(lifted, repo, work):
     """Run the post-lift passes (tools/lift_opt.py) on the PPU output, into a copy. DES_LIFT_OPT=0 opts out.
 
-    drain,mem,cs,cr,vscr,vbyte,nan (lift_opt.py DEFAULT_PASSES). so and tail stay refused (see REJECT_REASON in
-    tools/lift_opt.py); noalias is never enabled (hangs clang-cl boot). The copy is deterministic so sccache can reuse the .obj files.
+    drain,mem,cs,cr,vscr,vbyte,nan,tail (lift_opt.py DEFAULT_PASSES). so stays refused and noalias is never enabled
+    (see REJECT_REASON in tools/lift_opt.py; noalias hangs clang-cl boot). The copy is deterministic so sccache can reuse the .obj files.
     Guest identifiers go to the private log only; CI prints the counts.
     """
     global STAGE
@@ -219,7 +219,7 @@ def run_lift_opt(lifted, repo, work):
     started = time.monotonic()
     with (work / 'lift_opt-private.log').open('wb') as log:
         subprocess.run([sys.executable, str(repo / 'tools/lift_opt.py'), str(lifted), str(dst),
-                        '--passes', 'drain,mem,cs,cr,vscr,vbyte,nan', *jobs],
+                        '--passes', 'drain,mem,cs,cr,vscr,vbyte,nan,tail', *jobs],
                        check=True, stdout=log, stderr=subprocess.STDOUT)
     for line in (work / 'lift_opt-private.log').read_text(encoding='utf-8', errors='replace').splitlines():
         if line.startswith('lift_opt: '):
