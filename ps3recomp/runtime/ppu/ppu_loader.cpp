@@ -1636,11 +1636,56 @@ static PPU_THREAD_LOCAL int      g_dispatch_depth = 0;
 extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
 extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
 
+/* Round 61 (TASK 3): [ppu-hot] telemetry, on only with SPU_LR_WAIT_STATS=1. s_ppu_hot_stats is read once at startup
+ * (0 when off). With it off, each hook is one predictable branch on it: no atomics, no clock. */
+#include <chrono>
+static int s_ppu_hot_stats = -1;
+static struct PpuHotInit { PpuHotInit() { const char* e = getenv("SPU_LR_WAIT_STATS"); s_ppu_hot_stats = (e && e[0] == '1') ? 1 : 0; } } s_ppu_hot_init;
+static uint64_t s_ph_icall, s_ph_icall_miss, s_ph_vm_w_slow, s_ph_vm_w_coh, s_ph_pgcls_marked, s_ph_gate;
+static uint64_t s_ph_t0_us;   /* 0 = window not started yet */
+static uint64_t ppu_hot_now_us(void)
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+/* One line per 5 s. Checked every 4096th icall or vm_w_slow; the window start is a CAS, so only one thread prints. */
+static void ppu_hot_report(void)
+{
+    const uint64_t now = ppu_hot_now_us();
+    uint64_t t0 = __atomic_load_n(&s_ph_t0_us, __ATOMIC_RELAXED);
+    if (t0 == 0) {
+        uint64_t z = 0;
+        __atomic_compare_exchange_n(&s_ph_t0_us, &z, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return;
+    }
+    if (now - t0 < 5000000ull) return;
+    if (!__atomic_compare_exchange_n(&s_ph_t0_us, &t0, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    const double secs = (double)(now - t0) / 1e6;
+    const uint64_t ic  = __atomic_exchange_n(&s_ph_icall, 0, __ATOMIC_RELAXED);
+    const uint64_t icm = __atomic_exchange_n(&s_ph_icall_miss, 0, __ATOMIC_RELAXED);
+    const uint64_t vw  = __atomic_exchange_n(&s_ph_vm_w_slow, 0, __ATOMIC_RELAXED);
+    const uint64_t vc  = __atomic_exchange_n(&s_ph_vm_w_coh, 0, __ATOMIC_RELAXED);
+    const uint64_t pg  = __atomic_load_n(&s_ph_pgcls_marked, __ATOMIC_RELAXED);
+    fprintf(stderr, "[ppu-hot] icall %.0f/s (miss %.2f%%) | vm_w_slow %.0f/s (coh %.2f%%) | pgcls_st_pages %u\n",
+            (double)ic / secs, ic ? 100.0 * (double)icm / (double)ic : 0.0,
+            (double)vw / secs, vw ? 100.0 * (double)vc / (double)vw : 0.0, (unsigned)pg);
+}
+static inline void ppu_hot_gate(void)
+{
+    if ((__atomic_fetch_add(&s_ph_gate, 1, __ATOMIC_RELAXED) & 4095u) == 0) ppu_hot_report();
+}
+static inline void ppu_hot_vm_w_hook(void)
+{
+    if (__builtin_expect(s_ppu_hot_stats > 0, 0)) { __atomic_fetch_add(&s_ph_vm_w_slow, 1, __ATOMIC_RELAXED); ppu_hot_gate(); }
+}
+
 /* Every guest store commits through this: on a line no SPU has reserved (all of
  * them, until SPU code runs) it is the plain memcpy it replaced. */
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
         if (spu_coh_line_reserved((uint32_t)(a))) {                           \
+            if (__builtin_expect(s_ppu_hot_stats > 0, 0))                     \
+                __atomic_fetch_add(&s_ph_vm_w_coh, 1, __ATOMIC_RELAXED);      \
             spu_lockline_lock();                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
             spu_coh_notify_write_ppu((uint32_t)(a));   /* fix 67 */           \
@@ -1795,7 +1840,9 @@ extern "C" void ppu_pgcls_rebuild(void)
  * the store bit, so it is safe from any SPU thread at any time. */
 extern "C" void ppu_pgcls_mark_line(uint32_t ea)
 {
-    __atomic_fetch_or(&ppu_pgcls[ea >> 12], (uint8_t)PPU_PGCLS_ST, __ATOMIC_SEQ_CST);
+    const uint8_t old = __atomic_fetch_or(&ppu_pgcls[ea >> 12], (uint8_t)PPU_PGCLS_ST, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(s_ppu_hot_stats > 0, 0) && !(old & PPU_PGCLS_ST))
+        __atomic_fetch_add(&s_ph_pgcls_marked, 1, __ATOMIC_RELAXED);   /* once per page, on the first mark */
 }
 
 uint8_t  vm_read8 (uint64_t a) { if (vm_oob((uint32_t)a,1)) return 0; vm_hotmap((uint32_t)a,1);
@@ -2159,7 +2206,7 @@ extern "C" void ppu_ww_note_atomic(uint32_t ea, uint32_t val, int width, void* r
 {
     barrier_watch_hit(ea, val, width, ra);
 }
-void vm_write8 (uint64_t a, uint8_t  v) { barrier_watch_hit((uint32_t)a, v, 1, __builtin_return_address(0)); if (vm_oob((uint32_t)a,1) || vm_null_store((uint32_t)a, v, 1, __builtin_return_address(0))) return;
+void vm_write8 (uint64_t a, uint8_t  v) { ppu_hot_vm_w_hook(); barrier_watch_hit((uint32_t)a, v, 1, __builtin_return_address(0)); if (vm_oob((uint32_t)a,1) || vm_null_store((uint32_t)a, v, 1, __builtin_return_address(0))) return;
 #ifdef _WIN32
     /* PT detector: does this byte-write turn its word into the hunted truncated value? */
     { if(g_pt_val==-2){const char*e=getenv("PT"); g_pt_val=e?(int64_t)strtoul(e,0,16):-1;}
@@ -2169,9 +2216,9 @@ void vm_write8 (uint64_t a, uint8_t  v) { barrier_watch_hit((uint32_t)a, v, 1, _
         else if(((uint32_t)a&3)==0 && v!=0) pt_restore(wa); /* MSB byte set non-zero = restored */ } }
 #endif
     VM_WRITE_COH(a, &v, 1); }
-void vm_write16(uint64_t a, uint16_t v) { barrier_watch_hit((uint32_t)a, v, 2, __builtin_return_address(0)); if (vm_oob((uint32_t)a,2) || vm_null_store((uint32_t)a, v, 2, __builtin_return_address(0))) return;
+void vm_write16(uint64_t a, uint16_t v) { ppu_hot_vm_w_hook(); barrier_watch_hit((uint32_t)a, v, 2, __builtin_return_address(0)); if (vm_oob((uint32_t)a,2) || vm_null_store((uint32_t)a, v, 2, __builtin_return_address(0))) return;
     v = __builtin_bswap16(v); VM_WRITE_COH(a, &v, 2); }
-void vm_write32(uint64_t a, uint32_t v) { barrier_watch_hit((uint32_t)a, v, 4, __builtin_return_address(0)); if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, __builtin_return_address(0))) return;
+void vm_write32(uint64_t a, uint32_t v) { ppu_hot_vm_w_hook(); barrier_watch_hit((uint32_t)a, v, 4, __builtin_return_address(0)); if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, __builtin_return_address(0))) return;
 #ifdef _WIN32
     /* PT restore: a full-word store of a valid pointer (high byte set) to a
      * previously-truncated slot clears the record (that truncation was transient). */
@@ -2184,6 +2231,7 @@ void vm_write32(uint64_t a, uint32_t v) { barrier_watch_hit((uint32_t)a, v, 4, _
        * are guest memory and the PPU reads most of them straight back. */
       if (spu_raw_is_reg((uint32_t)a)) spu_raw_reg_store((uint32_t)a, _v, 4); } }
 void vm_write64(uint64_t a, uint64_t v) {
+    ppu_hot_vm_w_hook();
     /* PPU_WWATCH covers the 64-bit store too. It did not, which made the watch
      * blind to exactly the code that matters most for it: every bignum and
      * every 64-bit struct field is written with std, so a watch on one would
@@ -2254,8 +2302,10 @@ typedef void (*ppu_fn)(ppu_context*);
 #define PPU_HASH_SIZE (1u << PPU_HASH_BITS)
 #define PPU_HASH_MASK (PPU_HASH_SIZE - 1)
 
-static uint32_t g_addr[PPU_HASH_SIZE];
-static ppu_fn   g_fn[PPU_HASH_SIZE];
+/* Round 61 (TASK 1): address and function interleaved in one 16-byte slot, so a probe touches one cache line
+ * instead of two (the old split arrays cost a second L2/L3 miss on every cold probe). */
+struct ppu_fn_slot { uint32_t addr; ppu_fn fn; };
+static ppu_fn_slot g_fn_tab[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
@@ -2265,8 +2315,8 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) { g_fn[i] = fn; return; }   /* overwrite */
+        if (g_fn_tab[i].fn == nullptr) { g_fn_tab[i].addr = a; g_fn_tab[i].fn = fn; g_fn_count++; return; }
+        if (g_fn_tab[i].addr == a) { g_fn_tab[i].fn = fn; return; }   /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2286,7 +2336,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
 {
     if (!g_inv_n) {
         for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
-            if (g_fn[i]) { g_inv[g_inv_n].host = (void*)g_fn[i]; g_inv[g_inv_n].guest = g_addr[i]; g_inv_n++; }
+            if (g_fn_tab[i].fn) { g_inv[g_inv_n].host = (void*)g_fn_tab[i].fn; g_inv[g_inv_n].guest = g_fn_tab[i].addr; g_inv_n++; }
         /* insertion-sort-free: qsort by host ptr */
         qsort(g_inv, g_inv_n, sizeof(g_inv[0]),
               [](const void* a, const void* b) -> int {
@@ -2307,8 +2357,8 @@ static ppu_fn ppu_lookup(uint32_t a)
 {
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) return nullptr;
-        if (g_addr[i] == a) return g_fn[i];
+        if (g_fn_tab[i].fn == nullptr) return nullptr;
+        if (g_fn_tab[i].addr == a) return g_fn_tab[i].fn;
         i = (i + 1) & PPU_HASH_MASK;
     }
     return nullptr;
@@ -2702,19 +2752,24 @@ static int ps3_icall_fast_on(void)
     }
     return on;
 }
-enum { ICACHE_N = 1024 };
+enum { ICACHE_BITS = 12, ICACHE_N = 1u << ICACHE_BITS };   /* Round 61: 4096 slots, 64 KiB per thread */
 static PPU_THREAD_LOCAL struct { uint32_t a; ppu_fn f; } g_icache[ICACHE_N];
 
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
     if (!g_icall_target_set && ps3_icall_fast_on()) {
         const uint32_t addr = (uint32_t)ctx->ctr;
-        const uint32_t ci = (addr >> 2) & (ICACHE_N - 1);
+        /* Round 61: Knuth multiplicative hash. The old (addr >> 2) index aliased every 16 KiB of .text onto one slot. */
+        const uint32_t ci = (addr * 2654435761u) >> (32 - ICACHE_BITS);
+        if (__builtin_expect(s_ppu_hot_stats > 0, 0)) { __atomic_fetch_add(&s_ph_icall, 1, __ATOMIC_RELAXED); ppu_hot_gate(); }
         ppu_fn fn = (g_icache[ci].a == addr && addr) ? g_icache[ci].f : nullptr;
-        if (!fn && addr) { fn = ppu_lookup(addr); if (fn) { g_icache[ci].a = addr; g_icache[ci].f = fn; } }
+        if (!fn && addr) {
+            if (__builtin_expect(s_ppu_hot_stats > 0, 0)) __atomic_fetch_add(&s_ph_icall_miss, 1, __ATOMIC_RELAXED);
+            fn = ppu_lookup(addr); if (fn) { g_icache[ci].a = addr; g_icache[ci].f = fn; }
+        }
         int& depth = g_dispatch_depth;
         if (fn && depth <= 4000) {
-            g_active_ctx = ctx;
+            if (g_active_ctx != ctx) g_active_ctx = ctx;   /* Round 61: skip the TLS store when it is already set */
             depth++;
             if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
             g_vcall_sp++;

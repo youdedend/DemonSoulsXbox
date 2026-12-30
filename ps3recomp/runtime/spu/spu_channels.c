@@ -1076,6 +1076,48 @@ static inline int spu_llar_wait_on(void)
 
 /* The WAIT action (after the line lock is released). Snapshot the slot, then check the line, then re-read the slot:
  * wait only when the line is unchanged and the slot has not moved (spu_llar_gen_wait_needed). */
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+/* Round 61 (TASK 2): the 128-byte lock-line compare and the single-read dual copy. Under __AVX2__ they are a handful
+ * of 32-byte vector operations; otherwise they are the memcmp and the 16-byte loop they replace (unchanged). */
+static inline int spu_line_eq128(const void* a, const void* b)
+{
+#if defined(__AVX2__)
+    const __m256i* pa = (const __m256i*)a;
+    const __m256i* pb = (const __m256i*)b;
+    __m256i acc = _mm256_xor_si256(_mm256_loadu_si256(pa + 0), _mm256_loadu_si256(pb + 0));
+    acc = _mm256_or_si256(acc, _mm256_xor_si256(_mm256_loadu_si256(pa + 1), _mm256_loadu_si256(pb + 1)));
+    acc = _mm256_or_si256(acc, _mm256_xor_si256(_mm256_loadu_si256(pa + 2), _mm256_loadu_si256(pb + 2)));
+    acc = _mm256_or_si256(acc, _mm256_xor_si256(_mm256_loadu_si256(pa + 3), _mm256_loadu_si256(pb + 3)));
+    return _mm256_testz_si256(acc, acc);
+#else
+    return memcmp(a, b, MFC_ATOMIC_LINE) == 0;
+#endif
+}
+static inline void spu_line_copy128_dual(const volatile void* src, void* dst1, void* dst2)
+{
+#if defined(__AVX2__)
+    /* Each 32-byte chunk is read ONCE by a volatile vector load and the same register is stored to both
+     * destinations: the snapshot is taken from one read of guest memory (the fix 120 invariant). */
+    typedef long long spu_line_v32 __attribute__((vector_size(32), aligned(1), may_alias));
+    const volatile spu_line_v32* s = (const volatile spu_line_v32*)src;
+    spu_line_v32* d1 = (spu_line_v32*)dst1;
+    spu_line_v32* d2 = (spu_line_v32*)dst2;
+    for (int i = 0; i < MFC_ATOMIC_LINE / 32; i++) {
+        const spu_line_v32 v = s[i];
+        d1[i] = v;
+        d2[i] = v;
+    }
+#else
+    typedef uint8_t spu_llar16 __attribute__((vector_size(16), aligned(1), may_alias));
+    const volatile spu_llar16* const sv = (const volatile spu_llar16*)src;
+    spu_llar16* const d1 = (spu_llar16*)dst1;
+    spu_llar16* const d2 = (spu_llar16*)dst2;
+    for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) { const spu_llar16 v = sv[i]; d1[i] = v; d2[i] = v; }
+#endif
+}
+
 static __attribute__((noinline)) void spu_llar_gen_wait(spu_context* ctx, uint32_t ea, const uint8_t* mem)
 {
     const uint32_t slot = spu_llar_gen_slot(ea);
@@ -1238,7 +1280,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                     ds[i] = v;
                 }
             } else {
-                for (int i = 0; i < MFC_ATOMIC_LINE / 16; i++) { const spu_llar16 v = src[i]; dl[i] = v; ds[i] = v; }
+                spu_line_copy128_dual(mem, ls, ctx->resv_line);   /* Round 61: one read, both copies */
             }
         }
         /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
@@ -1296,12 +1338,12 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
           uint32_t b = g_barrier_sync_watch;
           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
         if (light && ctx->resv_valid && ctx->resv_ea == ea &&   /* fix 111: nothing to commit */
-            memcmp(ls, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+            spu_line_eq128(ls, ctx->resv_line)) {
             /* PPU reservations end BEFORE the compare: a stwcx. that lands after it then fails, as it
              * would against the exact commit; one that landed before changed memory and fails this
              * PUTLLC instead. If this one then fails too, they were lost spuriously, which Cell allows. */
             spu_coh_break_ppu_line(ea);
-            const int ok = memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0;
+            const int ok = spu_line_eq128(mem, ctx->resv_line);
             __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);   /* consumed or lost */
             spu_coh_release(ctx);
             if (ok) {
@@ -1323,7 +1365,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
         }
         spu_lockline_lock();
         if (ctx->resv_valid && ctx->resv_ea == ea &&
-            memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+            spu_line_eq128(mem, ctx->resv_line)) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
               if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                   spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
@@ -1969,7 +2011,7 @@ static inline int spu_lrw_done(spu_context* ctx)
     if (__atomic_load_n(&ctx->event_status, __ATOMIC_SEQ_CST) & 0x400u) return 1;
     if (!__atomic_load_n(&ctx->resv_valid, __ATOMIC_SEQ_CST)) return 1;
     if (ctx->stop_request) return 1;
-    return memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0;
+    return !spu_line_eq128(vm_base + ctx->resv_ea, ctx->resv_line);
 }
 
 /* Stats per site. Round 58: sites 0..15 are the lr_wait sites the optimizer assigns (spu_opt.py lr_wait_site: image 6 +
@@ -2145,7 +2187,7 @@ static inline int spu_dqw_done(spu_context* ctx)
 {
     if (!__atomic_load_n(&ctx->resv_valid, __ATOMIC_SEQ_CST)) return 1;
     if (ctx->stop_request) return 1;
-    return memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0;
+    return !spu_line_eq128(vm_base + ctx->resv_ea, ctx->resv_line);
 }
 
 /* Fix 245: Havok's SPU ticket lock. The lifted back-edge at each Havok lock-spin site (patches: spu_opt.py poll_wait)

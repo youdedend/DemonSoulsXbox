@@ -759,6 +759,56 @@ static void test_low_ea_real_vm_guard(void)
     s_pw_stats = 0;
 }
 
+/* ---- 17. Round 61: the 128-byte line helpers (spu_line_eq128 / spu_line_copy128_dual). Under -mavx2 these are the
+ *          vector paths; otherwise the memcmp / 16-byte fallbacks. Both are checked here (see the build line in main). ---- */
+static void test_line_helpers(void)
+{
+    static uint8_t a[128 + 16], b[128 + 16], src[128 + 16], d1[128 + 16], d2[128 + 16];
+    const unsigned offs[] = { 0, 1, 3 };
+    /* equal lines at aligned and unaligned offsets */
+    for (unsigned oi = 0; oi < 3; oi++) {
+        for (int i = 0; i < 128; i++) { a[i + offs[oi]] = (uint8_t)(i * 7 + 3); }
+        memcpy(b + offs[oi], a + offs[oi], 128);
+        CHECK(spu_line_eq128(a + offs[oi], b + offs[oi]) == 1);
+    }
+    /* a single bit flipped at EVERY byte index 0..127 must make the lines unequal */
+    unsigned missed = 0;
+    for (int i = 0; i < 128; i++) {
+        for (unsigned oi = 0; oi < 3; oi++) {
+            memcpy(b + offs[oi], a + offs[oi], 128);
+            b[offs[oi] + i] ^= 0x01;
+            if (spu_line_eq128(a + offs[oi], b + offs[oi]) != 0) missed++;
+            b[offs[oi] + i] ^= 0x01;
+            CHECK(spu_line_eq128(a + offs[oi], b + offs[oi]) == 1);   /* restored: equal again */
+        }
+    }
+    CHECK(missed == 0);
+    /* the same flip with a high bit, in the last byte of each 32-byte chunk and the first byte */
+    for (int i = 0; i < 128; i += 31) {
+        memcpy(b, a, 128);
+        b[i] ^= 0x80;
+        CHECK(spu_line_eq128(a, b) == 0);
+    }
+
+    /* dual copy from an unaligned patterned source into two distinct destinations */
+    const unsigned src_offs[] = { 1, 7 };
+    for (unsigned si = 0; si < 2; si++) {
+        for (int i = 0; i < 128; i++) src[src_offs[si] + i] = (uint8_t)(0xA0u ^ (unsigned)(i * 13));
+        memset(d1, 0x55, sizeof d1);
+        memset(d2, 0xAA, sizeof d2);
+        spu_line_copy128_dual((const volatile void*)(src + src_offs[si]), d1 + 3, d2 + 1);
+        CHECK(memcmp(d1 + 3, src + src_offs[si], 128) == 0);
+        CHECK(memcmp(d2 + 1, src + src_offs[si], 128) == 0);
+        CHECK(d1[2] == 0x55 && d1[3 + 128] == 0x55);          /* nothing outside the line was written */
+        CHECK(d2[0] == 0xAA && d2[1 + 128] == 0xAA);
+    }
+#if defined(__AVX2__)
+    printf("  line helpers: AVX2 path\n");
+#else
+    printf("  line helpers: fallback path\n");
+#endif
+}
+
 int main(int argc, char** argv)
 {
     (void)argc; (void)argv;
@@ -784,6 +834,7 @@ int main(int argc, char** argv)
     test_ls_resolve_and_wake();   printf("  ls resolve and wake: %d checks\n", checks); fflush(stdout);
     test_ls_false_match();        printf("  ls false match: %d checks\n", checks); fflush(stdout);
     test_low_ea_real_vm_guard();  printf("  low ea real vm guard: %d checks\n", checks); fflush(stdout);
+    test_line_helpers();          printf("  line helpers: %d checks\n", checks); fflush(stdout);
     printf("test_spu_poll_wait: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }
