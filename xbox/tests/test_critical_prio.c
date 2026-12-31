@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 
+/* The real render-pipe header: rp_render_prio_wanted is the DES_RENDER_PRIO policy (round 73). */
+#include "../../ps3recomp/libs/video/rsx_render_pipe.h"
+
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } else checks++; } while (0)
 
 /* Mirror of ps3recomp/runtime/syscalls/sys_ppu_thread.c ppu_critical_prio_wanted (kept in step by hand; the
@@ -34,6 +37,12 @@ int main(void)
     CHECK(ppu_critical_prio_wanted("cellAudio", NULL) == 0);
     CHECK(ppu_critical_prio_wanted(NULL, NULL) == 0);
     CHECK(ppu_critical_prio_wanted("ChrInsManThread", "00") == 1);   /* only the exact "0" disables */
+    /* DES_RENDER_PRIO (render thread, Xbox only): default on, exactly "0" keeps NORMAL. */
+    CHECK(rp_render_prio_wanted(NULL) == 1);
+    CHECK(rp_render_prio_wanted("1") == 1);
+    CHECK(rp_render_prio_wanted("") == 1);
+    CHECK(rp_render_prio_wanted("0") == 0);
+    CHECK(rp_render_prio_wanted("00") == 1);
     if (fails) { printf("test_critical_prio: FAIL (%d checks, %d failures)\n", checks, fails); return 1; }
     printf("test_critical_prio: PASS (%d checks, 0 failures)\n", checks);
     return 0;

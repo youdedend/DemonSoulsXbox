@@ -2609,9 +2609,12 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     char crcHex[16];
     snprintf(crcHex, sizeof crcHex, "%08x", static_cast<unsigned>(packCrc));
     /* ar=<0|1>|pad=<xbox|ps3> keeps the four combinations (en/ar) x (xbox/ps3) apart: a switch rebuilds or hits cache. */
-    std::string const stamp = std::string(crcHex) + "|" + sourceId + "|" +
-                              std::to_string(arabic_source_size(isoPath, usrdir, root)) +
-                              (wantArabic ? "|ar=1" : "|ar=0") + (wantXboxButtons ? "|pad=xbox" : "|pad=ps3");
+    /* The stamp names the build that was actually written, so a fallback build (Xbox buttons dropped) is keyed as pad=ps3. */
+    auto stampFor = [&](bool xbox) {
+        return std::string(crcHex) + "|" + sourceId + "|" + std::to_string(arabic_source_size(isoPath, usrdir, root)) +
+               (wantArabic ? "|ar=1" : "|ar=0") + (xbox ? "|pad=xbox" : "|pad=ps3");
+    };
+    std::string stamp = stampFor(wantXboxButtons);
 
     /* Cache hit: the stamp matches, and the file this mode writes (menu.drb with Arabic, else menu.tpf) is there. */
     std::vector<uint8_t> have;
@@ -2635,26 +2638,40 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     /* A stale stamp is emptied first, so an interrupted build never matches on the next launch (an empty stamp never does). */
     app_write_bytes(langW + L"\\PACK_STAMP.txt", std::vector<uint8_t>());
 
+    auto build = [&](xbox::arabic::PatchOptions const& o, xbox::arabic::PatchResult& r, std::string& e) -> bool {
+        if (isoPath.empty())
+            return xbox::arabic::BuildArabicOverlay(pack, folder_source(usrdir, root), overlay_writer(langW), o, r, &e);
+        ppu_iso iso;
+        std::memset(&iso, 0, sizeof iso);
+        char const* dkey = getenv("PS3_ISO_DKEY");
+        const int st = ppu_iso_open_file(&iso, isoPath.c_str(), (dkey && *dkey) ? dkey : nullptr);
+        bool built = false;
+        if (st != PPU_ISO_OK) {
+            e = "image open status " + std::to_string(st);
+        } else {
+            built = xbox::arabic::BuildArabicOverlay(pack, xbox::arabic::MakeIsoSourceReader(&iso),
+                                                     overlay_writer(langW), o, r, &e);
+        }
+        ppu_iso_close(&iso);   /* always, also after a failed open */
+        return built;
+    };
+
     xbox::arabic::PatchOptions opt;
     opt.applyArabic = wantArabic;
     opt.xboxButtons = wantXboxButtons;
     xbox::arabic::PatchResult res;
     std::string err;
-    bool ok = false;
-    if (!isoPath.empty()) {
-        ppu_iso iso;
-        std::memset(&iso, 0, sizeof iso);
-        char const* dkey = getenv("PS3_ISO_DKEY");
-        const int st = ppu_iso_open_file(&iso, isoPath.c_str(), (dkey && *dkey) ? dkey : nullptr);
-        if (st != PPU_ISO_OK) {
-            err = "image open status " + std::to_string(st);
-        } else {
-            ok = xbox::arabic::BuildArabicOverlay(pack, xbox::arabic::MakeIsoSourceReader(&iso),
-                                                  overlay_writer(langW), opt, res, &err);
-        }
-        ppu_iso_close(&iso);   /* always, also after a failed open */
-    } else {
-        ok = xbox::arabic::BuildArabicOverlay(pack, folder_source(usrdir, root), overlay_writer(langW), opt, res, &err);
+    bool ok = build(opt, res, err);
+    if (!ok && wantArabic && wantXboxButtons) {
+        /* A texture the Xbox button patch does not understand must never take the Arabic translation down with it:
+         * retry the text alone. The stamp then reads pad=ps3, and the next launch tries the buttons again. */
+        bootlog("ds_boot: Xbox button patch failed (%s); retrying Arabic text only",
+                err.empty() ? "build failed" : err.c_str());
+        opt.xboxButtons = false;
+        res = xbox::arabic::PatchResult{};
+        err.clear();
+        stamp = stampFor(false);
+        ok = build(opt, res, err);
     }
     if (!ok) {
         bootlog("ds_boot: Arabic overlay FAILED: %s; launching English", err.empty() ? "build failed" : err.c_str());
@@ -2666,7 +2683,7 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     }
     outLangDir = langDir;
     bootlog("ds_boot: overlay built -> %s (ar=%d pad=%s, %zu files, %zu strings)", langDir.c_str(), wantArabic ? 1 : 0,
-            wantXboxButtons ? "xbox" : "ps3", res.written.size(), res.strChanged[0] + res.strChanged[1]);
+            opt.xboxButtons ? "xbox" : "ps3", res.written.size(), res.strChanged[0] + res.strChanged[1]);
     return true;
 }
 
