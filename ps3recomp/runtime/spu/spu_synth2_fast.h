@@ -78,44 +78,6 @@ static inline void spu_synth2_tail_mul(spu_context* ctx, uint32_t lsa, uint32_t 
 }
 
 /* ---------------------------------------------------------------------------------------------------------------
- * Gain ramp (00002C20). Per pass:  T = fa(S, G);  G = selb(T, C, fcgt(T, C));  LS word *= G[0].
- * Entry registers: gpr[5] = G, gpr[7] = word address p0, gpr[8] = pass count n, gpr[9] = S, gpr[13] = C.
- * -------------------------------------------------------------------------------------------------------------*/
-static inline void spu_synth2_ramp_passes(spu_context* ctx)
-{
-    static int on = -1;
-    if (!spu_synth2_flag(&on, "SYNTH2_RAMP")) return;
-    const uint32_t n = ctx->gpr[8]._u32[0];
-    const uint32_t p0 = ctx->gpr[7]._u32[0];
-    if (n < 2u || n > 0x4000u || (p0 & 3u) != 0) return;
-    if (g_spu_ls_rdiag != 0 || g_spu_ls_wdiag != 0) return;
-
-    const uint32_t m = n - 1u;            /* the final pass stays in the lifted loop */
-    const u128 S = ctx->gpr[9];
-    const u128 C = ctx->gpr[13];
-    u128 G = ctx->gpr[5];
-    uint32_t k = 0;
-    while (k < m) {
-        const u128 T = spu_fa(S, G);
-        const u128 Gn = spu_selb(T, C, spu_fcgt(T, C));
-        const int settled = memcmp(&Gn, &G, sizeof G) == 0;   /* all four lanes returned their input */
-        G = Gn;
-        spu_synth2_word_mul(ctx, p0 + 4u * k, G._u32[0]);
-        k++;
-        if (settled) break;
-    }
-    if (k < m) {                           /* G is a fixed point: the rest of the passes share its gain */
-        spu_synth2_tail_mul(ctx, p0 + 4u * k, m - k, G._u32[0]);
-    }
-    ctx->gpr[5] = G;
-    g_spu_synth2_stats.ramp_passes += m;
-    for (int j = 0; j < 4; j++) {
-        ctx->gpr[7]._u32[j] += 4u * m;
-        ctx->gpr[8]._u32[j] -= m;
-    }
-}
-
-/* ---------------------------------------------------------------------------------------------------------------
  * Voice-to-bus mixer (000063C8). Per pass, with s = BE float word at a7:
  *   LS[a6 + 0x1000] = fma(s, gpr[9], LS[a6 + 0x1000]);  LS[a6 + 0xC00] = fma(s, gpr[10], LS[a6 + 0xC00]);
  *   a6 += 16; a7 += 4.
@@ -253,6 +215,64 @@ __attribute__((noinline, target("avx2,fma"))) static void spu_synth2_mix_native(
     }
     _mm_setcsr(saved);
 }
+
+/* ---- settled gain ramp tail (x86-64 AVX2): 8 words per iteration -------------------------------------------------
+ * Every word in the tail is multiplied by the same gain g, so each lane is the exact spu_fm of that word. The
+ * exact path (SPU_SYNTH2_RAMP_FAST_OPS 0) runs the multiply as RZ | FTZ | DAZ and falls back to the portable loop
+ * for any block with an overflow, Inf or NaN lane (those blocks are not stored), or a denormal / non-finite gain.
+ * Exponent-0 results are +0, as spu_fm returns them. In SPU_FAST_AUDIO_FLOAT builds with AVX2, spu_fm is
+ * _mm_mul_ps under the caller's MXCSR, so the vector loop is the same instruction and needs no fix-ups.
+ * The one known exception is in those fast-float builds only: when both operands are NaN, the NaN payload that
+ * comes out depends on operand order (IEEE leaves it open). Every other bit matches; test_spu_synth2_fast counts
+ * the NaN-payload cases and skips the full compare only for ramp cases that start with a NaN gain or coefficient. */
+#if defined(SPU_FAST_AUDIO_FLOAT) && defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
+#define SPU_SYNTH2_RAMP_FAST_OPS 1
+#else
+#define SPU_SYNTH2_RAMP_FAST_OPS 0
+#endif
+
+__attribute__((noinline, target("avx2,fma"))) static void spu_synth2_ramp_tail_native(spu_context* ctx, uint32_t lsa,
+                                                                                   uint32_t count, uint32_t g)
+{
+    uint8_t* const ls = ctx->ls;
+    const __m256i bs = SPU_SYNTH2_BSWAP256();
+    float gf;
+    memcpy(&gf, &g, 4);
+    const __m256 vg = _mm256_set1_ps(gf);
+    uint32_t i = 0;
+#if !SPU_SYNTH2_RAMP_FAST_OPS
+    const uint32_t gexp = (g >> 23) & 0xFFu, gman = g & 0x7FFFFFu;
+    if (gexp == 0xFFu || (gexp == 0u && gman != 0u)) {          /* Inf / NaN / denormal gain: exact loop */
+        spu_synth2_tail_mul(ctx, lsa, count, g);
+        return;
+    }
+    const unsigned int saved = _mm_getcsr();
+    _mm_setcsr(SPU_SYNTH2_MXCSR_FAST);
+#endif
+    while (count - i >= 8u) {
+        const uint32_t a = (lsa + 4u * i) & SPU_LS_MASK & ~3u;
+        if (a > SPU_LS_SIZE - 32u) break;                       /* the 32 bytes would wrap: exact loop below */
+        const __m256i raw = _mm256_loadu_si256((const __m256i*)(ls + a));
+        const __m256 v = _mm256_castsi256_ps(_mm256_shuffle_epi8(raw, bs));
+        __m256i bits = _mm256_castps_si256(_mm256_mul_ps(v, vg));
+#if !SPU_SYNTH2_RAMP_FAST_OPS
+        /* |r| > 0x7F7FFFFE: overflow (>= FLT_MAX), Inf or NaN in some lane: this block goes to the exact loop. */
+        const __m256i absb = _mm256_and_si256(bits, _mm256_set1_epi32(0x7FFFFFFF));
+        const __m256i bad = _mm256_cmpgt_epi32(absb, _mm256_set1_epi32(0x7F7FFFFE));
+        if (_mm256_movemask_ps(_mm256_castsi256_ps(bad)) != 0) break;
+        const __m256i expz = _mm256_cmpeq_epi32(_mm256_and_si256(bits, _mm256_set1_epi32(0x7F800000)),
+                                                _mm256_setzero_si256());
+        bits = _mm256_andnot_si256(expz, bits);                 /* exponent 0 (zero or underflow): +0 */
+#endif
+        _mm256_storeu_si256((__m256i*)(ls + a), _mm256_shuffle_epi8(bits, bs));
+        i += 8u;
+    }
+#if !SPU_SYNTH2_RAMP_FAST_OPS
+    _mm_setcsr(saved);
+#endif
+    if (i < count) spu_synth2_tail_mul(ctx, lsa + 4u * i, count - i, g);
+}
+
 #endif /* x86-64 native */
 
 static inline void spu_synth2_mix_run(spu_context* ctx, uint32_t a6, uint32_t a7, uint32_t k)
@@ -287,6 +307,61 @@ static inline void spu_synth2_mix_passes(spu_context* ctx)
         ctx->gpr[6]._u32[j] += 16u * k;
         ctx->gpr[7]._u32[j] += 4u * k;
         ctx->gpr[8]._u32[j] += k;
+    }
+}
+
+/* ---- gain ramp (00002C20). Per pass:  T = fa(S, G);  G = selb(T, C, fcgt(T, C));  LS word *= G[0]. ----------
+ * Entry registers: gpr[5] = G, gpr[7] = word address p0, gpr[8] = pass count n, gpr[9] = S, gpr[13] = C.
+ * The passes before G settles run with the exact helpers (a few per call). The settled tail is one gain for
+ * every remaining word: spu_synth2_ramp_tail, AVX2 when available (SYNTH2_RAMP_NATIVE=0 selects the portable loop). */
+static inline int spu_synth2_ramp_native_on(void)
+{
+    static int on = -1;
+    return spu_synth2_flag(&on, "SYNTH2_RAMP_NATIVE");
+}
+
+static inline void spu_synth2_ramp_tail(spu_context* ctx, uint32_t lsa, uint32_t count, uint32_t g)
+{
+#ifdef SPU_SYNTH2_NATIVE_X86
+    if (count >= 8u && ctx->ls == ctx->ls_store && spu_synth2_ramp_native_on() && spu_synth2_avx2_fma()) {
+        spu_synth2_ramp_tail_native(ctx, lsa, count, g);
+        return;
+    }
+#endif
+    spu_synth2_tail_mul(ctx, lsa, count, g);
+}
+
+static inline void spu_synth2_ramp_passes(spu_context* ctx)
+{
+    static int on = -1;
+    if (!spu_synth2_flag(&on, "SYNTH2_RAMP")) return;
+    const uint32_t n = ctx->gpr[8]._u32[0];
+    const uint32_t p0 = ctx->gpr[7]._u32[0];
+    if (n < 2u || n > 0x4000u || (p0 & 3u) != 0) return;
+    if (g_spu_ls_rdiag != 0 || g_spu_ls_wdiag != 0) return;
+
+    const uint32_t m = n - 1u;            /* the final pass stays in the lifted loop */
+    const u128 S = ctx->gpr[9];
+    const u128 C = ctx->gpr[13];
+    u128 G = ctx->gpr[5];
+    uint32_t k = 0;
+    while (k < m) {
+        const u128 T = spu_fa(S, G);
+        const u128 Gn = spu_selb(T, C, spu_fcgt(T, C));
+        const int settled = memcmp(&Gn, &G, sizeof G) == 0;   /* all four lanes returned their input */
+        G = Gn;
+        spu_synth2_word_mul(ctx, p0 + 4u * k, G._u32[0]);
+        k++;
+        if (settled) break;
+    }
+    if (k < m) {                           /* G is a fixed point: the rest of the passes share its gain */
+        spu_synth2_ramp_tail(ctx, p0 + 4u * k, m - k, G._u32[0]);
+    }
+    ctx->gpr[5] = G;
+    g_spu_synth2_stats.ramp_passes += m;
+    for (int j = 0; j < 4; j++) {
+        ctx->gpr[7]._u32[j] += 4u * m;
+        ctx->gpr[8]._u32[j] -= m;
     }
 }
 
@@ -514,12 +589,14 @@ static unsigned spu_synth2_resample_native(spu_context* ctx)
     const volatile uint32_t* const v_ie = &ctx->int_enable;
     const volatile uint32_t* const v_es = &ctx->event_status;
     const volatile uint32_t* const v_em = &ctx->event_mask;
+    /* int_enable changes only through this SPU thread's own instructions, never from another thread: read once. */
+    const uint32_t ie = *v_ie;
     unsigned k = 0;
     unsigned why = 0;                                              /* first-pass break reason */
     const uint32_t csr = spu_synth2_rs_mxcsr_get();
     spu_synth2_rs_mxcsr_set(csr | 0xE040u);                           /* RZ | FTZ | DAZ */
     for (; k < m; k++) {
-        if (*v_ie && (*v_es & *v_em)) { why = 15; break; }
+        if (ie && (*v_es & *v_em)) { why = 15; break; }
         double np = dpos + dstep;
         { uint64_t u; memcpy(&u, &np, 8); u &= ~0x1FFFFFFFull; memcpy(&np, &u, 8); }   /* truncate to 24 bits */
         if (np >= lim) { why = 16; break; }
@@ -534,7 +611,7 @@ static unsigned spu_synth2_resample_native(spu_context* ctx)
         if ((c19 | c14 | c4 | c9) & 0x40000000u) { why = 19; break; }              /* |c| >= 2 or exponent 255 */
         if (adv && !spu_synth2_rs_samp_ok(snew)) { why = 20; break; }
         /* 1090: the A0 word, the filter, the output word */
-        spu_synth2_rs_sw(ls, a0w, ip); a0prev = a0cur; a0cur = ip;
+        a0prev = a0cur; a0cur = ip;                                   /* the A0 word is written after the loop */
         const float f84 = spu_synth2_rs_mul(spu_synth2_rs_bf(h86), spu_synth2_rs_bf(c19));
         f13 = spu_synth2_rs_fma(spu_synth2_rs_bf(h87), spu_synth2_rs_bf(c14), f84);
         f7 = spu_synth2_rs_fma(spu_synth2_rs_bf(h82), spu_synth2_rs_bf(c4), f13);
@@ -545,11 +622,14 @@ static unsigned spu_synth2_resample_native(spu_context* ctx)
         pf = f; pip = ip;
         dpos = np; ip = nip; f = fixed & 255u;
         if (adv) { h87 = h86; h86 = h82; h82 = h83; h83 = snew; }
-        spu_synth2_rs_sw(ls, q90, idx + adv);                         /* same bytes when adv == 0 */
         idx += adv; nadv += adv; nfb0 += adv ^ 1u;
     }
     spu_synth2_rs_mxcsr_set(csr);
     if (!k) return spu_synth2_rs_dec(why);
+    /* The A0 word and the q90 index word, written once: neither a0w (inside qA0) nor q90 is read in the loop, and the
+     * guards keep the output stores and the T table clear of both quads, so this matches a store per pass. */
+    spu_synth2_rs_sw(ls, a0w, a0cur);
+    spu_synth2_rs_sw(ls, q90, idx);
     /* write-back: what the lifted statements of the last pass leave */
     const uint32_t Ladv = ip - pip;
     u128 hv[8]; unsigned nh = 0;

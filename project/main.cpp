@@ -93,6 +93,9 @@ int      cellAudioHardwareDryRun(void);
 void     ppu_fs_register(void);               /* cellFs over the real game directory */
 void     lv2_init_syscalls(void);             /* the lv2 syscall table */
 int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
+#ifdef PS3RECOMP_UWP
+int      ppu_critical_prio_wanted(const char* name, const char* env);   /* sys_ppu_thread.c */
+#endif
 
 /* This project's own: load whatever real system PRX modules the title needs
  * into guest RAM and register their exports. stubs.cpp has the empty version
@@ -653,6 +656,13 @@ int main(int argc, char** argv)
     g_ppu_main_stack_size = STACK_SIZE;
 
     ds_boot_log_c("[boot] PPU entry dispatch OPD=0x%08X stack_top=0x%08X", entry, STACK_TOP);
+#ifdef PS3RECOMP_UWP
+    /* Main thread: the critical-thread policy (DES_PPU_CRITICAL_PRIO, default on) covers "main" too. */
+    if (ppu_critical_prio_wanted("main", getenv("DES_PPU_CRITICAL_PRIO")) &&
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        printf("[THREAD] critical priority ABOVE_NORMAL: main\n");
+    }
+#endif
     int rc = run_guest(entry, STACK_TOP);
     ds_boot_log_c("[boot] PPU returned rc=%d process_exit_called=%d code=%d", rc, g_sys_process_exit_called, g_sys_process_exit_code);
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);

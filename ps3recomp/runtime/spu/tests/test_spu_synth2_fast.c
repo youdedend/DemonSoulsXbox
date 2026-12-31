@@ -128,9 +128,36 @@ static void copy_ctx(spu_context* dst, const spu_context* src)
     memcpy(dst->gpr, src->gpr, sizeof dst->gpr);
 }
 
+/* Fast-float builds only (SPU_FAST_AUDIO_FLOAT): the fast ops are plain SSE, and when both operands of an add or
+ * multiply are NaN, the NaN that comes out (its payload) follows the operand order the compiler picked, which the
+ * IEEE standard leaves open. Two NaN words with different payloads are therefore counted and accepted; every other
+ * bit must match exactly. The default (exact) build compares every bit. */
+static int nan_payload_diffs;
+static int word_same(uint32_t x, uint32_t y)
+{
+    if (x == y) return 1;
+#ifdef SPU_FAST_AUDIO_FLOAT
+    if ((x & 0x7F800000u) == 0x7F800000u && (x & 0x7FFFFFu) && (y & 0x7F800000u) == 0x7F800000u && (y & 0x7FFFFFu)) {
+        nan_payload_diffs++;
+        return 1;
+    }
+#endif
+    return 0;
+}
+
 static int same_state(const spu_context* a, const spu_context* b)
 {
-    return memcmp(a->ls_store, b->ls_store, sizeof a->ls_store) == 0 && memcmp(a->gpr, b->gpr, sizeof a->gpr) == 0;
+    for (uint32_t i = 0; i < sizeof a->ls_store; i += 4) {        /* the LS is big-endian words */
+        const uint8_t* p = a->ls_store + i;
+        const uint8_t* q = b->ls_store + i;
+        const uint32_t x = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        const uint32_t y = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3];
+        if (!word_same(x, y)) return 0;
+    }
+    for (int r = 0; r < 128; r++)
+        for (int j = 0; j < 4; j++)
+            if (!word_same(a->gpr[r]._u32[j], b->gpr[r]._u32[j])) return 0;
+    return 1;
 }
 
 /* ---- ramp ---------------------------------------------------------------------------------------------------- */
@@ -172,6 +199,12 @@ static void release_ctxs(void)
     gF = gR = gN = gP = gB = NULL;
 }
 
+static int nan_state_skipped;   /* fast-float builds: ramp cases whose start state holds a NaN, see run_ramp_case */
+
+#ifdef SPU_FAST_AUDIO_FLOAT
+static int lane_is_nan(uint32_t w) { return (w & 0x7F800000u) == 0x7F800000u && (w & 0x7FFFFFu); }
+#endif
+
 static void run_ramp_case(spu_context* base, int* ncase)
 {
     if (!gF) gF = new_ctx();
@@ -184,11 +217,21 @@ static void run_ramp_case(spu_context* base, int* ncase)
     spu_context* snap = new_ctx();
     copy_ctx(snap, F);
 
+    /* Fast-float builds only: a NaN in S, C or the gain makes the NaN payload (and so the fcgt / selb choice that
+     * follows) depend on the operand order the compiler picked for the fast add and multiply. The reference
+     * itself is then not fixed, so these cases still run (the guard and the state changes are checked) but their
+     * full comparison is not counted. Every case without a NaN in its start state is compared bit for bit. */
+    int nan_start = 0;
+#ifdef SPU_FAST_AUDIO_FLOAT
+    for (int j = 0; j < 4; j++)
+        nan_start |= lane_is_nan(F->gpr[5]._u32[j]) | lane_is_nan(F->gpr[9]._u32[j]) | lane_is_nan(F->gpr[13]._u32[j]);
+#endif
     spu_synth2_ramp_passes(F);
     if (guarded) CHECK(same_state(F, snap));          /* guard: no state change at all */
     while (F->gpr[8]._u32[0] != 0u) ref_ramp_pass(F); /* the lifted loop's remaining passes */
     ref_ramp_all(R);
-    CHECK(same_state(F, R));
+    if (nan_start) nan_state_skipped++;
+    else CHECK(same_state(F, R));
     (*ncase)++;
     free(snap);
 }
@@ -309,6 +352,107 @@ static int kill_switch_check(spu_context* base, int which)
     return ok;
 }
 
+
+/* ---- settled gain ramp tail (AVX2 native vs the portable loop) and the whole ramp over counts 2..258 ------------ */
+
+#ifdef SPU_SYNTH2_NATIVE_X86
+static const uint32_t kRampGains[] = {
+    0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x00800000u, 0x3F800000u, 0xBF800000u,
+    0x3F000000u, 0x40000000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F000000u,
+    0x7F000001u, 0x00000002u, 0x3FFFFFFFu, 0xC0400000u };
+
+/* The window [lsa, lsa + 4 * count) is loaded with float_bits() words, so zero, denormal, overflow, Inf and NaN
+ * inputs all occur. The native tail (or the dispatcher, when native is off) and the portable loop must leave the
+ * same bytes and registers. */
+static int run_ramp_tail_cases(spu_context* base, int ncases, int* nnative)
+{
+    spu_context *F = new_ctx(), *R = new_ctx();
+    int bad = 0;
+    const int native = spu_synth2_avx2_fma();
+    for (int i = 0; i < ncases; i++) {
+        copy_ctx(F, base);
+        const uint32_t count = (i % 2) ? 1u + (uint32_t)(i / 2) % 257u : 1u + rnd32() % 300u;
+        uint32_t lsa;
+        switch (rnd32() % 4u) {
+        case 0: lsa = rnd32() & SPU_LS_MASK & ~3u; break;                                   /* any word */
+        case 1: lsa = (rnd32() & SPU_LS_MASK & ~15u) | 4u * (rnd32() % 4u); break;          /* quad start or not */
+        case 2: lsa = (SPU_LS_SIZE - 4u * (count / 2u + 1u)) & SPU_LS_MASK & ~3u; break;    /* wraps the LS end */
+        default: lsa = rnd32() & SPU_LS_MASK & ~15u; break;                                 /* quad aligned */
+        }
+        for (uint32_t k = 0; k < count + 8u; k++) spu_ls_write32(F, (lsa + 4u * k) & SPU_LS_MASK & ~3u, float_bits());
+        memcpy(R->ls_store, F->ls_store, sizeof F->ls_store);
+        memcpy(R->gpr, F->gpr, sizeof F->gpr);
+        const uint32_t g = (rnd32() % 3u == 0) ? kRampGains[rnd32() % (sizeof kRampGains / sizeof kRampGains[0])]
+                                               : float_bits();
+        if (native) spu_synth2_ramp_tail_native(F, lsa, count, g);
+        else        spu_synth2_ramp_tail(F, lsa, count, g);
+        spu_synth2_tail_mul(R, lsa, count, g);
+        CHECK(same_state(F, R));
+        if (!same_state(F, R)) bad++;
+        *nnative += native;
+    }
+    free(F);
+    free(R);
+    return bad;
+}
+
+/* The whole ramp (prefix and tail) for every count from 2 to 258, with a gain that settles after a few passes:
+ * S = -0.5, C = 2.0, G starts at 1.0. Three placements: random, wrapping the LS end, and an unaligned quad start. */
+static int run_ramp_count_sweep(spu_context* base)
+{
+    spu_context *F = new_ctx(), *R = new_ctx();
+    int bad = 0;
+    for (uint32_t n = 2u; n <= 258u; n++) {
+        for (int rep = 0; rep < 4; rep++) {
+            copy_ctx(F, base);
+            uint32_t p0 = rnd32() & SPU_LS_MASK & ~3u;
+            if (rep == 1) p0 = (SPU_LS_SIZE - 4u * (n / 2u)) & SPU_LS_MASK & ~3u;
+            if (rep == 2) p0 = (rnd32() & SPU_LS_MASK & ~15u) | 4u;
+            for (int j = 0; j < 4; j++) {
+                F->gpr[8]._u32[j] = n;
+                F->gpr[7]._u32[j] = p0;
+                F->gpr[9]._u32[j] = 0xBF000000u;     /* S = -0.5 */
+                F->gpr[13]._u32[j] = 0x40000000u;    /* C = 2.0 */
+                F->gpr[5]._u32[j] = 0x3F800000u;     /* G = 1.0 */
+            }
+            for (uint32_t k = 0; k < n + 2u; k++) spu_ls_write32(F, (p0 + 4u * k) & SPU_LS_MASK & ~3u, float_bits());
+            copy_ctx(R, F);
+            spu_synth2_ramp_passes(F);
+            while (F->gpr[8]._u32[0] != 0u) ref_ramp_pass(F);
+            ref_ramp_all(R);
+            CHECK(same_state(F, R));
+            if (!same_state(F, R)) bad++;
+        }
+    }
+    free(F);
+    free(R);
+    return bad;
+}
+#endif /* SPU_SYNTH2_NATIVE_X86 */
+
+/* SYNTH2_RAMP_NATIVE=0, set before the first call in its own process: the native tail is off, and the ramp
+ * (dispatcher on the portable loop) still matches the reference. */
+static int ramp_native_off_check(spu_context* base)
+{
+    CHECK(!spu_synth2_ramp_native_on());
+    int ok = 1;
+    spu_context* F = new_ctx();
+    spu_context* R = new_ctx();
+    for (int i = 0; i < 2000; i++) {
+        int n;
+        uint32_t p0;
+        make_ramp_case(base, F, &n, &p0);
+        copy_ctx(R, F);
+        spu_synth2_ramp_passes(F);
+        while (F->gpr[8]._u32[0] != 0u) ref_ramp_pass(F);
+        ref_ramp_all(R);
+        if (!same_state(F, R)) ok = 0;
+    }
+    free(F);
+    free(R);
+    CHECK(ok);
+    return ok;
+}
 
 /* ---- resampler (lifted 1090 loop): native then portable vs portable ----------------------------------------- */
 
@@ -574,6 +718,18 @@ int main(int argc, char** argv)
         printf("test_spu_synth2_fast ramp-off: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
         return fails ? 1 : 0;
     }
+    if (strcmp(mode, "ramp-native-off") == 0) {
+        setenv("SYNTH2_RAMP_NATIVE", "0", 1);
+        spu_context* base = new_ctx();
+        for (uint32_t i = 0; i < sizeof base->ls_store; i += 4) spu_ls_write32(base, i, rnd32());
+        for (int j = 0; j < 128; j++) for (int q = 0; q < 4; q++) base->gpr[j]._u32[q] = rnd32();
+        g_spu_ls_rdiag = 0;
+        g_spu_ls_wdiag = 0;
+        CHECK(ramp_native_off_check(base));
+        free(base);
+        printf("test_spu_synth2_fast ramp-native-off: %s (%d checks, %d failures)\n", fails ? "FAIL" : "PASS", checks, fails);
+        return fails ? 1 : 0;
+    }
     if (strcmp(mode, "mix-off") == 0) {
         setenv("SYNTH2_MIX", "0", 1);
         spu_context* base = new_ctx();
@@ -595,6 +751,15 @@ int main(int argc, char** argv)
     for (int i = 0; i < 10000; i++) run_ramp_case(base, &nramp);
     for (int i = 0; i < 10000; i++) run_mix_case(base, &nmix);
     edge_mix(base);
+    /* The settled ramp tail: native AVX2 against the portable loop, and the whole ramp for counts 2..258. */
+    CHECK(spu_synth2_ramp_native_on());          /* default on: SYNTH2_RAMP_NATIVE unset */
+    int nrt = 0, nrt_native = 0, nsweep_bad = 0;
+#ifdef SPU_SYNTH2_NATIVE_X86
+    nrt = 6000;
+    CHECK(run_ramp_tail_cases(base, nrt, &nrt_native) == 0);
+    nsweep_bad = run_ramp_count_sweep(base);
+    CHECK(nsweep_bad == 0);
+#endif
 
     /* Diagnostics armed: the fast paths must not run. */
     {
@@ -629,9 +794,11 @@ int main(int argc, char** argv)
     /* The first line is matched verbatim by xbox/ci_check.py ("test_spu_synth2_fast: PASS"); keep its format. */
     printf("test_spu_synth2_fast: %s (%d checks, %d failures; %d ramp cases, %d mix cases)\n",
            fails ? "FAIL" : "PASS", checks, fails, nramp, nmix);
+    printf("  ramp tail: %d cases, native ran in %d; counts 2..258 swept (%d bad)\n", nrt, nrt_native, nsweep_bad);
     printf("  clear: %d cases, fast path ran in %d\n", nclr, nclr_fast);
     printf("  resample: %d cases, native ran in %d (%d passes), native then portable == portable\n",
            nres, nres_native, nres_passes);
+    printf("  NaN payloads tolerated (fast-float build only): %d; ramp cases with a NaN start state, not compared: %d\n", nan_payload_diffs, nan_state_skipped);
     printf("  mode: %s, %s\n",
 #ifdef SPU_FAST_AUDIO_FLOAT
            "fast-float",

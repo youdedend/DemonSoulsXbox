@@ -363,6 +363,36 @@ void ps3_hot_thread(int slot)
 }
 
 /* ---------------------------------------------------------------------------
+ * Critical-thread priority (Xbox / PS3RECOMP_UWP only)
+ *
+ * On the 3-core Xbox Series S the game's ChrInsManThread and Havok PPU threads
+ * compete with the rest of the process for the same cores. Raising them one
+ * step (THREAD_PRIORITY_ABOVE_NORMAL) gives the frame's critical path a
+ * chance to finish inside 16.7 ms. DES_PPU_CRITICAL_PRIO=0 turns it off; the
+ * default is on. Desktop builds never reach this code, so their priorities do
+ * not change. cellAudio (TIME_CRITICAL) and dispq img1 (ABOVE_NORMAL) are not
+ * touched here.
+ * -----------------------------------------------------------------------*/
+#if defined(PS3RECOMP_UWP)
+/* Pure policy, so the host tests can check it without a thread: 1 when `name`
+ * is one of the critical threads and `env` (DES_PPU_CRITICAL_PRIO) is not "0". */
+int ppu_critical_prio_wanted(const char* name, const char* env)
+{
+    if (!name) return 0;
+    if (env && env[0] == '0' && env[1] == '\0') return 0;
+    return strcmp(name, "ChrInsManThread") == 0 || strcmp(name, "Havok PPU Thread") == 0;
+}
+
+static void ppu_critical_prio_apply(const char* name)
+{
+    if (!ppu_critical_prio_wanted(name, getenv("DES_PPU_CRITICAL_PRIO"))) return;
+    if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        fprintf(stderr, "[THREAD] critical priority ABOVE_NORMAL: %s\n", name);
+    }
+}
+#endif
+
+/* ---------------------------------------------------------------------------
  * Host thread entry point
  * -----------------------------------------------------------------------*/
 #ifdef _WIN32
@@ -373,6 +403,9 @@ static void* ppu_host_thread_proc(void* param)
 {
     ppu_thread_info* info = (ppu_thread_info*)param;
     ps3_thread_name("ppu %s", info->name);
+#if defined(PS3RECOMP_UWP)
+    ppu_critical_prio_apply(info->name);
+#endif
     ppu_wait_prof_set_role(info->name);   /* [PPU-PROF] per-thread lines for main and HighGraphics */
     { extern void ps3_perf_watch_thread(const char*); ps3_perf_watch_thread(info->name); }   /* DES_PERF_STACK_THREADS */
     if (!strcmp(info->name, "HighGraphics")) ps3_hot_thread(0);   /* fix 132: Demon's Souls' render thread */

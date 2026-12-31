@@ -199,6 +199,28 @@ _so = subprocess.run([sys.executable, "-m", "unittest", "test_spu_opt"],
 check(_so.returncode == 0, "spu_opt unit tests pass: " + (_so.stderr.strip().splitlines() or [""])[-1][:200])
 
 print()
+print("== Xbox critical-thread priority policy (DES_PPU_CRITICAL_PRIO, default on, PS3RECOMP_UWP only) ==")
+_cp_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _cp_cc is None:
+    print("  skip no host C compiler; critical-prio policy test not run")
+else:
+    _cp_dir = os.path.join(ROOT, "xbox", "tests")
+    _cp_src = os.path.join(_cp_dir, "test_critical_prio.c")
+    _cp_exe = os.path.join(_cp_dir, ".critical_prio_test_bin")
+    _cpb = subprocess.run([_cp_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1", _cp_src, "-o", _cp_exe],
+                          capture_output=True, text=True)
+    if _cpb.returncode != 0:
+        check(False, "critical-prio policy test did not compile: " + _cpb.stderr.strip()[:400])
+    else:
+        _cpr = subprocess.run([_cp_exe], capture_output=True, text=True, timeout=60)
+        check(_cpr.returncode == 0 and "PASS" in _cpr.stdout,
+              "critical threads (ChrInsManThread, Havok PPU Thread, main) raise to ABOVE_NORMAL by default; DES_PPU_CRITICAL_PRIO=0 and other threads do not")
+        try:
+            os.remove(_cp_exe)
+        except OSError:
+            pass
+
+print()
 print("== SPU synth2 fast paths: gain ramp, mixer and resampler bit-exact vs the reference loops (10,000+ randomized cases) ==")
 # runtime/spu/spu_synth2_fast.h (NOTES fix 152). Kill switches SYNTH2_RAMP / SYNTH2_MIX are checked in their own runs.
 _sy_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
@@ -234,6 +256,10 @@ else:
               "synth2 kill switches SYNTH2_RAMP=0 and SYNTH2_MIX=0 leave their pass state untouched")
         check(_sr_res.returncode == 0 and "PASS" in _sr_res.stdout,
               "synth2 kill switch SYNTH2_RESAMPLE=0 leaves the resampler's pass state untouched")
+        _sr_rnat = subprocess.run([_sexe, "ramp-native-off"], capture_output=True, text=True, timeout=60,
+                                  env=dict(os.environ, SYNTH2_RAMP_NATIVE="0"))
+        check(_sr_rnat.returncode == 0 and "PASS" in _sr_rnat.stdout,
+              "synth2 kill switch SYNTH2_RAMP_NATIVE=0 keeps the settled ramp tail bit-exact on the portable loop")
         try:
             os.remove(_sexe)
         except OSError:
