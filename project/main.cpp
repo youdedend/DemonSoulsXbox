@@ -479,12 +479,6 @@ static int run_guest(uint32_t entry, uint32_t stack_top) { return ppu_run(entry,
  * The #ifndef keeps the -Dmain=ds_boot_main path (desktop, Android) working: a
  * macro would rewrite this name too.
  */
-#if defined(PS3RECOMP_UWP) && !defined(main)
-#  define main ds_boot_main
-#endif
-#ifdef PS3RECOMP_UWP
-extern "C"
-#endif
 /* A disc image given as argv[1] (name ends in .iso) becomes PS3_ISO_PATH, unless the caller already set it
  * (non-empty). ppu_fs.cpp mounts that disc and ppu_load_elf reads the EBOOT from it. */
 static void ps3_iso_path_from_argv(const char* arg)
@@ -506,6 +500,12 @@ static void ps3_iso_path_from_argv(const char* arg)
     ds_boot_log_c("[boot] PS3_ISO_PATH set from argv: %s", arg);
 }
 
+#if defined(PS3RECOMP_UWP) && !defined(main)
+#  define main ds_boot_main
+#endif
+#ifdef PS3RECOMP_UWP
+extern "C"
+#endif
 int main(int argc, char** argv)
 {
     ds_boot_log_c("[boot] ds_boot_main entry argc=%d lifted_functions=%llu", argc,
