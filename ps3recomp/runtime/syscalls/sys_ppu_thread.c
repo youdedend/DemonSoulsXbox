@@ -380,7 +380,7 @@ int ppu_critical_prio_wanted(const char* name, const char* env)
 {
     if (!name) return 0;
     if (env && env[0] == '0' && env[1] == '\0') return 0;
-    return strcmp(name, "ChrInsManThread") == 0 || strcmp(name, "Havok PPU Thread") == 0;
+    return strcmp(name, "main") == 0 || strstr(name, "ChrInsManThread") != NULL || strcmp(name, "Havok PPU Thread") == 0;
 }
 
 static void ppu_critical_prio_apply(const char* name)
