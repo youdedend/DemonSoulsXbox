@@ -75,6 +75,7 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include "rsx_hud.h"
+#include "rsx_perf_policy.h"   /* Round 76: rsx_perf_detail_wanted, the per-draw timer policy */
 #include "rsx_menu.h"
 #include "rsx_ovl_image.h"   /* ps3_overlay_image picture (UWP: boss rush timer) */
 
@@ -1260,9 +1261,12 @@ static u64    s_perf_texbytes = 0;
 static int    s_perf_ntex = 0;
 static double perf_now(void)
 {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)f.QuadPart;
+    /* Round 76: the frequency is fixed for the session, so it is read once. The old body read it on every call. */
+    static double s_inv_freq = 0.0;
+    LARGE_INTEGER c;
+    if (s_inv_freq == 0.0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_inv_freq = 1.0 / (double)f.QuadPart; }
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * s_inv_freq;
 }
 static int perf_on(void)
 {
@@ -1272,6 +1276,27 @@ static int perf_on(void)
      * PERF=0 restores the old always-off behaviour. */
     if (v < 0) { const char* e = getenv("PERF"); v = e ? atoi(e) : 1; }
     return v;
+}
+/* Round 76: per-draw profiling timers. Each perf_now() is a QueryPerformanceCounter read, and the draw path ran
+ * thousands per frame, so the per-draw timers run only when rsx_perf_policy.h says so (DES_PERF_DETAIL: off by default
+ * on UWP, on for desktop). The per-frame timers stay on perf_on(). */
+#ifdef PS3RECOMP_UWP
+#define RSX_PERF_IS_UWP 1
+#else
+#define RSX_PERF_IS_UWP 0
+#endif
+static int perf_detail_on(void)
+{
+    static int v = -1;
+    if (v < 0) v = perf_on() && rsx_perf_detail_wanted(getenv("DES_PERF_DETAIL"), RSX_PERF_IS_UWP);
+    return v;
+}
+/* Round 76: a bucket that was not measured prints "n/a" rather than a fake 0.00. Writes into buf and returns it. */
+static const char* pd_val(char* buf, size_t n, double v, int on, int prec, const char* suffix)
+{
+    if (on) snprintf(buf, n, "%.*f%s", prec, v, suffix);
+    else    snprintf(buf, n, "n/a");
+    return buf;
 }
 /* Debug switches read on every draw, quad or bind go through this: getenv
  * takes the CRT environment lock and scans every variable, and a dozen of
@@ -6576,9 +6601,9 @@ static int vp_copy_slots(int vs_idx)
 static void vp_record_cb_body(u32 slot, int vs_idx, D3D12DrawRecord* dr);
 static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
-    const double t0 = perf_on() ? perf_now() : 0.0;
+    const double t0 = perf_detail_on() ? perf_now() : 0.0;
     vp_record_cb_body(slot, vs_idx, dr);
-    if (perf_on()) s_fs_vpcb += perf_now() - t0;
+    if (perf_detail_on()) s_fs_vpcb += perf_now() - t0;
 }
 static void vp_record_cb_body(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
@@ -6625,9 +6650,9 @@ static void vp_record_cb_body(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             /* D3D12_FP_MAX_CONSTS = walk maximum (16384/32 = 512), matching
              * the declared fp_constants[] length so fp_alpha lands at 4*N. */
             if (vm_base && foff != 0xFFFFFFFFu)
-                { const double tf0 = perf_on() ? perf_now() : 0.0;
+                { const double tf0 = perf_detail_on() ? perf_now() : 0.0;
                   fp_n = (u32)fpk_extract(vm_base + foff, foff, ts, s_vp_frame_seq);
-                  if (perf_on()) s_fs_fpcb += perf_now() - tf0; }
+                  if (perf_detail_on()) s_fs_fpcb += perf_now() - tf0; }
             /* FPK_DBG=1: the fragment constants as the shader will see them.
              * A program whose only output is fp_k[0].xxxx renders black if
              * those constants never arrive, which looks identical from the
@@ -9167,7 +9192,7 @@ static int render_frame_body(void)
          * unit resolves to an offscreen RT (sampled directly), an uploaded
          * guest texture, or a null SRV. Units 4-15 exist because the
          * character-maker shader samples unit 4 (log-7 tex-units=0x1B). */
-        double _sv0 = perf_on() ? perf_now() : 0.0;
+        double _sv0 = perf_detail_on() ? perf_now() : 0.0;
         /* Units this program fetches; the rest get no descriptor, upload or
          * colour copy (nothing reads them). Non-VP draws keep all 16. */
         const u32 samp_mask = dr->is_vp ? fp_sample_mask(dr->fp_addr) : 0xFFFFu;
@@ -9313,13 +9338,14 @@ static int render_frame_body(void)
                      (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9E ||
                      _bf == 0x9A || _bf == 0x90 ||
                      _bf == 0x9C || _bf == 0x9B)) {
-                    double _tt = perf_on() ? perf_now() : 0.0;
+                    const u64 _ttk = perf_on() ? vt_tsc() : 0;
                     int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
                     int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
                                                 dr->tex[_u].h, dr->tex[_u].fmt,
                                                 _cube, dr->tex[_u].mips);
-                    if (perf_on()) { s_perf_tex += perf_now() - _tt; s_perf_ntex++;
-                        s_perf_texbytes += (u64)dr->tex[_u].w * dr->tex[_u].h * 4u; }
+                    if (perf_on()) s_perf_tex += (double)(vt_tsc() - _ttk) * s_vt_ms_per_tick;
+                    s_perf_ntex++;   /* counts are kept whatever the timer policy */
+                    s_perf_texbytes += (u64)dr->tex[_u].w * dr->tex[_u].h * 4u;
                     /* Both forms of the offset are in hand here; the filters
                      * compare the BOUND one. */
                     if (s_duck_off && dr->tex[_u].off == s_duck_off)
@@ -9403,7 +9429,7 @@ static int render_frame_body(void)
                 s_srv_dedup[hb].owner = _d;
             }
         }
-        if (perf_on()) s_perf_srv += perf_now() - _sv0;
+        if (perf_detail_on()) s_perf_srv += perf_now() - _sv0;
 prep_reuse_done:
         s_pp_prev_ok = 1; s_pp_prev_d = _d;
         /* [TEX11] ON by default: the first 5 draws of the two Tutorial scene
@@ -9463,7 +9489,7 @@ prep_reuse_done:
               }
           }
         }
-        double _ps0 = perf_on() ? perf_now() : 0.0;
+        const u64 _ps0k = perf_on() ? vt_tsc() : 0;
         if (dr->fp_addr) {
             /* Round 29: keep the result for execute instead of discarding it (the second lookup per draw). */
             s_draw_pso[_d] = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
@@ -9475,7 +9501,7 @@ prep_reuse_done:
             s_draw_pso_mut[_d] = __atomic_load_n(&s_vpfp_mut, __ATOMIC_RELAXED);
             s_draw_pso_ok[_d] = 1;
         }
-        if (perf_on()) s_perf_pso += perf_now() - _ps0;
+        if (perf_on()) s_perf_pso += (double)(vt_tsc() - _ps0k) * s_vt_ms_per_tick;
     }
 
     /* Round 42: guest-FP PSOs still compiling get a bounded wait (DES_APSO_WAIT_MS) so their draws are not skipped. */
@@ -10271,14 +10297,24 @@ prep_reuse_done:
             const double lsleep_w = _ls - s_gpx_l_lsleep, lpump_w = _lp - s_gpx_l_lpump;
             s_gpx_l_lsleep = _ls; s_gpx_l_lpump = _lp;
             double ppu_w = rest - fifo_w - flipw_w - g_gp_fence - lsleep_w - lpump_w;
-            if (ppu_w < 0.0) { fprintf(stderr, "[GUEST-PROF] split residual %.2f ms (overlap, not clamped away)%c", 1000.0 * ppu_w / nfr, 10); }
-            fprintf(stderr, "[GUEST-PROF] %.1f fps | per frame: vertex-expand %.2f ms (%.0f%%) | "
-                            "render_frame %.2f ms (%.0f%%) | fifo+ppu/spu-wait %.2f ms (%.0f%%)%c",
-                    g_gp_frames / win, 1000.0 * g_gp_vtx / nfr, 100.0 * g_gp_vtx / win,
-                    1000.0 * g_gp_rf / nfr, 100.0 * g_gp_rf / win,
-                    1000.0 * rest / nfr, 100.0 * rest / win, 10);
-            fprintf(stderr, "[GUEST-PROF] split per frame: rsx-fifo-work %.2f ms | vblank/flip-wait %.2f ms | gpu-fence-wait %.2f ms | ppu/spu %.2f ms%c",
-                    1000.0 * fifo_w / nfr, 1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr, 1000.0 * ppu_w / nfr, 10);
+            /* Round 76: rest, fifo_w and ppu_w all need the per-draw timers (vertex expand is in them when it is not
+             * timed). They print n/a when DES_PERF_DETAIL is off, so no bucket reads as a measured 0.00. */
+            const int gdt = perf_detail_on();
+            if (gdt && ppu_w < 0.0) { fprintf(stderr, "[GUEST-PROF] split residual %.2f ms (overlap, not clamped away)%c", 1000.0 * ppu_w / nfr, 10); }
+            {   char bv[40], bvp[40], brest[40], brestp[40];
+                fprintf(stderr, "[GUEST-PROF] %.1f fps | per frame: vertex-expand %s (%s) | "
+                                "render_frame %.2f ms (%.0f%%) | fifo+ppu/spu-wait %s (%s)%c",
+                        g_gp_frames / win,
+                        pd_val(bv, sizeof bv, 1000.0 * g_gp_vtx / nfr, gdt, 2, " ms"),
+                        pd_val(bvp, sizeof bvp, 100.0 * g_gp_vtx / win, gdt, 0, "%"),
+                        1000.0 * g_gp_rf / nfr, 100.0 * g_gp_rf / win,
+                        pd_val(brest, sizeof brest, 1000.0 * rest / nfr, gdt, 2, " ms"),
+                        pd_val(brestp, sizeof brestp, 100.0 * rest / win, gdt, 0, "%"), 10); }
+            {   char bf[40], bp[40];
+                fprintf(stderr, "[GUEST-PROF] split per frame: rsx-fifo-work %s | vblank/flip-wait %.2f ms | gpu-fence-wait %.2f ms | ppu/spu %s%c",
+                        pd_val(bf, sizeof bf, 1000.0 * fifo_w / nfr, gdt, 2, " ms"),
+                        1000.0 * flipw_w / nfr, 1000.0 * g_gp_fence / nfr,
+                        pd_val(bp, sizeof bp, 1000.0 * ppu_w / nfr, gdt, 2, " ms"), 10); }
             { uint64_t rt_sw = 0, rt_busy = 0, rt_jobs = 0;
               rp_take_stats(&s_rp, &rt_sw, &rt_busy, &rt_jobs);
               const u64 gpw_ns = (u64)InterlockedExchange64(&s_gpu_par_wait_ns, 0);
@@ -10290,20 +10326,26 @@ prep_reuse_done:
             /* [FIFO-SPLIT] ms per frame. fifo_walk is the whole rsx-fifo-work
              * (it contains vp_cb); execute is render_frame minus the prepass,
              * so it includes flip/present work too. */
-            fprintf(stderr, "[FIFO-SPLIT] per frame: fifo_walk %.2f | vp_cb %.2f (fp_cb %.2f, fp walks %.0f hits %.0f) | "
-                            "render_frame %.2f = prepass %.2f (srv %.2f, pso %.2f; consecutive-draw reuse %.0f/frame) + execute %.2f%c",
-                    1000.0 * fifo_w / nfr, 1000.0 * s_fs_vpcb / nfr, 1000.0 * s_fs_fpcb / nfr,
-                    (double)s_fpk_walks / nfr, (double)s_fpk_hits / nfr,
-                    1000.0 * s_perf_rf / nfr, 1000.0 * s_perf_pre / nfr,
-                    1000.0 * s_perf_srv / nfr, 1000.0 * s_perf_pso / nfr,
-                    (double)s_srv_reuse / nfr,
-                    1000.0 * (s_perf_rf - s_perf_pre) / nfr, 10);
+            {   /* Round 76: n/a for the buckets the per-draw policy does not time (see the GUEST-PROF note). */
+                const int fdt = perf_detail_on();
+                char bfw[40], bvp[40], bfp[40], bsrv[40], bpso[40];
+                fprintf(stderr, "[FIFO-SPLIT] per frame: fifo_walk %s | vp_cb %s (fp_cb %s, fp walks %.0f hits %.0f) | "
+                                "render_frame %.2f = prepass %.2f (srv %s, pso %s; consecutive-draw reuse %.0f/frame) + execute %.2f%c",
+                        pd_val(bfw, sizeof bfw, 1000.0 * fifo_w / nfr, fdt, 2, ""),
+                        pd_val(bvp, sizeof bvp, 1000.0 * s_fs_vpcb / nfr, fdt, 2, ""),
+                        pd_val(bfp, sizeof bfp, 1000.0 * s_fs_fpcb / nfr, fdt, 2, ""),
+                        (double)s_fpk_walks / nfr, (double)s_fpk_hits / nfr,
+                        1000.0 * s_perf_rf / nfr, 1000.0 * s_perf_pre / nfr,
+                        pd_val(bsrv, sizeof bsrv, 1000.0 * s_perf_srv / nfr, fdt, 2, ""),
+                        pd_val(bpso, sizeof bpso, 1000.0 * s_perf_pso / nfr, 1, 2, ""),
+                        (double)s_srv_reuse / nfr,
+                        1000.0 * (s_perf_rf - s_perf_pre) / nfr, 10); }
             {   /* Round 35: [FIFO-TIME] where the rsx-fifo-work of [FIFO-SPLIT] goes, ms/frame. Disjoint:
                  * vp_run (rsx_process_vp_run calls), draw_rec (draw calls minus vertex-expand and tex_bind),
                  * tex_bind (per-draw texture capture), other_walk (the rest of fifo_walk). */
                 const uint64_t _ftn = vt_tsc();
                 const uint64_t _vp = cellGcm_fifo_vp_tsc_take();   /* always taken: keeps the window aligned */
-                if (s_ft_tsc0 && _ftn > s_ft_tsc0 && now > s_ft_q0) {
+                if (s_ft_tsc0 && _ftn > s_ft_tsc0 && now > s_ft_q0 && perf_detail_on()) {
                     const double rate = (now - s_ft_q0) / (double)(_ftn - s_ft_tsc0);   /* s per tick */
                     const double vp_s  = (double)_vp * rate;
                     const double tex_s = (double)s_ft_tex_tsc * rate - s_ft_tex_nest;
@@ -10336,7 +10378,7 @@ prep_reuse_done:
                 const double quad  = vt_ms(s_vt_quad_tsc) / nfr;
                 double other = total - dec - hash - chk - quad;
                 if (other < 0.0) other = 0.0;
-                fprintf(stderr, "[VTX-SPLIT] vertex expand %.2f ms/frame (= GUEST-PROF): vc_hash %.2f | vc_check %.2f | vtx_decode %.2f | quad %.2f | other %.2f%c",
+                if (perf_detail_on()) fprintf(stderr, "[VTX-SPLIT] vertex expand %.2f ms/frame (= GUEST-PROF): vc_hash %.2f | vc_check %.2f | vtx_decode %.2f | quad %.2f | other %.2f%c",
                         total, hash, chk, dec, quad, other, 10);
                 s_vt_dec_tsc = s_vt_hash_tsc = s_vt_check_tsc = s_vt_quad_tsc = 0;
                 s_vt_win_tsc0 = _tn; s_vt_win_q0 = now;
@@ -10395,20 +10437,24 @@ prep_reuse_done:
         }
         if (++s_n % 20 == 0) {
             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
-            fprintf(stderr, "[PERF] %.2f fps | tex %.2fs (%.0f%%, %d calls) | vtx %.2fs"
-                            " (%.0f%%, %.0fk verts) | render_frame %.2fs (%.0f%%)"
-                            " | prepass %.2fs (%.0f%%) [srv %.2fs %.0f%% | pso %.2fs %.0f%% %d calls %d MISS %dKB hashed] | guest %.2fs (%.0f%%) fp=%d%c",
-                    20.0 / fr,
-                    s_perf_tex, 100.0 * s_perf_tex / fr, s_perf_ntex,
-                    s_perf_vtx, 100.0 * s_perf_vtx / fr,
-                    (double)s_perf_nverts / 1000.0,
-                    s_perf_rf, 100.0 * s_perf_rf / fr,
-                    s_perf_pre, 100.0 * s_perf_pre / fr,
-                    s_perf_srv, 100.0 * s_perf_srv / fr,
-                    s_perf_pso, 100.0 * s_perf_pso / fr,
-                    s_perf_pso_calls, s_perf_pso_miss, s_perf_pso_hashbytes / 1024,
-                    fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr,
-                    s_d3d.vp_fp_n, 10);
+            {   /* Round 76: vtx and srv need the per-draw timers (DES_PERF_DETAIL); they print n/a when off. */
+                const int pdt = perf_detail_on();
+                char bt[40], btp[40], bvx[40], bvxp[40], bsr[40], bsrp[40], bps[40], bpsp[40];
+                fprintf(stderr, "[PERF] %.2f fps | tex %s (%s, %d calls) | vtx %s"
+                                " (%s, %.0fk verts) | render_frame %.2fs (%.0f%%)"
+                                " | prepass %.2fs (%.0f%%) [srv %s %s | pso %s %s %d calls %d MISS %dKB hashed] | guest %.2fs (%.0f%%) fp=%d%c",
+                        20.0 / fr,
+                        pd_val(bt, sizeof bt, s_perf_tex, 1, 2, "s"), pd_val(btp, sizeof btp, 100.0 * s_perf_tex / fr, 1, 0, "%"),
+                        s_perf_ntex,
+                        pd_val(bvx, sizeof bvx, s_perf_vtx, pdt, 2, "s"), pd_val(bvxp, sizeof bvxp, 100.0 * s_perf_vtx / fr, pdt, 0, "%"),
+                        (double)s_perf_nverts / 1000.0,
+                        s_perf_rf, 100.0 * s_perf_rf / fr,
+                        s_perf_pre, 100.0 * s_perf_pre / fr,
+                        pd_val(bsr, sizeof bsr, s_perf_srv, pdt, 2, "s"), pd_val(bsrp, sizeof bsrp, 100.0 * s_perf_srv / fr, pdt, 0, "%"),
+                        pd_val(bps, sizeof bps, s_perf_pso, 1, 2, "s"), pd_val(bpsp, sizeof bpsp, 100.0 * s_perf_pso / fr, 1, 0, "%"),
+                        s_perf_pso_calls, s_perf_pso_miss, s_perf_pso_hashbytes / 1024,
+                        fr - s_perf_rf, 100.0 * (fr - s_perf_rf) / fr,
+                        s_d3d.vp_fp_n, 10); }
             /* Mirror the window into the HUD's stats block (rsx_hud.c reads it
              * at present time; it refreshes with this print, every 20 frames). */
             g_rsx_hud.fps = 20.0 / fr;
@@ -11689,7 +11735,7 @@ static void vf_prefetch_vertex(u32 vi)
 static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     extern uint8_t* vm_base;
-    const u64 _dt0 = perf_on() ? vt_tsc() : 0;
+    const u64 _dt0 = perf_detail_on() ? vt_tsc() : 0;
     s_vtx_fills++;
     if (vdup_enabled()) vdup_note(vi);
     if (s_vs_on > 0) s_vs.conv++;
@@ -11767,7 +11813,7 @@ static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
         rsx_vtx_pos_dbg(state, tmp[0].v, n);
     }
     memcpy(out16, tmp, sizeof(tmp));
-    if (perf_on()) s_vt_dec_tsc += vt_tsc() - _dt0;
+    if (perf_detail_on()) s_vt_dec_tsc += vt_tsc() - _dt0;
 }
 
 /* Per-draw vertex cache for the paths that expand one guest vertex into
@@ -11981,7 +12027,7 @@ static void vp_attrs_dbg(const rsx_state* state)
 
 /* [GUEST-PROF] vertex expansion, measured where every upload_* is dispatched
  * (record time, guest thread). Covers all primitive paths, indexed and not. */
-static double gp_now(void) { return perf_on() ? perf_now() : 0.0; }
+static double gp_now(void) { return perf_detail_on() ? perf_now() : 0.0; }
 static void gp_vtx_add(double t0) { if (t0 > 0.0) { const double _d = perf_now() - t0; g_gp_vtx += _d; cellGcm_gpx_nested_add(_d); } }
 
 /* Round 30: bucket of the last quad upload that emitted vertices (the record reads it). */
@@ -12100,7 +12146,7 @@ static u32*     s_vc_istage;        /* indexed miss: slot indices, copied to vp_
  * [VTX-SPLIT] under perf_on(); the small attribute spans are timed as a whole by vc_span_hash. */
 static u64 vc_hash_bytes(const u8* p, u64 n, u64 h)
 {
-    if (n < 1024 || !perf_on()) return rsx_vc_hash_bytes(p, n, h);
+    if (n < 1024 || !perf_detail_on()) return rsx_vc_hash_bytes(p, n, h);
     const u64 t0 = vt_tsc();
     const u64 r = rsx_vc_hash_bytes(p, n, h);
     s_vt_hash_tsc += vt_tsc() - t0;
@@ -12145,7 +12191,7 @@ static int vc_resolve_span(const VFActiveAttr* A, u32 vmin, u32 vmax, u64* ea_ou
  * attribute). The span itself is never hashed. */
 static u64 vc_span_hash(const VCEntry* e)
 {
-    const u64 _sh0 = perf_on() ? vt_tsc() : 0;
+    const u64 _sh0 = perf_detail_on() ? vt_tsc() : 0;
     u64 h = 1469598103934665603ull;
     for (u32 a = 0; a < e->n_attr; a++) {
         const u64 ea = e->a_ea[a];
@@ -12158,7 +12204,7 @@ static u64 vc_span_hash(const VCEntry* e)
                 : rsx_vc_hash_bytes(vm_base + p, nb, h);
         }
     }
-    if (perf_on()) s_vt_hash_tsc += vt_tsc() - _sh0;
+    if (perf_detail_on()) s_vt_hash_tsc += vt_tsc() - _sh0;
     return h;
 }
 
@@ -12507,7 +12553,7 @@ static int vc_lookup_hit_impl(int kind, u64 st, u64 ix, u32 first, u32 count, VC
 
 static int vc_lookup_hit(int kind, u64 st, u64 ix, u32 first, u32 count, VCHit* out)
 {
-    if (!perf_on()) return vc_lookup_hit_impl(kind, st, ix, first, count, out);
+    if (!perf_detail_on()) return vc_lookup_hit_impl(kind, st, ix, first, count, out);
     const u64 t0 = vt_tsc(), h0 = s_vt_hash_tsc;
     const int r = vc_lookup_hit_impl(kind, st, ix, first, count, out);
     const u64 w = vt_tsc() - t0, hh = s_vt_hash_tsc - h0;
@@ -12631,9 +12677,10 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
         count = maxv - (maxv % 3); }
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)BK->vp_parity * VP_BANK_BYTES + BK->vp_vb_offset);
-    { double _tv = perf_on() ? perf_now() : 0.0;
+    { double _tv = perf_detail_on() ? perf_now() : 0.0;
       arena_nd = vc_fill_nonindexed(state, first, count, out);
-      if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+      if (perf_detail_on()) s_perf_vtx += perf_now() - _tv;
+      s_perf_nverts += count; }
     if (arena_nd) return count;   /* arena hit: nothing written to vp_vb */
     /* IDXDBG=<hex shader_program>: vertex range for that program's draws. */
     { static const char* ie = (const char*)1; static u32 iw = 0;
@@ -12949,7 +12996,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
          * built from, so equal bytes give equal vertices and indices. */
         /* Round 31: sampled key (rsx_vc_hash_sampled): at most 320 B read per draw. The guest address
          * of the index bytes is mixed into the seed, so equal samples at two addresses do not share a key. */
-        const u64 _ixt0 = perf_on() ? vt_tsc() : 0;
+        const u64 _ixt0 = perf_detail_on() ? vt_tsc() : 0;
         {
             const u8* ixp = ip + (u64)first * esz;
             const u64 ixn = (u64)count * esz;
@@ -12957,7 +13004,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
             key = vc_full_hash_on() ? rsx_vc_hash_bytes(ixp, ixn, seed)
                                     : rsx_vc_hash_sampled(ixp, ixn, seed);
         }
-        if (perf_on()) s_vt_hash_tsc += vt_tsc() - _ixt0;
+        if (perf_detail_on()) s_vt_hash_tsc += vt_tsc() - _ixt0;
         VCHit h;
         if (vc_lookup_hit(2, s_vf_state_id, key, first, count, &h)) {
             /* Arena hit: the draw reads the stored run in place (no copy). */
@@ -12980,7 +13027,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     u32 n = s_ix_nverts;
     /* Perf accounting (the HUD's vtx line): the cont path is the main
      * gameplay vertex route and never counted, so the HUD showed 0k. */
-    { double _tv = perf_on() ? perf_now() : 0.0;
+    { double _tv = perf_detail_on() ? perf_now() : 0.0;
     for (u32 k = 0; k < count; k++) {
         const u32 kk = first + k;
         /* Round 39: lookahead k+4. The index four slots ahead is read here (the array is sequential), and its
@@ -13015,7 +13062,8 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         }
         di[k] = s_ix_slot[ix];
     }
-    if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+    if (perf_detail_on()) s_perf_vtx += perf_now() - _tv;
+    s_perf_nverts += count; }
     if (vc_ix) {
         memcpy(&vb[(u64)s_ix_vbase * 16], s_vc_stage, (size_t)n * VC_VERT_BYTES);
         memcpy(ib, s_vc_istage, (size_t)count * sizeof(u32));
@@ -13075,7 +13123,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
         count = maxv - (maxv % 3); }
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)BK->vp_parity * VP_BANK_BYTES + BK->vp_vb_offset);
-    { double _tv = perf_on() ? perf_now() : 0.0;
+    { double _tv = perf_detail_on() ? perf_now() : 0.0;
       vc_begin_draw();
       /* Restart-aware fetch: materialize the index array once (BE reads,
        * enable rule, cut count), then pack the stream -- a live sentinel is
@@ -13090,7 +13138,8 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
           count = kept;
           rst_cut_log(RSX_PRIMITIVE_TRIANGLES, first, in_count, cuts);
       }
-      if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }
+      if (perf_detail_on()) s_perf_vtx += perf_now() - _tv;
+      s_perf_nverts += count; }
     /* IDXDBG=<hex shader_program>: index range for that program's draws. An
      * index past the vertex array reads unmapped guest memory as zero, which
      * shows up as a spike triangle with a zero texcoord, not as a missing draw. */
@@ -13450,9 +13499,9 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
                     ea_first, (u32)sixteen, (u32)rst, state->restart_index, (u32)(fan ? 1 : 0),
                     (u32)(run.open ? 1 : 0), run.seg_len, run.last0, run.last1, run.apex, count
                 };
-                const u64 _rkt0 = perf_on() ? vt_tsc() : 0;
+                const u64 _rkt0 = perf_detail_on() ? vt_tsc() : 0;
                 rkey = rsx_raw_strip_key(vm_base + ea_first, (u64)count * esz, &kf, vc_full_hash_on());
-                if (perf_on()) s_vt_hash_tsc += vt_tsc() - _rkt0;
+                if (perf_detail_on()) s_vt_hash_tsc += vt_tsc() - _rkt0;
                 rhit = vc_lookup_hit(3, s_vf_state_id ^ VC_RAW_ST_XOR, rkey, first, count, &rhit_v) ? &rhit_v : NULL;
                 if (rhit && rhit->icount > cap) rhit = NULL;
                 pre = 1;
@@ -13530,7 +13579,7 @@ static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count
 /* Round 35: [FIFO-TIME] timed shell. Only the body's early returns are involved, so the shell times the whole call. */
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
-    if (!perf_on()) { d3d12_draw_arrays_body(ud, primitive, first, count); return; }
+    if (!perf_detail_on()) { d3d12_draw_arrays_body(ud, primitive, first, count); return; }
     const uint64_t _t0 = vt_tsc();
     const double _n0 = ft_nested_now();
     d3d12_draw_arrays_body(ud, primitive, first, count);
@@ -13578,9 +13627,9 @@ static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count
         if (s_d3d.vp_vb_mapped && s_d3d.vp_root_sig) {
             u32 rec = BK->vp_vb_offset;
             double _gvt = gp_now();
-            const VtSnap _qs = perf_on() ? vt_snap() : (VtSnap){ 0, 0, 0, 0 };
+            const VtSnap _qs = perf_detail_on() ? vt_snap() : (VtSnap){ 0, 0, 0, 0 };
             u32 emitted = upload_quads_vp(CUR_RST, first, count);
-            if (perf_on()) vt_quad_end(_qs);
+            if (perf_detail_on()) vt_quad_end(_qs);
             s_quad2d_pending = emitted != 0;
             gp_vtx_add(_gvt);
             if (!emitted || BK->draw_count >= MAX_DRAWS) s_hud_quad_dropped++;
@@ -13622,7 +13671,7 @@ static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count
                                                                  : (u32)_st->po_fill_en;
                     if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
                 }
-                { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
+                { const uint64_t _tt0 = perf_detail_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
                   memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
                   memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
                   if (_tt0) { s_ft_tex_tsc += vt_tsc() - _tt0; s_ft_tex_nest += ft_nested_now() - _tn0; } }
@@ -13767,7 +13816,7 @@ static void d3d12_draw_arrays_body(void* ud, u32 primitive, u32 first, u32 count
                                                              : (u32)_st->po_fill_en;
                 if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
             }
-            { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
+            { const uint64_t _tt0 = perf_detail_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
               memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
               memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
               if (_tt0) { s_ft_tex_tsc += vt_tsc() - _tt0; s_ft_tex_nest += ft_nested_now() - _tn0; } }
@@ -13839,7 +13888,7 @@ static void d3d12_draw_indexed_body(void* ud, u32 primitive, u32 first, u32 coun
 /* Round 35: [FIFO-TIME] timed shell. Only the body's early returns are involved, so the shell times the whole call. */
 static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
-    if (!perf_on()) { d3d12_draw_indexed_body(ud, primitive, first, count); return; }
+    if (!perf_detail_on()) { d3d12_draw_indexed_body(ud, primitive, first, count); return; }
     const uint64_t _t0 = vt_tsc();
     const double _n0 = ft_nested_now();
     d3d12_draw_indexed_body(ud, primitive, first, count);
@@ -13885,9 +13934,9 @@ static void d3d12_draw_indexed_body(void* ud, u32 primitive, u32 first, u32 coun
     }
     if (ix_used) { /* the indexed run took it */ }
     else if (primitive == RSX_PRIMITIVE_QUADS) {
-        const VtSnap _qs = perf_on() ? vt_snap() : (VtSnap){ 0, 0, 0, 0 };
+        const VtSnap _qs = perf_detail_on() ? vt_snap() : (VtSnap){ 0, 0, 0, 0 };
         emitted = upload_quads_vp_indexed(CUR_RST, first, count);
-        if (perf_on()) vt_quad_end(_qs);
+        if (perf_detail_on()) vt_quad_end(_qs);
     }
     else if (primitive == RSX_PRIMITIVE_TRIANGLES)    emitted = upload_tris_vp_indexed(CUR_RST, first, count);
     else if (primitive == RSX_PRIMITIVE_TRIANGLE_STRIP) {
@@ -13982,7 +14031,7 @@ static void d3d12_draw_indexed_body(void* ud, u32 primitive, u32 first, u32 coun
                                                          : (u32)_st->po_fill_en;
             if (_poen) { dr->po_factor = _st->po_factor; dr->po_bias = _st->po_bias; }
         }
-        { const uint64_t _tt0 = perf_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
+        { const uint64_t _tt0 = perf_detail_on() ? vt_tsc() : 0; const double _tn0 = _tt0 ? ft_nested_now() : 0.0;   /* Round 35: tex_bind timer */
           memcpy(dr->tex, s_d3d.cur_texs, sizeof dr->tex);   /* one copy, same type */
           memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);       /* -1 = none */
           if (_tt0) { s_ft_tex_tsc += vt_tsc() - _tt0; s_ft_tex_nest += ft_nested_now() - _tn0; } }

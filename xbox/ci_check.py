@@ -221,6 +221,31 @@ else:
             pass
 
 print()
+print("== Round 76: per-draw profiling policy (DES_PERF_DETAIL, rsx_perf_policy.h) under ASan+UBSan ==")
+_pd_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _pd_cc is None:
+    print("  skip no host C compiler; perf-detail policy test not run")
+else:
+    _pd_src = os.path.join(ROOT, "xbox", "tests", "test_perf_detail_policy.c")
+    _pd_exe = os.path.join(ROOT, "xbox", "tests", ".perf_detail_policy_test_bin")
+    _pdb = subprocess.run([_pd_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
+                           "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                           "-I" + ROOT, _pd_src, "-o", _pd_exe], capture_output=True, text=True)
+    if _pdb.returncode != 0:
+        check(False, "perf-detail policy test did not compile: " + _pdb.stderr.strip()[:400])
+    else:
+        _pdr = subprocess.run([_pd_exe], capture_output=True, text=True, timeout=60)
+        for _ln in _pdr.stdout.splitlines():
+            if "FAIL" in _ln or "Results" in _ln:
+                print("  " + _ln.strip())
+        check(_pdr.returncode == 0 and "Results: OK" in _pdr.stdout,
+              "per-draw timers: UWP off by default, desktop on by default, DES_PERF_DETAIL overrides, edge inputs")
+    try:
+        os.remove(_pd_exe)
+    except OSError:
+        pass
+
+print()
 print("== SPU synth2 fast paths: gain ramp, mixer and resampler bit-exact vs the reference loops (10,000+ randomized cases) ==")
 # runtime/spu/spu_synth2_fast.h (NOTES fix 152). Kill switches SYNTH2_RAMP / SYNTH2_MIX are checked in their own runs.
 _sy_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
