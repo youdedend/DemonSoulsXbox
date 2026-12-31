@@ -52,6 +52,7 @@ inline bool HasArabicUtf8(std::string const& s) {
 namespace detail {
 inline std::map<std::string, std::string> const& ArabicTable() {
     static const std::map<std::string, std::string> table = {
+        {"For Xbox Series X|S", "\331\204\330\243\330\254\331\207\330\262\330\251\040Xbox Series X|S"},
         {"APP MODE: LOW MEMORY", "\331\210\330\266\330\271\040\330\247\331\204\330\252\330\267\330\250\331\212\331\202\072\040\330\260\330\247\331\203\330\261\330\251\040\331\205\331\206\330\256\331\201\330\266\330\251"},
         {"0.80 (Darker)", "0.80 (\330\243\330\272\331\205\331\202)"},
         {"0.85", "0.85"},
@@ -325,8 +326,8 @@ inline bool HasTranslation(std::string const& en) {
 // Round 77: Home banner detail for an App Mode memory limit (MiB). EN and AR.
 inline std::string AppModeBannerDetail(uint64_t limitMiB, bool ar) {
     const std::string n = std::to_string((unsigned long long)limitMiB);
-    if (ar) return "\330\255\330\257\040\330\247\331\204\330\260\330\247\331\203\330\261\330\251\040" + n + "\040\331\205\331\212\330\272\330\247\330\250\330\247\331\212\330\252\056\040\331\202\330\257\040\330\252\330\252\330\271\330\267\331\204\040\330\247\331\204\331\205\330\264\330\247\331\207\330\257\040\330\247\331\204\330\253\331\202\331\212\331\204\330\251\056";
-    return "Memory limit " + n + " MiB. Heavy scenes may crash.";
+    if (ar) return "\330\255\330\257\040\330\247\331\204\330\260\330\247\331\203\330\261\330\251\040" + n + "\040\331\205\331\212\330\254\330\247\330\250\330\247\331\212\330\252\056\040\331\205\331\206\040\104\145\166\040\110\157\155\145\040\330\247\331\201\330\252\330\255\040\126\151\145\167\040\104\145\164\141\151\154\163\040\331\210\330\272\331\212\331\221\330\261\040\101\160\160\040\124\171\160\145\040\330\245\331\204\331\211\040\107\141\155\145\056";
+    return "Memory limit " + n + " MiB. In Xbox Dev Home open View Details -> App Type -> Game.";
 }
 
 // The launcher string for `en`: Arabic when `ar` is set and a translation exists, else `en`.

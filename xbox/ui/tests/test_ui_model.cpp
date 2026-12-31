@@ -881,7 +881,7 @@ int main() {
         CHECK(!a.appModeWarning() && a.memoryLimitMiB() == 5120, "5120 MiB limit leaves the warning off");
         a.SetAppMemoryLimitMiB(1024);
         CHECK(a.appModeWarning() && a.memoryLimitMiB() == 1024, "1024 MiB limit turns the warning on");
-        CHECK(AppModeBannerDetail(1024, false) == "Memory limit 1024 MiB. Heavy scenes may crash.",
+        CHECK(AppModeBannerDetail(1024, false) == "Memory limit 1024 MiB. In Xbox Dev Home open View Details -> App Type -> Game.",
               "App Mode banner detail, English");
         CHECK(AppModeBannerDetail(1024, true).find("1024") != std::string::npos &&
               HasArabicUtf8(AppModeBannerDetail(1024, true)), "App Mode banner detail, Arabic");

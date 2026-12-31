@@ -2,7 +2,7 @@
 
 [**English**](#english) · [**العربية**](#العربية)
 
-# Demon's Souls — Xbox Series X|S Port
+# Demon's Souls Recomp for Series X|S
 
 **Native Static Recompilation of *Demon's Souls* (PS3) for Xbox Series X|S Developer Mode (UWP / Direct3D 12)**
 
@@ -35,6 +35,7 @@
 
 - **Graphics:** Direct3D 12 backend with NV40 shader decompilation to HLSL/DXBC, asynchronous PSO compilation, a pipelined render thread (`DES_RENDER_THREAD`), 2048px PCF shadows, anisotropic filtering up to 16x, internal resolution scaling (720p, 1080p, 1440p, 4K), and a GPU vertex-cache arena.
 - **Post-process:** FXAA (`DES_AA`), contrast-adaptive sharpening (`DES_SHARPEN`), gamma (`DES_GAMMA`), colour grades (`DES_COLOR`: Subtle, Vivid, Remake, Noir, Sepia, Dark, Autumn), and Fractured Mode, a left-right mirror (`DES_FRACTURED`). All of these can be changed live from the in-game Display page.
+- **Typography:** Cinzel for the English interface (labels, values, headers, buttons and the footer); Amiri (SIL OFL 1.1) for Arabic UI and in-game Arabic text; Source Sans 3 for file paths, boot logs and body text.
 - **HD texture packs:** Custom `<hash16>.dds` replacements in `BC1`/`BC2`/`BC3`/`BC7` (DX10) and `RGBA8`/`BGRA8`, loaded from `LocalState\textures\` or USB, with a VRAM cap (`DES_TEXPACK_MB`). An empty folder has no cost.
 - **Audio:** Native XAudio2 2.9 backend and a fast float path for SPU audio mixing.
 - **Frame pacing:** Original 30 FPS pacing, or adaptive 60 FPS (`DES_60FPS`). First launch defaults to 60 FPS.
@@ -90,7 +91,7 @@ Change settings in the in-app **Settings** page, or edit `LocalState\des.ini` by
 | `DES_AA` | `off`, `fxaa` | `off` | Anti-Aliasing — FXAA smooths jagged edges in a fast single post-process pass before the HUD. |
 | `DES_SHARPEN` | `off`, `low`, `med`, `high` | `off` | Sharpening (CAS) — AMD-style contrast-adaptive sharpening on the final frame: crisper edges with no halos. |
 | `DES_GAMMA` | `0.80` … `1.40` (step 0.05) | `1.00` | Brightness / Gamma — Gamma on the final frame: above 1.00 brightens, below 1.00 darkens. |
-| `DES_COLOR` | `off` … `autumn` (step 0.05) | `off` | Color & Tone — Colour grade on the final frame. |
+| `DES_COLOR` | `off`, `subtle`, `vivid`, `remake`, `noir`, `sepia`, `dark`, `autumn` | `off` | Color & Tone — Colour grade on the final frame. |
 | `DES_RENDER_THREAD` | `1`, `0` | `1` | Multi-Core Render Thread — Pipelines D3D12 command recording onto a dedicated CPU core for smoother frame pacing in dense areas. |
 | `DES_OCCLUSION` | `1`, `0` | `1` | ZPASS Occlusion Culling — Hardware depth-pass visibility queries so occluded geometry and lights skip redundant rendering. |
 | `DES_TEXPACK` | `1`, `0` | `1` | HD Texture Packs — Loads custom <hash16>.dds replacements (BC1-BC7, RGBA8) from textures\ on USB or LocalState. |
@@ -103,7 +104,7 @@ Change settings in the in-app **Settings** page, or edit `LocalState\des.ini` by
 | `DES_MANA_REGEN` | `0`, `1` | `0` | Passive Mana Regen — Gradually regenerates MP over time (3 MP per second of game time). |
 | `LD_TEX_PAD` | `auto`, `xbox`, `ps3` | `auto` | Controller Button Icons — Picks the button icon set. |
 | `DES_FRACTURED` | `0`, `1` | `0` | Fractured Mode (Mirror) — Mirrors the picture left to right and flips the stick directions to match: the left stick X is inverted and the right stick X is toggled. |
-| `PS3_LANG` | `auto` … `ja` (step 0.05) | `auto` | Game Language (EU Disc / System) — Language the game asks for at boot. |
+| `PS3_LANG` | `auto`, `en`, `ar`, `es`, `fr`, `de`, `it`, `ja` | `auto` | Game Language (EU Disc / System) — Language the game asks for at boot. |
 
 ---
 
@@ -128,6 +129,8 @@ If you find a bug or a performance regression, attach both logs to the issue.
 
 <div dir="rtl" align="right">
 
+# Demon's Souls Recomp — Series X|S
+
 ## العربية
 
 [↑ English](#english)
@@ -149,6 +152,7 @@ If you find a bug or a performance regression, attach both logs to the issue.
 - **إيقاع الإطارات:** النمط الأصلي 30 FPS، أو 60 FPS التكيفي (`DES_60FPS`). الإعداد الافتراضي عند أول تشغيل هو 60 FPS.
 - **إقلاع سريع:** يُعاد بناء ذاكرة `/dev_hdd1` فقط عند تغيّر الختم الخاص بها.
 - **واجهة المشغل:** واجهة UWP تُدار بوحدة التحكم، تكتشف مجلدات اللعبة تلقائياً على USB وDev Storage وLocalState، وتقبل جذر اللعبة أو `PS3_GAME` أو `USRDIR`، وتدعم صور `.iso` وكشف الملفات المشفرة. صفحة System تحتوي على تشخيص الأجهزة، وتصدير السجلات، ومسح ذاكرة الشيدرات، والنسخ الاحتياطي للحفظ واستعادته، والتشغيل في الوضع الآمن.
+- **الخطوط:** Cinzel لواجهة الإنجليزية (العناوين والقيم والأزرار وتذييل الصفحة)، وAmiri (ترخيص SIL OFL 1.1) للنص العربي في الواجهة وداخل اللعبة، وSource Sans 3 لمسارات الملفات وسجلات الإقلاع والنصوص الطويلة.
 - **العربية:** لغة عربية للواجهة، وطبقة عربية مدمجة داخل اللعبة (`PS3_LANG=ar`) تُبنى تلقائياً في `LocalState`.
 - **قائمة المود داخل اللعبة** (`DES_MODMENU`، تُفتح بالضغط على SELECT + L3): صفحات Player وInfo وTeleport وItems وEnemy Spawn وDisplay وSave backups. تُنشأ نسخة احتياطية من الحفظ قبل أي تعديل عليه.
 - **حفظ في des.ini:** السطر الأخير في صفحة Display يكتب الإعدادات الستة لصفحة Display في `des.ini`، مع الحفاظ على التعليقات والمفاتيح غير المعروفة وترتيب المفاتيح.
@@ -187,28 +191,28 @@ If you find a bug or a performance regression, attach both logs to the issue.
 
 | المفتاح | القيم | الافتراضي | الوصف |
 |---|---|---|---|
-| `DES_RES` | `auto`, `720p`, `1080p`, `1440p`, `4k` | `1080p` | Internal Resolution — Internal D3D12 render scale. |
-| `DES_60FPS` | `0`, `1` | `1` | Frame Rate Target — 30 FPS matches original PS3 pacing. |
-| `DES_VSYNC` | `1`, `0` | `1` | Vertical Sync — Synchronizes frame presentation with your display refresh without tearing. |
-| `TEX_DEPTH` | `1`, `0` | `1` | Shadow Quality — ON renders full 2048px PCF soft shadow maps. |
-| `DES_ANISO` | `auto`, `1`, `4`, `8`, `16` | `auto` | Anisotropic Filtering — Sharpens ground and wall textures at oblique viewing angles on mipmapped surfaces. |
-| `DES_AA` | `off`, `fxaa` | `off` | Anti-Aliasing — FXAA smooths jagged edges in a fast single post-process pass before the HUD. |
-| `DES_SHARPEN` | `off`, `low`, `med`, `high` | `off` | Sharpening (CAS) — AMD-style contrast-adaptive sharpening on the final frame: crisper edges with no halos. |
-| `DES_GAMMA` | `0.80` … `1.40` (step 0.05) | `1.00` | Brightness / Gamma — Gamma on the final frame: above 1.00 brightens, below 1.00 darkens. |
-| `DES_COLOR` | `off` … `autumn` (step 0.05) | `off` | Color & Tone — Colour grade on the final frame. |
-| `DES_RENDER_THREAD` | `1`, `0` | `1` | Multi-Core Render Thread — Pipelines D3D12 command recording onto a dedicated CPU core for smoother frame pacing in dense areas. |
-| `DES_OCCLUSION` | `1`, `0` | `1` | ZPASS Occlusion Culling — Hardware depth-pass visibility queries so occluded geometry and lights skip redundant rendering. |
-| `DES_TEXPACK` | `1`, `0` | `1` | HD Texture Packs — Loads custom <hash16>.dds replacements (BC1-BC7, RGBA8) from textures\ on USB or LocalState. |
-| `DES_TEXPACK_MB` | `512`, `1024`, `1536`, `2048` | `1024` | Texture Pack VRAM Cap — VRAM budget reserved for HD texture replacements. |
-| `PS3_NO_SAIL` | `1`, `0` | `1` | Intro & FMV Cutscenes — Skip bypasses pre-rendered SAIL video streams for instant title entry. |
-| `DES_HUD` | `0`, `1`, `2` | `1` | Performance Telemetry HUD — Controls the in-game top-left overlay: OFF for clean immersion, FPS Only for minimal counter, or Full Telemetry. |
-| `DES_MODMENU` | `0`, `1` | `1` | In-Game Mod Menu — Hold SELECT + L3 in-game to open the Liquid Glass Mod Menu (World Tendency, Teleport, Items, Enemy Spawn, Cheats). |
-| `DES_OMNIROLL` | `0`, `1` | `0` | Omnidirectional Roll — Locked-on rolls follow the left stick in every direction instead of the four PS3 directions. |
-| `DES_EASY` | `0`, `1` | `0` | Easy Mode (Half Damage) — Halves the damage the player takes from enemy hits. |
-| `DES_MANA_REGEN` | `0`, `1` | `0` | Passive Mana Regen — Gradually regenerates MP over time (3 MP per second of game time). |
-| `LD_TEX_PAD` | `auto`, `xbox`, `ps3` | `auto` | Controller Button Icons — Picks the button icon set. |
-| `DES_FRACTURED` | `0`, `1` | `0` | Fractured Mode (Mirror) — Mirrors the picture left to right and flips the stick directions to match: the left stick X is inverted and the right stick X is toggled. |
-| `PS3_LANG` | `auto` … `ja` (step 0.05) | `auto` | Game Language (EU Disc / System) — Language the game asks for at boot. |
+| `DES_RES` | `auto`, `720p`, `1080p`, `1440p`, `4k` | `1080p` | الدقة الداخلية — مقياس العرض الداخلي لـ D3D12. |
+| `DES_60FPS` | `0`, `1` | `1` | هدف معدل الإطارات — 30 FPS يطابق إيقاع PS3 الأصلي. |
+| `DES_VSYNC` | `1`, `0` | `1` | المزامنة العمودية — تزامن عرض الإطارات مع تردد الشاشة دون تمزق. |
+| `TEX_DEPTH` | `1`, `0` | `1` | جودة الظلال — ON يعرض خرائط الظل الكاملة PCF بدقة 2048 ناعمة الحواف. |
+| `DES_ANISO` | `auto`, `1`, `4`, `8`, `16` | `auto` | الفلترة المتباينة الاتجاه (Anisotropic) — تحسّن وضوح الأرضيات والجدران المائلة على الأسطح ذات الـ mipmap. |
+| `DES_AA` | `off`, `fxaa` | `off` | مكافحة التعرّج — FXAA تنعّم الحواف المتعرجة في تمريرة سريعة واحدة قبل واجهة HUD. |
+| `DES_SHARPEN` | `off`, `low`, `med`, `high` | `off` | الشحذ (CAS) — شحذ متكيف بالتباين بأسلوب AMD على الإطار النهائي: حواف أوضح دون هالات. |
+| `DES_GAMMA` | `0.80` … `1.40` (step 0.05) | `1.00` | السطوع / الجاما — الجاما على الإطار النهائي: فوق 1.00 يفتح الصورة، وتحت 1.00 يعتمها. |
+| `DES_COLOR` | `off`, `subtle`, `vivid`, `remake`, `noir`, `sepia`, `dark`, `autumn` | `off` | اللون والتدرج — تدرج لوني على الإطار النهائي. |
+| `DES_RENDER_THREAD` | `1`, `0` | `1` | خيط العرض متعدد الأنوية — يوجّه تسجيل أوامر D3D12 إلى نواة معالج مخصصة لإيقاع أسلس في المناطق الكثيفة. |
+| `DES_OCCLUSION` | `1`, `0` | `1` | إقصاء الحجب ZPASS — استعلامات عمق عتادية تتجاوز الهندسة والأضواء المحجوبة. |
+| `DES_TEXPACK` | `1`, `0` | `1` | حزم الملمس HD — تحميل استبدالات <hash16>.dds المخصصة (BC1-BC7، RGBA8) من مجلد textures\ على USB أو LocalState. |
+| `DES_TEXPACK_MB` | `512`, `1024`, `1536`, `2048` | `1024` | سقف ذاكرة حزمة الملمس — ميزانية VRAM المخصصة لاستبدالات الملمس HD. |
+| `PS3_NO_SAIL` | `1`, `0` | `1` | المقدمات ومقاطع FMV — التخطي يتجاوز فيديوهات SAIL المسبقة الترميز لدخول فوري إلى شاشة العنوان. |
+| `DES_HUD` | `0`, `1`, `2` | `1` | عداد الأداء على الشاشة — يتحكم في التراكب أعلى اليسار: OFF لصورة نظيفة، أو FPS Only لعداد مختصر، أو Full Telemetry لكل التفاصيل. |
+| `DES_MODMENU` | `0`, `1` | `1` | قائمة المود داخل اللعبة — اضغط SELECT + L3 داخل اللعبة لفتح قائمة Liquid Glass (اتجاه العالم، انتقال، عناصر، إنشاء أعداء، غش). |
+| `DES_OMNIROLL` | `0`, `1` | `0` | الدحرجة في كل الاتجاهات — الدحرجة أثناء التثبيت على هدف تتبع العصا اليسرى في كل اتجاه بدلاً من الاتجاهات الأربعة لـ PS3. |
+| `DES_EASY` | `0`, `1` | `0` | وضع السهل (نصف الضرر) — يقلل الضرر الذي يتلقاه اللاعب من ضربات الأعداء إلى النصف. |
+| `DES_MANA_REGEN` | `0`, `1` | `0` | تجديد المانا السلبي — يعيد تجديد MP تدريجياً مع الوقت (3 MP في كل ثانية من وقت اللعب). |
+| `LD_TEX_PAD` | `auto`, `xbox`, `ps3` | `auto` | أيقونات أزرار التحكم — يختار مجموعة أيقونات الأزرار. |
+| `DES_FRACTURED` | `0`, `1` | `0` | وضع Fractured (مرآة) — يعكس الصورة من اليسار إلى اليمين ويقلب اتجاه العصيّ لتتوافق: يُعكس المحور X للعصا اليسرى ويُبدَّل المحور X للعصا اليمنى. |
+| `PS3_LANG` | `auto`, `en`, `ar`, `es`, `fr`, `de`, `it`, `ja` | `auto` | لغة اللعبة (قرص EU / النظام) — اللغة التي تطلبها اللعبة عند الإقلاع. العربية (مدمجة) تبني الطبقة العربية تلقائياً داخل LocalState، وتعمل على المجلدات وملفات .iso دون أن تمس ملفات اللعبة. أقراص EU تحتوي على نصوص إسبانية وفرنسية وألمانية وإيطالية تُختار هنا مباشرةً. Auto يُبقي الافتراضي للقرص. يُطبَّق عند التشغيل التالي. |
 
 ---
 

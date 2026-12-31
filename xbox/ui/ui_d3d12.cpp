@@ -455,8 +455,10 @@ struct D3D12Overlay::Impl {
         IDWriteFontCollection* collection = display && !mono ? displayFonts.get() : bodyFonts.get();
         if (!collection || !localOnlyFallback) return nullptr;
         const wchar_t* family = display && !mono ? L"Cinzel" : L"Source Sans 3";
+        /* Round 78: Cinzel is wider than Source Sans 3, so display sizes up to 26 px drop by 1 px. */
+        const float fontSize = (display && !mono && size <= 26.0f) ? size - 1.0f : size;
         HRESULT hr = dwrite->CreateTextFormat(family, collection, weight, DWRITE_FONT_STYLE_NORMAL,
-                                              DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", f.put());
+                                              DWRITE_FONT_STRETCH_NORMAL, fontSize, L"en-us", f.put());
         if (FAILED(hr)) return nullptr;
         Com<IDWriteTextFormat1> format1;
         hr = f.As(format1);
@@ -546,10 +548,11 @@ HRESULT LoadWicBitmapFromApp(D3D12Overlay::Impl& I, std::wstring const& path, Co
     return hr;
 }
 
-/* Round 68: rebuild the local-only fallback so Arabic codepoints map to the packaged Noto Sans Arabic.
- * The base is empty (no system fallback), so the result stays strictly local. Returns false, leaving the
- * current fallback unchanged, if anything fails. */
-bool RebuildArabicFallback(D3D12Overlay::Impl& I) {
+/* Round 68 / 78: rebuild the local-only fallback so Arabic codepoints map to the packaged Arabic face (family
+ * `family`: "Amiri" from fonts\Amiri-Regular.ttf, or "Noto Sans Arabic" from the fallback file). The base is empty
+ * (no system fallback), so the result stays strictly local. Returns false, leaving the current fallback unchanged,
+ * if anything fails. */
+bool RebuildArabicFallback(D3D12Overlay::Impl& I, const WCHAR* family) {
     if (!I.arabicFonts || !I.dwrite) return false;
     Com<IDWriteFactory2> factory2;
     if (FAILED(I.dwrite.As(factory2))) return false;
@@ -557,7 +560,7 @@ bool RebuildArabicFallback(D3D12Overlay::Impl& I) {
     if (FAILED(factory2->CreateFontFallbackBuilder(builder.put()))) return false;
     static const DWRITE_UNICODE_RANGE kArabicRanges[] = {
         { 0x0600, 0x06FF }, { 0x0750, 0x077F }, { 0x08A0, 0x08FF }, { 0xFB50, 0xFDFF }, { 0xFE70, 0xFEFF } };
-    const WCHAR* families[] = { L"Noto Sans Arabic" };
+    const WCHAR* families[] = { family };
     if (FAILED(builder->AddMapping(kArabicRanges, 5, families, 1, I.arabicFonts.get(), nullptr, nullptr, 1.0f)))
         return false;
     Com<IDWriteFontFallback> fallback;
@@ -607,17 +610,29 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
             }
             /* Round 68: optional Arabic face. Missing or failed -> English-only fallback, overlay still inits. */
             if (I.fontLoaderRegistered) {
-                const std::wstring arabicPath = AssetPath(I.assetDirectory, L"fonts\\NotoSansArabic.ttf");
-                Com<IDWriteFontCollection> arabic;
-                const HRESULT arHr = I.dwrite->CreateCustomFontCollection(I.fontLoader.get(), arabicPath.c_str(),
-                        (UINT32)((arabicPath.size() + 1) * sizeof(wchar_t)), arabic.put());
-                if (SUCCEEDED(arHr) && arabic) {
-                    I.arabicFonts = arabic;
-                    if (!RebuildArabicFallback(I)) I.arabicFonts.Reset();
+                /* Round 78: the bundled Amiri (classical Naskh, SIL OFL 1.1) is the Arabic face. The Noto file is used
+                 * only when the Amiri file is missing or fails to load. */
+                struct ArabicFace { const wchar_t* file; const WCHAR* family; };
+                static const ArabicFace kArabicFaces[] = {
+                    { L"fonts\\Amiri-Regular.ttf", L"Amiri" },
+                    { L"fonts\\NotoSansArabic.ttf", L"Noto Sans Arabic" } };
+                HRESULT arHr = E_FAIL;
+                const WCHAR* usedFamily = L"";
+                for (const ArabicFace& face : kArabicFaces) {
+                    const std::wstring arabicPath = AssetPath(I.assetDirectory, face.file);
+                    Com<IDWriteFontCollection> arabic;
+                    arHr = I.dwrite->CreateCustomFontCollection(I.fontLoader.get(), arabicPath.c_str(),
+                            (UINT32)((arabicPath.size() + 1) * sizeof(wchar_t)), arabic.put());
+                    if (SUCCEEDED(arHr) && arabic) {
+                        I.arabicFonts = arabic;
+                        if (RebuildArabicFallback(I, face.family)) { usedFamily = face.family; break; }
+                        I.arabicFonts.Reset();
+                    }
                 }
                 if (I.log) {
-                    char message[128];
-                    std::snprintf(message, sizeof message, "[overlay] Noto Sans Arabic (memory stream): 0x%08lX", (unsigned long)arHr);
+                    char message[160];
+                    std::snprintf(message, sizeof message, "[overlay] Arabic face %ls (memory stream): 0x%08lX",
+                                  usedFamily, (unsigned long)arHr);
                     I.log(message);
                 }
             }
@@ -759,7 +774,7 @@ void DrawIcon(D3D12Overlay::Impl& I, const char* name, float x, float y, float w
 
 void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, float w, float h,
           float size, DWRITE_FONT_WEIGHT weight, Rgba8 color, bool mono = false, bool centre = false,
-          bool display = false, bool rightAlign = false) {
+          bool display = true, bool rightAlign = false) {   /* Round 78: Cinzel is the English UI face by default */
     /* Round 68: mono text (boot logs, paths) is never translated and never flips to RTL. */
     const std::string shown = (!mono && I.arabicUi) ? xbox::ui::Tr(utf8, true) : utf8;
     const std::wstring ws = ToWide(shown);
@@ -771,8 +786,9 @@ void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, floa
     I.brush->SetColor(Col(color));
     if (!(w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h))) return;
     if (useArabic) {
-        h = std::max(h + 14.0f, size * 1.95f);
-        t -= 4.0f;
+        /* Round 78: Amiri's Naskh ascenders and descenders need more headroom so dots and marks never clip. */
+        h = std::max(h + 16.0f, size * 2.05f);
+        t -= 5.0f;
     }
     Com<IDWriteTextLayout> layout;
     HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
@@ -803,7 +819,7 @@ void TextPair(D3D12Overlay::Impl& I, const std::string& label, const std::string
               float valueSize, DWRITE_FONT_WEIGHT valueWeight, Rgba8 valueColor) {
     if (!I.arabicUi) {
         Text(I, label, labelL, y, labelW, h, labelSize, labelWeight, labelColor);
-        Text(I, value, valueL, y, valueW, h, valueSize, valueWeight, valueColor, false, false, false, true);
+        Text(I, value, valueL, y, valueW, h, valueSize, valueWeight, valueColor, false, false, true, true);
         return;
     }
     const float spanL = std::min(labelL, valueL);
@@ -818,8 +834,12 @@ void TextWrap(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, 
               float size, DWRITE_FONT_WEIGHT weight, Rgba8 color) {
     const std::string shown = I.arabicUi ? xbox::ui::Tr(utf8, true) : utf8;
     const std::wstring ws = ToWide(shown);
-    IDWriteTextFormat* f = I.Fmt(size, weight, false, false, false, false);
+    IDWriteTextFormat* f = I.Fmt(size, weight, false, false, false, false, xbox::ui::HasArabicUtf8(shown));
     if (!f || ws.empty() || !(w > 0 && h > 0)) return;
+    if (xbox::ui::HasArabicUtf8(shown)) {   /* Round 78: same Amiri headroom as Text() */
+        h = std::max(h + 16.0f, size * 2.05f);
+        t -= 5.0f;
+    }
     Com<IDWriteTextLayout> layout;
     HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
     if (FAILED(hr)) return;
@@ -884,9 +904,9 @@ void DrawBackdrop(D3D12Overlay::Impl& I, uint64_t now, ThemeTokens const& th) {
  * Left: Title mark  |  Center: 3-Tab Liquid Glass Segmented Capsule (LB / Play / Settings / System & Guide / RB)  |  Right: Console Tier Pill */
 void DrawHeader(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th) {
     /* Left brand title */
-    Text(I, "DEMON'S SOULS", kSafeX, kTopBarY + 6.0f, 420.0f, 36.0f,
+    Text(I, "DEMON'S SOULS RECOMP", kSafeX, kTopBarY + 6.0f, 420.0f, 36.0f,
          28.0f, DWRITE_FONT_WEIGHT_BOLD, th.textPrimary, false, false, true);
-    Text(I, "Xbox Series X|S Recompilation", kSafeX, kTopBarY + 38.0f, 420.0f, 24.0f,
+    Text(I, "For Xbox Series X|S", kSafeX, kTopBarY + 38.0f, 420.0f, 24.0f,
          18.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
 
     /* Center floating Liquid Glass navigation capsule */
@@ -997,7 +1017,7 @@ void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
                           D2D1::RectF(144.0f, 188.0f, 144.0f + targetW, 188.0f + std::min(156.0f, targetH)),
                           1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
-        Text(I, "DEMON'S SOULS", 144.0f, 204.0f, 880.0f, 68.0f, 54.0f,
+        Text(I, "DEMON'S SOULS RECOMP", 144.0f, 204.0f, 880.0f, 68.0f, 48.0f,
              DWRITE_FONT_WEIGHT_BOLD, th.accent, false, false, true);
     }
 
@@ -1032,13 +1052,13 @@ void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     /* Round 77: App Mode warning. Drawn only when the title runs under the reduced 2 GiB App Mode budget. */
     if (m.appModeWarning()) {
         const Rgba8 amber { 0xF2, 0xB1, 0x3C, 0xFF };
-        const Rect warn = { 608.0f, 180.0f, 1112.0f, 300.0f };
+        const Rect warn = { 608.0f, 180.0f, 1112.0f, 322.0f };
         FillRound(I, warn, 18.0f, th.surfaceElevated, 0.92f);
         Outline(I, warn, 18.0f, amber, 2.0f, 0.95f);
         Text(I, Tr("APP MODE: LOW MEMORY", m.arabicUi()), warn.l + 20.0f, warn.t + 16.0f, 470.0f, 34.0f,
              23.0f, DWRITE_FONT_WEIGHT_BOLD, amber, false, false, true);
-        Text(I, AppModeBannerDetail(m.memoryLimitMiB(), m.arabicUi()), warn.l + 20.0f, warn.t + 62.0f, 470.0f, 30.0f,
-             19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary, false, false, true);
+        TextWrap(I, AppModeBannerDetail(m.memoryLimitMiB(), m.arabicUi()), warn.l + 20.0f, warn.t + 56.0f, 470.0f, 76.0f,
+                 18.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
     }
 
     /* 3 Action Buttons on Play Deck */
@@ -1069,7 +1089,7 @@ void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
          23.0f, focus == 2 ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
 
     Text(I, "Tip: Hold SELECT + L3 in-game for Mod Menu (when enabled), or L3 + R3 to toggle Direct Boot.",
-         144.0f, 878.0f, 956.0f, 30.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+         144.0f, 878.0f, 956.0f, 30.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, false, false, false);
 
     /* Right Top Glass Card: Live Storage Roots Summary */
     DrawGlassSlab(I, kStorageCard, (float)th.glassRadiusLg, th, 0.76f, false, false);
@@ -1196,7 +1216,7 @@ void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th
         FillRound(I, valPill, 12.0f, th.surfaceElevated, 0.75f);
         Outline(I, valPill, 12.0f, th.border, 1.0f, 0.7f);
         Text(I, CompactPath(focusedRow.value, 38), valPill.l + 16.0f, valPill.t + 12.0f,
-             valPill.r - valPill.l - 32.0f, 30.0f, 22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary);
+             valPill.r - valPill.l - 32.0f, 30.0f, 22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textPrimary, false, false, false);
 
         TextWrap(I, focusedRow.note, kSetInfoSlab.l + 28.0f, kSetInfoSlab.t + 212.0f,
                  kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 240.0f, 22.0f,
@@ -1213,7 +1233,7 @@ void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th
     Text(I, outBuf, kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 196.0f,
          kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
     Text(I, "Auto-Saved to LocalState\\des.ini & settings.ini", kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 158.0f,
-         kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 28.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.success);
+         kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 28.0f, 19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.success, false, false, false);
     Text(I, "Save Data Location:", kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 114.0f,
          kSetInfoSlab.r - kSetInfoSlab.l - 56.0f, 26.0f, 18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.textMuted);
     Text(I, CompactPath(m.settings().saveDataPath, 42), kSetInfoSlab.l + 28.0f, kSetInfoSlab.b - 84.0f,
@@ -1243,7 +1263,7 @@ void DrawGuideContent(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const
             Text(I, ln.text, x, y, w, 34.0f, 26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
             break;
         case LineKind::Body:
-            Text(I, ln.text, x, y, w, 34.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+            Text(I, ln.text, x, y, w, 34.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary, false, false, false);
             break;
         case LineKind::Code:
             if (sel == 4) break;
@@ -1251,10 +1271,10 @@ void DrawGuideContent(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const
             break;
         case LineKind::Bullet:
             Text(I, std::string("\xE2\x80\xA2  ") + ln.text, x, y, w, 34.0f, 24.0f,
-                 DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
+                 DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary, false, false, false);
             break;
         case LineKind::Muted:
-            if (sel != 4) Text(I, ln.text, x, y, w, 34.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+            if (sel != 4) Text(I, ln.text, x, y, w, 34.0f, 22.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, false, false, false);
             break;
         case LineKind::Gap:
             break;
@@ -1447,10 +1467,10 @@ void DrawBrowserModal(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const
     ScrollBar(I, modal, (int)entries.size(), visible, first, th);
     if (entries.empty()) {
         Text(I, "No subfolders inside this directory. Press Y to select this folder, or B to go back up.",
-             modal.l + 36.0f, y0 + 24.0f, 1400.0f, 38.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+             modal.l + 36.0f, y0 + 24.0f, 1400.0f, 38.0f, 24.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, false, false, false);
     }
     Text(I, "Press Y at any level to set the current folder as your Demon's Souls game directory.",
-         modal.l + 36.0f, modal.b - 42.0f, 1400.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
+         modal.l + 36.0f, modal.b - 42.0f, 1400.0f, 28.0f, 20.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted, false, false, false);
 }
 
 /* Smooth animated Liquid Glass focus halo on the Play deck */

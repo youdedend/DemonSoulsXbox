@@ -839,10 +839,13 @@ static void TestMenuTpf(const ArabicPack& pack) {
                 touches = touches || (bx < uint32_t(x0 + 19) && bx + 4 > uint32_t(x0) && by < 423 && by + 4 > 404u);
             onlyCells = onlyCells && touches;
         }
-    for (int x0 : {79, 102}) {
-        const size_t p = (size_t(410 + 4) * 512 + size_t(x0 + 8)) * 4;
-        letterDrawn = letterDrawn || (rgbaOut[p] > 150 && rgbaOut[p + 2] > 120);
-    }
+    // Scan the whole 19x19 label cell: a single probe pixel depends on the exact glyph shape (Round 78 Amiri-Bold).
+    for (int x0 : {79, 102})
+        for (uint32_t y = 404; y < 423; ++y)
+            for (uint32_t x = uint32_t(x0); x < uint32_t(x0 + 19); ++x) {
+                const size_t p = (size_t(y) * 512 + x) * 4;
+                letterDrawn = letterDrawn || (rgbaOut[p] > 150 && rgbaOut[p + 2] > 120);
+            }
     CHECK(onlyCells, "Menu08: only the blocks around the two HUD label cells change");
     CHECK(letterDrawn, "Menu08: the Arabic label letters are drawn in the cream colour");
 

@@ -1236,7 +1236,6 @@ void XboxShell::load_persisted_preferences() {
     m_ui.SetSettings(std::move(settings));
     m_ui.SetCustomGameFolder(m_customGameFolder);
     load_des_ini();
-    load_des_ini();
     persist_preferences(); /* normalize values and consume one-shot safe-mode flag */
 }
 

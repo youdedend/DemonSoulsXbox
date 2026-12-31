@@ -79,39 +79,53 @@ int main(void)
         }
     CHECK(identical);
 
-    /* 2D quad CLAMP (Task 3): only a quad, single-level 2D, non-cube, non-mip min filter, above 1x. */
-    const unsigned lin = filt(2, 2);                       /* minf LINEAR, no mip */
-    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 1.5f));
-    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 2.0f));
-    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 0, filt(1, 1), 3.0f));   /* mips 0 = single level */
-    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 1.0f));         /* 1x: bit-identical */
-    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, lin, 0.5f));
-    CHECK(!rsx_sampler_quad2d_clamp(0, 2, 0, 1, lin, 2.0f));         /* not a quad: 3D/tiled keep WRAP */
-    CHECK(!rsx_sampler_quad2d_clamp(1, 3, 0, 1, lin, 2.0f));         /* 3D texture */
-    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 1, 1, lin, 2.0f));         /* cube */
-    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 6, lin, 2.0f));         /* mipmapped texture */
-    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, filt(6, 2), 2.0f));  /* min filter with a mip chain */
-    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1, filt(5, 2), 2.0f));
-    CHECK((RSX_SAMPLER_KEY_CLAMP2D & 0x000F0F0Fu) == 0u);            /* key bit clear of the address bits */
+    /* 2D sprite CLAMP: a sprite (quad, or small no-depth single-colour draw), 2D, non-cube, above 1x.
+     * Mip chains do NOT exempt a sprite. */
+    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 1.5f));
+    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 2.0f));
+    CHECK(rsx_sampler_quad2d_clamp(1, 2, 0, 3.0f));
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 1.0f));                 /* 1x: bit-identical */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 0, 0.5f));
+    CHECK(!rsx_sampler_quad2d_clamp(0, 2, 0, 2.0f));                 /* not a sprite: keep WRAP */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 3, 0, 2.0f));                 /* 3D texture */
+    CHECK(!rsx_sampler_quad2d_clamp(1, 2, 1, 2.0f));                 /* cube */
+    CHECK((RSX_SAMPLER_KEY_CLAMP2D & 0x000F0F0Fu) == 0u);            /* key bits clear of the address bits */
+    CHECK((RSX_SAMPLER_KEY_SPRITE2D & 0x000F0F0Fu) == 0u);
+    CHECK(RSX_SAMPLER_KEY_SPRITE2D != RSX_SAMPLER_KEY_CLAMP2D);
 
-    /* 2D sprite predicate (rsx_sprite2d_draw) feeding the clamp: HUD / logo draws. */
+    /* 2D sprite predicate (rsx_sprite2d_draw): args (quad2d, vertex_count, zs_key, multi_rt). */
     const unsigned long long ZD = 1ull;   /* zs_key bit 0: depth test on */
-    CHECK(rsx_sprite2d_draw(0, 0, 4, 0));          /* 4-vertex strip logo, backbuffer, no depth */
-    CHECK(rsx_sprite2d_draw(0, 0, 6, 0));          /* 6-vertex tri pair */
-    CHECK(rsx_sprite2d_draw(1, 0, 4, 0));          /* explicit quad */
-    CHECK(rsx_sprite2d_draw(0, 0, 3, 0));          /* single tri */
-    CHECK(!rsx_sprite2d_draw(0, 0, 4, ZD));        /* depth-tested strip: 3D geometry, keep WRAP */
-    CHECK(!rsx_sprite2d_draw(0, 0, 6, ZD));
-    CHECK(!rsx_sprite2d_draw(0, 0, 7, 0));         /* 7 vertices: bigger than a tri pair */
-    CHECK(!rsx_sprite2d_draw(0, 0, 36, 0));        /* a mesh */
-    CHECK(!rsx_sprite2d_draw(0, 5, 4, 0));         /* offscreen RT (rt_off != 0): not screen space */
-    CHECK(rsx_sprite2d_draw(1, 5, 4, ZD) == 1u);   /* quad2d keeps its own meaning */
-    /* The full chain: a HUD strip clamps at 2x, a depth-tested strip and a mipmapped one do not. */
-    CHECK(rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 4, 0), 2, 0, 1, lin, 2.0f));
-    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 4, ZD), 2, 0, 1, lin, 2.0f));
-    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 6, 0), 2, 0, 6, lin, 2.0f));   /* mipmapped */
-    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 6, 0), 2, 0, 1, lin, 1.0f));   /* 1x: unchanged */
-    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 0, 6, 0), 3, 0, 1, lin, 2.0f));   /* 3D texture */
+    CHECK(rsx_sprite2d_draw(0, 4, 0, 0));          /* 4-vertex strip logo, backbuffer, no depth */
+    CHECK(rsx_sprite2d_draw(0, 6, 0, 0));          /* 6-vertex tri pair */
+    CHECK(rsx_sprite2d_draw(1, 4, 0, 0));          /* explicit quad */
+    CHECK(rsx_sprite2d_draw(0, 3, 0, 0));          /* single tri */
+    CHECK(!rsx_sprite2d_draw(0, 4, ZD, 0));        /* depth-tested strip: 3D geometry, keep WRAP */
+    CHECK(!rsx_sprite2d_draw(0, 6, ZD, 0));
+    CHECK(!rsx_sprite2d_draw(0, 7, 0, 0));         /* 7 vertices: bigger than a tri pair */
+    CHECK(!rsx_sprite2d_draw(0, 36, 0, 0));        /* a mesh */
+    CHECK(!rsx_sprite2d_draw(0, 4, 0, 1));         /* MRT target set: deferred G-buffer, not a sprite */
+    CHECK(rsx_sprite2d_draw(1, 4, ZD, 0) == 1u);   /* quad2d keeps its own meaning */
+    /* Startup logo: offscreen RT 0x7A0000 (rt_off is no longer a condition), small, no depth. */
+    CHECK(rsx_sprite2d_draw(0, 4, 0, 0));
+
+    /* Full chain: a HUD strip clamps at 2x, mipmapped included; depth-tested and MRT strips do not. */
+    CHECK(rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 4, 0, 0), 2, 0, 2.0f));
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 4, ZD, 0), 2, 0, 2.0f));
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 4, 0, 1), 2, 0, 2.0f));
+    CHECK(rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 6, 0, 0), 2, 0, 2.0f));   /* mipmapped sprite still clamps */
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 6, 0, 0), 2, 0, 1.0f));  /* 1x: unchanged */
+    CHECK(!rsx_sampler_quad2d_clamp(rsx_sprite2d_draw(0, 6, 0, 0), 3, 0, 2.0f));  /* 3D texture */
+
+    /* DES_ANISO is suppressed on 2D sprite samplers, kept on every other sampler. */
+    CHECK(rsx_sampler_des_aniso_for(RSX_SAMPLER_KEY_SPRITE2D, 16u) == 0u);
+    CHECK(rsx_sampler_des_aniso_for(RSX_SAMPLER_KEY_SPRITE2D | RSX_SAMPLER_KEY_CLAMP2D, 16u) == 0u);
+    CHECK(rsx_sampler_des_aniso_for(0u, 16u) == 16u);
+    CHECK(rsx_sampler_des_aniso_for(RSX_SAMPLER_KEY_CLAMP2D, 8u) == 8u);
+    /* A sprite sampler with the suppressed override keeps the guest's own request (plain = 1x). */
+    RsxSamplerPlan sp = rsx_sampler_plan(filt(6, 2), ctl(0), rsx_sampler_des_aniso_for(RSX_SAMPLER_KEY_SPRITE2D, 16u));
+    CHECK(sp.use_aniso == 0 && sp.max_aniso == 1);
+    sp = rsx_sampler_plan(filt(2, 2), ctl(4), rsx_sampler_des_aniso_for(RSX_SAMPLER_KEY_SPRITE2D, 16u));
+    CHECK(sp.use_aniso == 1 && sp.max_aniso == 8);                 /* guest request kept */
 
     printf("%s: %d checks, %d failures\n", __FILE__, checks, fails);
     return fails != 0;

@@ -55,7 +55,7 @@
                     PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
   <Properties>
-    <DisplayName>Demon's Souls Recomp</DisplayName>
+    <DisplayName>Demon's Souls Recomp for Series X|S</DisplayName>
     <PublisherDisplayName>DemonSoulsXbox</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -75,8 +75,8 @@
                  Executable="DemonsSoulsRecomp.exe"
                  EntryPoint="DemonSoulsXbox.App">
       <uap:VisualElements
-          DisplayName="Demon's Souls"
-          Description="Demon's Souls recompiled for Xbox"
+          DisplayName="Demon's Souls Recomp"
+          Description="Demon's Souls Recomp for Xbox Series X|S"
           BackgroundColor="#0E1014"
           Square150x150Logo="Assets\TileLogo.png"
           Square44x44Logo="Assets\SmallLogo.png">

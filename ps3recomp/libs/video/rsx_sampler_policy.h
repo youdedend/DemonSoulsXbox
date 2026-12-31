@@ -42,25 +42,35 @@ static inline RsxSamplerPlan rsx_sampler_plan(unsigned filter, unsigned ctrl0, u
  * Outside the mask of the address bits (0x000F0F0F), so it never collides with a guest address. */
 #define RSX_SAMPLER_KEY_CLAMP2D 0x80000000u
 
-/* 2D quad sampler that needs CLAMP, not WRAP: the draw is a quad (HUD / logo / UI), the texture is
- * a single-level 2D texture (not cube), its min filter has no mip chain, and the internal resolution
- * is above 1x. Bilinear filtering at a magnified quad's border then samples the texel on the far
- * side of the texture when the address mode is WRAP: that is the 1-px line at the border. 3D and
- * mipmapped samplers are never changed. At 1x nothing changes. */
-static inline int rsx_sampler_quad2d_clamp(unsigned quad2d, unsigned dim, int cube, unsigned mips,
-                                           unsigned filter, float scale)
+/* Key bit for a 2D sprite sampler (rsx_sprite2d_draw): the DES_ANISO override is not applied to it.
+ * Outside the address-bit mask 0x000F0F0F, and distinct from RSX_SAMPLER_KEY_CLAMP2D. */
+#define RSX_SAMPLER_KEY_SPRITE2D 0x40000000u
+
+/* DES_ANISO value a sampler gets. 2D sprite samplers (logo, HUD, UI) get 0 (no override): the guest's
+ * own TEXTURE_CONTROL0 request still applies, as on any single-level sampler. */
+static inline unsigned rsx_sampler_des_aniso_for(unsigned key0, unsigned des_aniso)
 {
-    if (!quad2d || cube || dim != 2u || mips > 1u || !(scale > 1.0f)) return 0;
-    return !rsx_sampler_min_has_mip((filter >> 16) & 7u);
+    return (key0 & RSX_SAMPLER_KEY_SPRITE2D) ? 0u : des_aniso;
 }
 
-/* 2D screen-space draw, as seen by the sampler: an explicit quad (RSX_PRIM_QUADS), or a small
- * draw (at most 6 vertices: a 4-vertex strip quad or a 6-vertex tri pair) to the backbuffer
- * (rt_off 0) with no depth test (zs_key bit 0 clear). Logos and title HUD come through as those
- * shapes as well as quads. Depth-tested geometry and bigger draws never match. */
-static inline unsigned rsx_sprite2d_draw(unsigned quad2d, unsigned rt_off, unsigned vertex_count,
-                                         unsigned long long zs_key)
+/* 2D sprite sampler that needs CLAMP, not WRAP: the draw is a 2D sprite (rsx_sprite2d_draw), the
+ * texture is 2D (not cube, not 3D), and the internal resolution is above 1x. Bilinear filtering at a
+ * magnified sprite's border then samples the texel on the far side of the texture when the address
+ * mode is WRAP: that is the 1-px line at the border. Mip chains do not exempt a sprite. 3D and cube
+ * samplers are never changed, and at 1x nothing changes. */
+static inline int rsx_sampler_quad2d_clamp(unsigned spr2d, unsigned dim, int cube, float scale)
 {
-    return quad2d || (rt_off == 0u && vertex_count <= 6u && !(zs_key & 1ull));
+    return spr2d && !cube && dim == 2u && scale > 1.0f;
+}
+
+/* 2D screen-space draw, as seen by the sampler: an explicit quad (RSX_PRIM_QUADS), or a small draw
+ * (at most 6 vertices: a 4-vertex strip quad or a 6-vertex tri pair) with no depth test (zs_key bit 0
+ * clear) that writes a single colour target (multi_rt: any MRT target set, or no colour target at
+ * all). The render-target offset does not matter: the startup logo draws into an offscreen surface
+ * at 0x7A0000 as well as the backbuffer. Depth-tested geometry, MRT, and bigger draws never match. */
+static inline unsigned rsx_sprite2d_draw(unsigned quad2d, unsigned vertex_count,
+                                         unsigned long long zs_key, unsigned multi_rt)
+{
+    return quad2d || (!multi_rt && vertex_count <= 6u && !(zs_key & 1ull));
 }
 #endif

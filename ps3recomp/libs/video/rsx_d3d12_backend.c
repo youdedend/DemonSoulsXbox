@@ -3772,7 +3772,8 @@ static int des_aniso_override(void)
 static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
 {
     const u32 addr = k[0], filter = k[1], ctrl0 = k[2], border = k[3];
-    const RsxSamplerPlan pl = rsx_sampler_plan(filter, ctrl0, (unsigned)des_aniso_override());
+    const RsxSamplerPlan pl = rsx_sampler_plan(filter, ctrl0,
+                                               rsx_sampler_des_aniso_for(k[0], (unsigned)des_aniso_override()));
     memset(s, 0, sizeof *s);
     if (pl.use_aniso) {
         s->Filter = D3D12_FILTER_ANISOTROPIC;
@@ -3837,9 +3838,10 @@ static int vp_sampler(const D3D12DrawRecord* dr, int u)
     if (!dr->tex[u].set) return u == 0 ? 0 : 1;
     u32 k0 = dr->tex[u].addr & 0x000F0F0Fu;
     /* 2D screen-space draw (see rsx_sprite2d_draw): quads, plus small backbuffer draws without a depth test. */
-    const unsigned spr2d = rsx_sprite2d_draw(dr->quad2d, dr->rt_off, dr->vertex_count, dr->zs_key);
-    if (rsx_sampler_quad2d_clamp(spr2d, dr->tex[u].dim, dr->tex[u].cube, dr->tex[u].mips,
-                                 dr->tex[u].filter, d3d12_res_scale()))
+    const unsigned multi_rt = (dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u || dr->no_color;
+    const unsigned spr2d = rsx_sprite2d_draw(dr->quad2d, dr->vertex_count, dr->zs_key, multi_rt);
+    if (spr2d && dr->tex[u].dim == 2u && !dr->tex[u].cube) k0 |= RSX_SAMPLER_KEY_SPRITE2D;
+    if (rsx_sampler_quad2d_clamp(spr2d, dr->tex[u].dim, dr->tex[u].cube, d3d12_res_scale()))
         k0 |= RSX_SAMPLER_KEY_CLAMP2D;
     const u32 k[4] = { k0, dr->tex[u].filter & 0x07071FFFu,
                        dr->tex[u].ctrl0 & 0x70u, dr->tex[u].border };
