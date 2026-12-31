@@ -470,6 +470,33 @@ else:
     except OSError:
         pass
 
+print()
+print("== Built-in Arabic patcher (Round 69): pack reader, DCX / BND3 / FMG codecs, fuzzing ==")
+_arab_pack = os.path.join(XBOX, "Assets", "arabic", "arabic_pack.bin")
+_arab_test = os.path.join(XBOX, "tests", "test_arabic_patcher.cpp")
+check(os.path.isfile(_arab_pack), "xbox/Assets/arabic/arabic_pack.bin is present")
+if _cc is None:
+    print("  skip no host C++ compiler; Arabic patcher test not run")
+else:
+    _arab_exe = os.path.join(XBOX, "tests", ".arabic_patcher_test_bin")
+    _arab_build = subprocess.run([_cc, "-std=c++17", "-g", "-O1", "-fsanitize=address,undefined",
+                                  "-fno-sanitize-recover=undefined", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                                  "-I" + ROOT, _arab_test, "-o", _arab_exe],
+                                 capture_output=True, text=True)
+    if _arab_build.returncode != 0:
+        check(False, "Arabic patcher test did not compile: " + _arab_build.stderr.strip()[:400])
+    else:
+        _arab_run = subprocess.run([_arab_exe, _arab_pack], capture_output=True, text=True)
+        for _ln in _arab_run.stdout.splitlines():
+            if "PASS" in _ln or "FAIL" in _ln:
+                print("  " + _ln.strip())
+        check(_arab_run.returncode == 0,
+              "arabic_pack.bin loads with CRC32, DCX / BND3 / FMG round-trip, and every parser survives fuzzing")
+    try:
+        os.remove(_arab_exe)
+    except OSError:
+        pass
+
 _ui_shell = read(os.path.join(XBOX, "XboxShell.cpp"))
 _ui_model = read(os.path.join(XBOX, "ui", "ui_model.h"))
 check("screenRevision()" in _ui_model and "m_input.Reset(held)" in _ui_shell,
