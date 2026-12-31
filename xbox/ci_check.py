@@ -497,6 +497,31 @@ else:
         pass
 
 print()
+print("== hdd1 cache stamp (Round 75): fast-boot decision, ASan+UBSan ==")
+_stamp_test = os.path.join(XBOX, "tests", "test_hdd1_cache_stamp.cpp")
+if _cc is None:
+    print("  skip no host C++ compiler; hdd1 stamp test not run")
+else:
+    _stamp_exe = os.path.join(XBOX, "tests", ".hdd1_cache_stamp_test_bin")
+    _stamp_build = subprocess.run([_cc, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-g", "-O1",
+                                   "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                                   "-I" + ROOT, _stamp_test, "-o", _stamp_exe],
+                                  capture_output=True, text=True)
+    if _stamp_build.returncode != 0:
+        check(False, "hdd1 stamp test did not compile: " + _stamp_build.stderr.strip()[:400])
+    else:
+        _stamp_run = subprocess.run([_stamp_exe], capture_output=True, text=True)
+        for _ln in _stamp_run.stdout.splitlines():
+            if "FAIL" in _ln or "Results" in _ln:
+                print("  " + _ln.strip())
+        check(_stamp_run.returncode == 0,
+              "hdd1 cache stamp: determinism, change detection, and the synced/rebuild comparison")
+    try:
+        os.remove(_stamp_exe)
+    except OSError:
+        pass
+
+print()
 print("== Built-in Arabic patcher (Round 69): pack reader, DCX / BND3 / FMG codecs, fuzzing ==")
 _arab_pack = os.path.join(XBOX, "Assets", "arabic", "arabic_pack.bin")
 _arab_test = os.path.join(XBOX, "tests", "test_arabic_patcher.cpp")

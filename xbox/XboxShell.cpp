@@ -59,6 +59,7 @@
 
 #include "XboxShell.h"
 #include "xbox_paths.h"  /* game/storage root policy, host-tested */
+#include "hdd1_cache_stamp.h"  /* Round 75: /dev_hdd1/cache stamp (pure, host-tested) */
 
 #include "../ps3recomp/libs/audio/cellAudio.h" /* XAudio2 PLM lifecycle hooks */
 #include "../ps3recomp/libs/input/cellPad.h"  /* cellPad_silence_all_rumble (PLM) */
@@ -2689,6 +2690,121 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
 
 } // namespace
 
+namespace {
+
+/* ---- Round 75: /dev_hdd1/cache reuse (xbox/hdd1_cache_stamp.h holds the pure stamp) ----
+ * The stamp file sits beside the cache. Only AppContainer-legal calls: FindFirstFileExFromAppW, FindNextFileW,
+ * FindClose, DeleteFileFromAppW, and the CreateFile2FromAppW helpers (app_read_capped / app_write_bytes). */
+constexpr wchar_t kHdd1StampName[] = L"DES_OVERLAY_STAMP.txt";
+constexpr int kHdd1ModsMaxDepth = 8;
+constexpr size_t kHdd1ModsMaxFiles = 4096;
+
+/* Lists every regular file under root\rel into out. A missing folder is an empty tree. False when a folder cannot be
+ * listed or a limit is hit: the stamp is then untrusted, and the cache is treated as stale. */
+bool hdd1_walk_mods(std::wstring const& root, std::wstring const& rel, int depth,
+                    std::vector<xbox::hdd1::ModFileEntry>& out) {
+    if (depth > kHdd1ModsMaxDepth) return false;
+    std::wstring const dir = rel.empty() ? root : root + L"\\" + rel;
+    WIN32_FIND_DATAW fd{};
+    HANDLE const find = FindFirstFileExFromAppW((dir + L"\\*").c_str(), FindExInfoBasic, &fd,
+        FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) {
+        DWORD const err = GetLastError();
+        return depth == 0 && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND);
+    }
+    bool ok = true;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring const sub = rel.empty() ? std::wstring(fd.cFileName) : rel + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!hdd1_walk_mods(root, sub, depth + 1, out)) { ok = false; break; }
+            continue;
+        }
+        if (out.size() >= kHdd1ModsMaxFiles) { ok = false; break; }
+        xbox::hdd1::ModFileEntry e;
+        e.rel = ws2s(sub);
+        e.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        e.mtime = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        out.push_back(std::move(e));
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return ok;
+}
+
+/* Deletes every regular file directly inside cacheDir (index.dat, 00, 01, the stamp, ...). Subfolders are kept.
+ * True when no delete failed. A file that is already gone counts as deleted. */
+bool hdd1_clear_cache_files(std::wstring const& cacheDir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE const find = FindFirstFileExFromAppW((cacheDir + L"\\*").c_str(), FindExInfoBasic, &fd,
+        FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!DeleteFileFromAppW((cacheDir + L"\\" + fd.cFileName).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            ok = false;
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return ok;
+}
+
+/* Decides whether /dev_hdd1/cache may be reused, and sets DES_MODS_CACHE_SYNCED for ppu_fs.cpp:
+ *   "1"  the cache is valid for the current language overlay and mods (kept, or cleared and re-stamped);
+ *   "0"  it is not known to be valid. ppu_fs.cpp keeps refusing /dev_hdd1/cache reads (the old behaviour). */
+void hdd1_cache_sync(std::string const& hdd1Root, std::string const& gameId) {
+    _putenv_s("DES_MODS_CACHE_SYNCED", "0");   /* fail-safe until the check below has passed */
+    if (hdd1Root.empty()) {
+        bootlog("ds_boot: hdd1 cache sync skipped (no PS3_HDD1_ROOT)");
+        return;
+    }
+    std::string const cacheDir = hdd1Root + "\\cache";
+    if (!mkdirs(cacheDir)) {
+        bootlog("ds_boot: hdd1 cache sync FAILED: cannot create %s; overlay cache reads stay refused", cacheDir.c_str());
+        return;
+    }
+    std::wstring const cacheW = s2w(cacheDir);
+    std::wstring const stampPath = cacheW + L"\\" + kHdd1StampName;
+
+    /* The inputs: the language overlay's PACK_STAMP.txt, and every file under DES_MODS_DIR. */
+    bool langSet = false;
+    std::string langStamp;
+    char const* const ld = getenv("DES_LANG_DIR");
+    if (ld && *ld) {
+        langSet = true;
+        std::vector<uint8_t> b;
+        if (app_read_capped(s2w(ld) + L"\\PACK_STAMP.txt", b, 4096)) langStamp.assign(b.begin(), b.end());
+    }
+    std::vector<xbox::hdd1::ModFileEntry> mods;
+    bool modsOk = true;
+    char const* const md = getenv("DES_MODS_DIR");
+    if (md && *md) modsOk = hdd1_walk_mods(s2w(md), std::wstring(), 0, mods);
+    std::string const expected = xbox::hdd1::BuildHdd1CacheStamp(langSet, langStamp, mods, gameId);
+
+    std::vector<uint8_t> have;
+    bool const matched = modsOk && app_read_capped(stampPath, have, 65536) &&
+                         xbox::hdd1::Hdd1CacheStampMatches(expected, std::string(have.begin(), have.end()));
+    if (matched) {
+        _putenv_s("DES_MODS_CACHE_SYNCED", "1");
+        bootlog("ds_boot: hdd1 cache synced (fast boot)");
+        return;
+    }
+
+    /* First launch, or a mod, language or game change: clear the cache, then write the new stamp. The stamp is written
+     * only after the clear succeeded, so a half-cleared cache never carries a valid stamp. */
+    bool const cleared = modsOk && hdd1_clear_cache_files(cacheW);
+    bool const wrote = cleared && app_write_bytes(stampPath, std::vector<uint8_t>(expected.begin(), expected.end()));
+    if (cleared && wrote) {
+        _putenv_s("DES_MODS_CACHE_SYNCED", "1");
+        bootlog("ds_boot: hdd1 cache invalidated for overlay change (one-time rebuild)");
+    } else {
+        bootlog("ds_boot: hdd1 cache sync FAILED (mods %s, clear %s, stamp %s); overlay cache reads stay refused",
+                modsOk ? "ok" : "unreadable", cleared ? "ok" : "failed", wrote ? "ok" : "not written");
+    }
+}
+
+} // namespace
+
 int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     persist_preferences();
     /* LocalState is always available and is the final storage fallback. The
@@ -2757,6 +2873,8 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     /* An image is the disc: its VFS root is the folder that holds it. A folder EBOOT keeps the old rule. */
     std::string const vfs_root = !isoPath.empty() ? xbox::paths::ParentPath(isoPath)
                                                   : xbox::paths::VfsRootForEboot(eboot_path);
+    /* Round 75: the game identity for the hdd1 cache stamp (the same rule as the Arabic overlay stamp). */
+    std::string const sourceIdForCache = isoPath.empty() ? vfs_root : isoPath;
     bootlog("ds_boot: storage root = %s; EBOOT VFS root = %s",
             root_base.c_str(), vfs_root.c_str());
     def("PS3_HDD0_ROOT", (root_base + "\\hdd0").c_str());
@@ -2798,11 +2916,8 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     for (char const* k : { "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT" }) {
         char const* d = getenv(k);
         if (!d || !*d) continue;
-        if (!strcmp(k, "PS3_HDD1_ROOT")) {
-            /* No recursive delete through the shim: the cache is recreated lazily. */
-            std::string cache = std::string(d) + "\\cache";
-            remove((cache + "\\index.dat").c_str());
-        }
+        /* Round 75: the hdd1 cache is no longer deleted on every launch. hdd1_cache_sync (after the mods folder is
+         * known) keeps it when its stamp still matches, and clears it only when the overlay inputs changed. */
         if (!mkdirs(d)) bootlog("ds_boot: could not create %s", d);
     }
 
@@ -2853,6 +2968,12 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
         const std::string tpDir = m_localRoot + "\\textures";
         CreateDirectoryW(s2w(tpDir).c_str(), NULL);
         def("DES_TEXPACK_DIR", tpDir.c_str());
+    }
+    /* Round 75: decide whether the hdd1 cache survives this launch. It needs DES_LANG_DIR (set above) and
+     * DES_MODS_DIR (resolved just above), so it runs here, before any cellFs call. */
+    {
+        char const* hdd1 = getenv("PS3_HDD1_ROOT");
+        hdd1_cache_sync(hdd1 ? hdd1 : "", sourceIdForCache);
     }
     {
         char const* tp = getenv("DES_TEXPACK_DIR");

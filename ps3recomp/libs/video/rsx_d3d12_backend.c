@@ -29,6 +29,7 @@
 #include "rsx_retire_queue.h"   /* Round 44: fence-tracked deferred COM release */
 #include "rsx_vc_slab.h"      /* VCACHE slab decisions (Round 26) */
 #include "rsx_post.h"
+#include "des_live_visuals.h"   /* Round 75: the L3+Select Display page (cellPad.c owns the state) */
 #include "rsx_samp_table.h"   /* Round 29B: batched 16-sampler tables (slot bookkeeping) */
 #include "rsx_vtx_stride.h"    /* Round 30: compact VP vertex strides */
 #include "rsx_vc_hash.h"
@@ -7715,6 +7716,27 @@ static void ds_convert(int i, int rt)
  * post_mid exists only while FXAA and CAS both run. */
 static int s_post_on = 0;                 /* the post-process config is active for this launch */
 static RsxPostCfg s_post_cfg;             /* read in rsx_d3d12_on_game_launch from des.ini */
+/* Round 75: the live display settings (des_live_visuals.h), applied on the render thread. A version change applies the
+ * whole set to s_post_cfg, s_post_on and the HUD mode. The post resources are made lazily by post_pass, so turning a
+ * filter on from Off, or switching between the filters, needs no setup here. Turning all of them off leaves the
+ * resources allocated but unused: post_pass is not called. */
+static int s_live_hud = -1;               /* the HUD mode the present path uses; -1 = not read yet */
+static uint32_t s_live_ver_seen = 0;      /* the des_live_visuals version last applied */
+static void live_visuals_poll(void)
+{
+    if (s_live_hud < 0) s_live_hud = des_live_hud_from_env(getenv("DES_HUD"), getenv("HUD"));
+    DesLiveVisuals lv;
+    uint32_t ver = 0;
+    if (!des_live_visuals_get(&lv, &ver) || ver == s_live_ver_seen) return;
+    s_live_ver_seen = ver;
+    s_post_cfg.color     = lv.color;
+    s_post_cfg.aa        = lv.aa;
+    s_post_cfg.sharpen   = lv.sharpen;
+    s_post_cfg.gamma     = (float)lv.gamma_pct / 100.0f;
+    s_post_cfg.fractured = lv.fractured;
+    s_post_on = rsx_post_active(&s_post_cfg);
+    s_live_hud = lv.hud;
+}
 static int s_post_fail[8];                /* a variant whose shader failed to compile: never retried */
 static char s_post_ps_src[16384];         /* composed pixel shader text, reused per compile */
 
@@ -10500,15 +10522,14 @@ skip_dump_consider: ;
     composite_present(fi);
     /* Post-process suite (FXAA -> CAS -> colour -> gamma): before the HUD (text stays sharp). Only on a
      * presenting batch; an offscreen-only batch is never processed. Nothing runs when all DES_ are off. */
+    live_visuals_poll();   /* Round 75: the Display page's changes take effect from this frame */
     if (s_post_on && BK->present_this_frame) post_pass(fi);
     /* In-game performance HUD (rsx_hud.c): drawn here while the target is
      * still RENDER_TARGET, before the end-of-frame PRESENT barrier. HUD=0
-     * disables it; default is on (user ask: "show performance on screen"). */
-    { static int hud = -1;
-      if (hud < 0) { const char* e = getenv("DES_HUD");   /* des.ini: 0 off, 1 FPS only, 2 full */
-                     if (e && *e) hud = atoi(e) != 0;
-                     else { e = getenv("HUD"); hud = e ? atoi(e) : 1; } }
-      if ((hud || g_rsx_menu.open) && s_d3d.rtv_heap && s_d3d.cmd_list) {
+     * disables it; default is on (user ask: "show performance on screen").
+     * Round 75: the mode is live (Display page); s_live_hud starts from des.ini, DES_HUD / HUD. */
+    {
+      if ((s_live_hud || g_rsx_menu.open) && s_d3d.rtv_heap && s_d3d.cmd_list) {
           dl_reset();
           D3D12_CPU_DESCRIPTOR_HANDLE hrtv = {0};
           s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &hrtv);
@@ -14311,6 +14332,10 @@ void rsx_d3d12_on_game_launch(void)
       rsx_post_cfg_from_env_ex(&s_post_cfg, getenv("DES_AA"), getenv("DES_SHARPEN"), getenv("DES_GAMMA"),
                                getenv("DES_COLOR"), getenv("DES_FRACTURED"));
       s_post_on = rsx_post_active(&s_post_cfg);
+      /* Round 75: the Display page starts from these values. The stored gamma is in percent (50..200). */
+      des_live_visuals_init(s_post_cfg.color, s_post_cfg.aa, s_post_cfg.sharpen,
+                            (int)(s_post_cfg.gamma * 100.0f + 0.5f), s_post_cfg.fractured,
+                            des_live_hud_from_env(getenv("DES_HUD"), getenv("HUD")));
       if (!s_aa_logged) {
           s_aa_logged = 1;
           printf("[D3D12] anti-aliasing: %s\n", rsx_post_aa_name(s_post_cfg.aa));

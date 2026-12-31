@@ -605,6 +605,51 @@ int main(int argc, char** argv) {
     CHECK(rc == 0, "cleared DES_LANG_DIR: the cache copy is served again");
     do_close(fd);
 
+    /* ---- F: DES_MODS_CACHE_SYNCED (Round 75): XboxShell sets "1" only when /dev_hdd1/cache matches the overlays ---- */
+    printf("-- DES_MODS_CACHE_SYNCED gate (overlay set, /dev_hdd1/cache copy)\n");
+    set_env("DES_MODS_DIR", "");
+    set_env("DES_LANG_DIR", langDir.c_str());
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_CACHE_SYNCED", "1");
+    rc = do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 64, &n) == 0 && n == sizeof kCacheCopy - 1,
+          "DES_MODS_CACHE_SYNCED=1 with an overlay: the synced cache copy is served");
+    do_close(fd);
+    CHECK((int64_t)do_stat("/dev_hdd1/cache/copy.bin", P_SB) == 0,
+          "DES_MODS_CACHE_SYNCED=1: cellFsStat also serves the synced copy");
+
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_CACHE_SYNCED", "0");
+    CHECK((int64_t)do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, nullptr) == (int64_t)CELL_FS_ENOENT,
+          "DES_MODS_CACHE_SYNCED=0: the cache copy is still refused (ENOENT)");
+
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_CACHE_SYNCED", nullptr);
+    CHECK((int64_t)do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, nullptr) == (int64_t)CELL_FS_ENOENT,
+          "DES_MODS_CACHE_SYNCED unset: the cache copy is still refused (ENOENT)");
+
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_CACHE_SYNCED", "yes");
+    CHECK((int64_t)do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, nullptr) == (int64_t)CELL_FS_ENOENT,
+          "DES_MODS_CACHE_SYNCED=yes (not exactly \"1\"): still refused");
+
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_CACHE_SYNCED", "10");
+    CHECK((int64_t)do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, nullptr) == (int64_t)CELL_FS_ENOENT,
+          "DES_MODS_CACHE_SYNCED=10 (starts with 1, not exactly \"1\"): still refused");
+
+    /* the gate is read once per probe: a later change without a reset has no effect */
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_CACHE_SYNCED", "1");
+    rc = do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, &fd);
+    do_close(fd);
+    set_env("DES_MODS_CACHE_SYNCED", "0");
+    rc = do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0, "the synced gate is latched by the probe: a later \"0\" without a reset does not re-block");
+    do_close(fd);
+    set_env("DES_MODS_CACHE_SYNCED", nullptr);
+    set_env("DES_LANG_DIR", "");
+
     /* leave the process clean for other tests */
     ppu_fs_iso_reset_for_test();
     set_env("PS3_ISO_PATH", nullptr);
