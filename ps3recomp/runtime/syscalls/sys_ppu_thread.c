@@ -365,22 +365,27 @@ void ps3_hot_thread(int slot)
 /* ---------------------------------------------------------------------------
  * Critical-thread priority (Xbox / PS3RECOMP_UWP only)
  *
- * On the 3-core Xbox Series S the game's ChrInsManThread and Havok PPU threads
- * compete with the rest of the process for the same cores. Raising them one
- * step (THREAD_PRIORITY_ABOVE_NORMAL) gives the frame's critical path a
- * chance to finish inside 16.7 ms. DES_PPU_CRITICAL_PRIO=0 turns it off; the
+ * On the 3-core Xbox Series S the game's main, ChrInsManThread and
+ * ChrProxyThreadMan threads compete with the rest of the process for the same
+ * cores. Raising them one step (THREAD_PRIORITY_ABOVE_NORMAL) gives the frame's
+ * critical path a chance to finish inside 16.7 ms. Havok PPU is NOT boosted: it
+ * busy-spins usleep(1) while it waits on the NORMAL-priority Havok SPU workers,
+ * and boosting it starved them (priority inversion, [poll-wait-to] timeouts).
+ * DES_PPU_CRITICAL_PRIO=0 turns it off; the
  * default is on. Desktop builds never reach this code, so their priorities do
  * not change. cellAudio (TIME_CRITICAL) and dispq img1 (ABOVE_NORMAL) are not
  * touched here.
  * -----------------------------------------------------------------------*/
 #if defined(PS3RECOMP_UWP)
 /* Pure policy, so the host tests can check it without a thread: 1 when `name`
- * is one of the critical threads and `env` (DES_PPU_CRITICAL_PRIO) is not "0". */
+ * is one of the critical threads and `env` (DES_PPU_CRITICAL_PRIO) is not "0".
+ * Matches substrings, since the guest names carry a suffix ("ChrInsManThread::Thread"). */
 int ppu_critical_prio_wanted(const char* name, const char* env)
 {
     if (!name) return 0;
     if (env && env[0] == '0' && env[1] == '\0') return 0;
-    return strcmp(name, "main") == 0 || strstr(name, "ChrInsManThread") != NULL || strcmp(name, "Havok PPU Thread") == 0;
+    return strcmp(name, "main") == 0 || strstr(name, "ChrInsManThread") != NULL ||
+           strstr(name, "ChrProxyThreadMan") != NULL;
 }
 
 static void ppu_critical_prio_apply(const char* name)
