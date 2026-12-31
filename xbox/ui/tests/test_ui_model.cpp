@@ -312,7 +312,7 @@ static void TestParamSfoAndSystemRows() {
 static void TestUnifiedSettingsAndBrowser() {
     std::printf("unified zero-bloat settings and inline USB browser:\n");
     const auto& f = DesFields();
-    CHECK(f.size() == 21, "des.ini table exposes 21 live engine settings (16 + four Gameplay & QoL rows + DES_FRACTURED)");
+    CHECK(f.size() == 22, "des.ini table exposes 22 live engine settings (16 + four Gameplay & QoL rows + DES_FRACTURED + PS3_LANG)");
     bool hasGamma = false, hasRenderThread = false, hasOcclusion = false, hasAa = false, hasTexpack = false, hasModmenu = false;
     for (auto const& x : f) {
         if (x.key == "DES_GAMMA") hasGamma = true;
@@ -338,8 +338,8 @@ static void TestUnifiedSettingsAndBrowser() {
     m.Apply(Action::TabNext); /* Play -> Settings */
     CHECK(m.tab() == Tab::Settings && m.settingsColumn() == 1, "Settings opens directly in the active category's options list");
     const auto rows = m.SettingsRows();
-    CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 31,
-          "Settings exposes all 31 unified rows (11 Graphics + 10 Enhancements & Mods + 6 Controls + 4 Storage)");
+    CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 33,
+          "Settings exposes all 33 unified rows (11 Graphics + 11 Enhancements & Mods + 6 Controls + 5 Storage)");
 
     /* Row 0 is DES_RES: invalid falls back to Auto (720p Native); Row 5 is DES_AA=FXAA; Right changes immediately and returns SaveDesIni */
     CHECK(rows[0].value == "Auto (720p Native)", "invalid des.ini value falls back to clean default label");
@@ -357,7 +357,7 @@ static void TestUnifiedSettingsAndBrowser() {
     CHECK(m.settingsCategory() == SettingCategory::TexturesMod && m.settingsFocus() == 11,
           "Category 2 focuses Enhancements & Mods");
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 21,
+    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 22,
           "Category 3 focuses Controller & Audio (Stick Deadzone)");
     m.Apply(Action::Right);
     CHECK(m.settingsColumn() == 1, "Right enters Controller & Audio rows");
@@ -374,7 +374,7 @@ static void TestUnifiedSettingsAndBrowser() {
     /* Category 4: Storage & Startup -> Browse USB Folder modal */
     m.Apply(Action::Back);
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 27,
+    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 28,
           "Category 4 focuses Storage & Startup (Game Folder)");
     m.Apply(Action::Select); /* enters column 1 */
     const uint32_t beforeBrowser = m.screenRevision();
@@ -425,15 +425,15 @@ static void TestGraphicsRowsScrollAndRoundTrip() {
     CHECK(DesIniValues("DES_FRACTURED=1\n")["DES_FRACTURED"] == "1", "DES_FRACTURED round-trips through des.ini");
 
     /* Layout: Graphics = DesFields 0..10, TexturesMod = 11..20, Controls = 21..26, Storage = 27..30. */
-    CHECK(UiModel::kGraphicsRowCount == 11 && UiModel::kTexturesModRowCount == 10 && UiModel::kControlsRowCount == 6 &&
-          UiModel::kBootStorageRowCount == 4, "category row counts are 11 / 10 / 6 / 4");
+    CHECK(UiModel::kGraphicsRowCount == 11 && UiModel::kTexturesModRowCount == 11 && UiModel::kControlsRowCount == 6 &&
+          UiModel::kBootStorageRowCount == 5, "category row counts are 11 / 11 / 6 / 5");
     CHECK(UiModel::CategoryOfRow(10) == SettingCategory::Graphics && UiModel::CategoryOfRow(11) == SettingCategory::TexturesMod &&
-          UiModel::CategoryOfRow(20) == SettingCategory::TexturesMod && UiModel::CategoryOfRow(21) == SettingCategory::Controls &&
-          UiModel::CategoryOfRow(26) == SettingCategory::Controls && UiModel::CategoryOfRow(27) == SettingCategory::BootStorage &&
-          UiModel::CategoryOfRow(30) == SettingCategory::BootStorage, "category boundaries land on the shifted rows");
+          UiModel::CategoryOfRow(21) == SettingCategory::TexturesMod && UiModel::CategoryOfRow(22) == SettingCategory::Controls &&
+          UiModel::CategoryOfRow(27) == SettingCategory::Controls && UiModel::CategoryOfRow(28) == SettingCategory::BootStorage &&
+          UiModel::CategoryOfRow(32) == SettingCategory::BootStorage, "category boundaries land on the shifted rows");
     CHECK(UiModel::RowRangeOfCategory(SettingCategory::Graphics) == std::make_pair(0, 11) &&
-          UiModel::RowRangeOfCategory(SettingCategory::BootStorage) == std::make_pair(27, 31),
-          "category row ranges are contiguous and cover all 31 rows");
+          UiModel::RowRangeOfCategory(SettingCategory::BootStorage) == std::make_pair(28, 33),
+          "category row ranges are contiguous and cover all 33 rows");
 
     /* Scroll window: 8 rows fit kSetListSlab (784 px tall, rows at y=236 with pitch 82, height 68). */
     CHECK(UiModel::kSettingsVisibleRows == 8, "8 visible rows fit the options slab");
@@ -537,7 +537,7 @@ static void TestEngineQolSettings() {
     UiModel m;
     m.SetDesFile(DesIniValues(""));
     const auto rows = m.SettingsRows();
-    CHECK(rows.size() == 31 && rows[16].value == "OFF (PS3 4-Way)" && rows[17].value == "OFF (Original)" &&
+    CHECK(rows.size() == 33 && rows[16].value == "OFF (PS3 4-Way)" && rows[17].value == "OFF (Original)" &&
           rows[18].value == "OFF (Original)" && rows[19].value == "Auto (Xbox)",
           "absent keys show their defaults in the settings rows");
 
@@ -569,7 +569,10 @@ static void TestEngineQolSettings() {
     CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_FRACTURED") == "1",
           "Right on DES_FRACTURED turns it ON");
     m.MarkDesSaved();
-    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 20,
+    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 21,
+          "Down reaches PS3_LANG, the new last TexturesMod row");
+    m.MarkDesSaved();
+    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 21,
           "Down stops at the last TexturesMod row and does not leak into Controls");
 
     /* Loaded values show as their labels. */
@@ -697,6 +700,58 @@ static void TestGuide() {
     CHECK(true, "every guide line fits a 78-column panel");
 }
 
+/* Round 68: Arabic launcher UI, PS3_LANG, ui_lang persistence, and the Launcher Language toggle. */
+static void TestRound68Localization() {
+    std::printf("round 68 localization:\n");
+    const auto& f = DesFields();
+    CHECK(f.size() == 22 && std::string(f[21].key) == "PS3_LANG" && std::string(f[21].defaultValue) == "auto",
+          "PS3_LANG is row 21 with default auto");
+    CHECK(f[21].options.size() == 7 && f[21].options[0].value == "auto" && f[21].options[1].value == "en" &&
+          f[21].options[2].value == "es" && f[21].options[6].value == "ja",
+          "PS3_LANG options are auto/en/es/fr/de/it/ja");
+    CHECK(DesIniValues("PS3_LANG=fr\n")["PS3_LANG"] == "fr", "PS3_LANG loads a saved language from des.ini");
+
+    PortSettings def;
+    CHECK(!def.arabicUi, "arabicUi defaults to false (English)");
+    CHECK(SerializeSettings(def).find("ui_lang=en") != std::string::npos, "default serializes ui_lang=en");
+    PortSettings ar;
+    ar.arabicUi = true;
+    CHECK(ParseSettings(SerializeSettings(ar)).arabicUi, "ui_lang=ar round-trips through settings.ini");
+    CHECK(!ParseSettings("preset=1\n").arabicUi, "a missing ui_lang key means English");
+    CHECK(!ParseSettings(SerializeSettings(def)).arabicUi, "ui_lang=en round-trips to English");
+
+    CHECK(UiModel::kRowLauncherLang == 32 && UiModel::kTotalSettingsRows == 33,
+          "Launcher Language is the last row (32 of 33)");
+    CHECK(Tr("Play", false) == "Play" && Tr("Play", true) != "Play" && HasArabicUtf8(Tr("Play", true)),
+          "Tr returns English unchanged and valid Arabic when enabled");
+    CHECK(!HasArabicUtf8("E:\\Games\\EBOOT.elf") && !HasArabicUtf8("Auto (720p Native)"),
+          "paths and ASCII values are not classed as Arabic");
+
+    UiModel m;
+    m.SetDesFile(DesIniValues(""));
+    const std::string enHint = HintBar();
+    const std::string enHead = m.StatusHeadline();
+    CHECK(!m.arabicUi() && !m.settings().arabicUi, "a fresh model is English");
+    m.Apply(Action::TabNext);
+    m.Apply(Action::Back);
+    for (int i = 0; i < 3; ++i) m.Apply(Action::Down);   /* rail: Graphics -> ... -> Storage & Startup */
+    m.Apply(Action::Right);
+    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 28, "Storage category is focused");
+    for (int i = 28; i < UiModel::kRowLauncherLang; ++i) m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == UiModel::kRowLauncherLang, "Down reaches the Launcher Language row");
+    const auto rev = m.focusRevision();
+    CHECK(m.Apply(Action::Select) == UiModel::Effect::SettingsChanged && m.arabicUi() && m.focusRevision() != rev,
+          "Select toggles Launcher Language to Arabic and returns SettingsChanged");
+    CHECK(HasArabicUtf8(m.StatusHeadline()) && HasArabicUtf8(m.PrimaryLabel()) && HasArabicUtf8(m.SettingsRows()[0].label),
+          "status, primary label, and settings rows switch to Arabic");
+    CHECK(HasArabicUtf8(HintBar(true)) && HasArabicUtf8(TabTitle(Tab::Settings, true)),
+          "tab title and hint bar localize");
+    CHECK(m.Apply(Action::Left) == UiModel::Effect::SettingsChanged && !m.arabicUi(),
+          "Left toggles back to English");
+    CHECK(m.StatusHeadline() == enHead && std::string(HintBar()) == enHint && m.SettingsRows()[0].label == DesFields()[0].label,
+          "toggling back restores exact English strings");
+}
+
 int main() {
     TestTabs();
     TestPlayDeckAndSelect();
@@ -711,6 +766,7 @@ int main() {
     TestEngineQolSettings();
     TestTexturesScrollAndDiagnosticActions();
     TestGuide();
+    TestRound68Localization();
 
     /* Dry-run & launch error coverage */
     {

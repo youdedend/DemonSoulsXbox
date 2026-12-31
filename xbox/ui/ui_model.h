@@ -24,6 +24,7 @@
 
 #include "ui_guide.h"
 #include "des_ini.h"
+#include "ui_l10n.h"
 
 namespace xbox::ui {
 
@@ -47,6 +48,8 @@ inline const char* AppTitle() { return "DEMON'S SOULS \xE2\x80\x94 XBOX EDITION"
 inline const char* HintBar() {
     return "LB/RB Tabs     A Select     X Rescan     Y Browse USB     B Back";
 }
+inline std::string TabTitle(Tab t, bool ar) { return Tr(TabTitle(t), ar); }
+inline std::string HintBar(bool ar) { return Tr(HintBar(), ar); }
 
 /* ------------------------------------------------------------ input */
 
@@ -266,6 +269,7 @@ struct PortSettings {
     bool invertX = false;
     bool verboseLogging = false;
     bool directBoot = false;   /* skip launcher on startup; L3+R3 in-game turns it off */
+    bool arabicUi = false;     /* Round 68: Launcher Language. false = English (default), true = Arabic (\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9) */
     std::string customGameFolder;
     std::string saveDataPath = "LocalState\\hdd0\\home\\00000001\\savedata";
 };
@@ -288,6 +292,10 @@ inline const char* SettingCategoryTitle(SettingCategory c) {
     return "?";
 }
 
+inline std::string SettingCategoryTitle(SettingCategory c, bool ar) {
+    return Tr(SettingCategoryTitle(c), ar);
+}
+
 struct SettingRow {
     std::string     label;
     std::string     value;
@@ -305,7 +313,8 @@ inline std::string SerializeSettings(PortSettings const& s) {
         "\ninvert_y=" + std::to_string(s.invertY ? 1 : 0) +
         "\ninvert_x=" + std::to_string(s.invertX ? 1 : 0) +
         "\nverbose=" + std::to_string(s.verboseLogging ? 1 : 0) +
-        "\ndirect_boot=" + std::to_string(s.directBoot ? 1 : 0) + "\n";
+        "\ndirect_boot=" + std::to_string(s.directBoot ? 1 : 0) +
+        std::string("\nui_lang=") + (s.arabicUi ? "ar" : "en") + "\n";
 }
 
 inline PortSettings ParseSettings(std::string const& text, PortSettings s = PortSettings()) {
@@ -327,6 +336,7 @@ inline PortSettings ParseSettings(std::string const& text, PortSettings s = Port
             else if (key == "invert_x") s.invertX = n != 0;
             else if (key == "verbose") s.verboseLogging = n != 0;
             else if (key == "direct_boot") s.directBoot = n != 0;
+            else if (key == "ui_lang") s.arabicUi = val == "ar";
             /* Legacy `preset=` lines in older settings.ini files are harmlessly ignored. */
         }
         at = end + 1;
@@ -559,11 +569,11 @@ public:
     /* Unified Settings rows, by category. Graphics = DesFields 0..10 (11 rows), TexturesMod = 11..19,
      * then Controls (6) and Storage & Startup (4). Every index below derives from these counts. */
     static constexpr int kGraphicsRowCount = 11;
-    static constexpr int kTexturesModRowCount = 10;
-    static constexpr int kEngineRowCount = kGraphicsRowCount + kTexturesModRowCount;   /* 21 des.ini rows */
+    static constexpr int kTexturesModRowCount = 11;
+    static constexpr int kEngineRowCount = kGraphicsRowCount + kTexturesModRowCount;   /* 22 des.ini rows */
     static constexpr int kControlsRowCount = 6;
-    static constexpr int kBootStorageRowCount = 4;
-    static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;   /* 31 */
+    static constexpr int kBootStorageRowCount = 5;
+    static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;   /* 33 */
     /* System > Diagnostic Controls rows: 0 verbose, 1 force safe, 2 export logs, 3 hardware dry run,
      * 4 clear shader cache, 5 back up save data, 6 restore save backup (two presses). */
     static constexpr int kDebugActionCount = 7;
@@ -579,10 +589,12 @@ public:
     static constexpr int kRowResetFolder = kRowDeadzone + 7;
     static constexpr int kRowDirectBoot = kRowDeadzone + 8;
     static constexpr int kRowSafeMode = kRowDeadzone + 9;
+    static constexpr int kRowLauncherLang = kRowDeadzone + 10;   /* Round 68: appended after the four storage rows */
     /* The options slab (kSetListSlab, 784 px) fits 8 rows at the 82 px pitch; longer lists scroll. */
     static constexpr int kSettingsVisibleRows = 8;
 
     Tab tab() const { return tab_; }
+    bool arabicUi() const { return settings_.arabicUi; }
     int focus() const {
         if (browserMode_) return browserFocus_;
         if (tab_ == Tab::Play) return playFocus_;
@@ -665,7 +677,7 @@ public:
     void SetSaveBackupStatus(std::string text) { saveBackupStatus_ = std::move(text); focusRev_++; }
     void SetRestoreSaveStatus(std::string text) { restoreSaveStatus_ = std::move(text); focusRev_++; }
     bool restoreArmed() const { return restoreArmed_; }
-    std::string const& RestoreSaveStatus() const { return restoreSaveStatus_; }
+    std::string RestoreSaveStatus() const { return Tr(restoreSaveStatus_, arabicUi()); }
     std::string const& ShaderCacheStatus() const { return shaderCacheStatus_; }
     std::string const& SaveBackupStatus() const { return saveBackupStatus_; }
     void SetBrowserState(std::string path, std::vector<BrowserEntry> entries, FolderStatus status) {
@@ -701,39 +713,42 @@ public:
     }
 
     std::string StatusHeadline() const {
+        const bool ar = arabicUi();
         switch (scan_.status) {
-        case GameStatus::Ready:     return "READY TO PLAY";
-        case GameStatus::Encrypted: return "DECRYPTION REQUIRED";
-        case GameStatus::NotFound:  return "GAME FOLDER REQUIRED";
+        case GameStatus::Ready:     return Tr("READY TO PLAY", ar);
+        case GameStatus::Encrypted: return Tr("DECRYPTION REQUIRED", ar);
+        case GameStatus::NotFound:  return Tr("GAME FOLDER REQUIRED", ar);
         }
         return "";
     }
     std::string PrimaryLabel() const {
+        const bool ar = arabicUi();
         if (scan_.status == GameStatus::Ready)
-            return dryRunMode_ ? "Run Hardware Dry-Run" : "Launch Demon's Souls";
+            return Tr(dryRunMode_ ? "Run Hardware Dry-Run" : "Launch Demon's Souls", ar);
         if (scan_.status == GameStatus::Encrypted)
-            return "View Decryption Guide";
-        return "Browse USB & Select Game Folder";
+            return Tr("View Decryption Guide", ar);
+        return Tr("Browse USB & Select Game Folder", ar);
     }
     std::vector<Row> HomeDetail() const {
-        if (dryRunResult_) return { { dryRunPassed_ ? Tone::Good : Tone::Bad, launchError_ },
-            { Tone::Body, "Loader / I-O / device readiness only. No guest code executed. Restart to test again." } };
-        if (!launchError_.empty()) return { { Tone::Bad, "Launch blocked" }, { Tone::Warn, launchError_ } };
+        const bool ar = arabicUi();
+        if (dryRunResult_) return { { dryRunPassed_ ? Tone::Good : Tone::Bad, Tr(launchError_, ar) },
+            { Tone::Body, Tr("Loader / I-O / device readiness only. No guest code executed. Restart to test again.", ar) } };
+        if (!launchError_.empty()) return { { Tone::Bad, Tr("Launch blocked", ar) }, { Tone::Warn, Tr(launchError_, ar) } };
         std::vector<Row> rows;
         if (scan_.status == GameStatus::Ready) {
-            rows.push_back({ Tone::Good, "Verified PS3 PPC64 ELF  \xE2\x80\xA2  7F 45 4C 46" });
-            rows.push_back({ Tone::Body, "Path      " + scan_.readyPath });
-            if (!scan_.isoPath.empty()) rows.push_back({ Tone::Body, "Image     [ISO] " + scan_.isoNote });
-            rows.push_back({ Tone::Body, "Edition   " + (scan_.titleId.empty() ? std::string("BLUS30443 / Custom ELF") : scan_.titleId) });
+            rows.push_back({ Tone::Good, Tr("Verified PS3 PPC64 ELF  \xE2\x80\xA2  7F 45 4C 46", ar) });
+            rows.push_back({ Tone::Body, Tr("Path      ", ar) + scan_.readyPath });
+            if (!scan_.isoPath.empty()) rows.push_back({ Tone::Body, Tr("Image     [ISO] ", ar) + scan_.isoNote });
+            rows.push_back({ Tone::Body, Tr("Edition   ", ar) + (scan_.titleId.empty() ? std::string("BLUS30443 / Custom ELF") : scan_.titleId) });
         } else if (scan_.status == GameStatus::Encrypted) {
-            rows.push_back({ Tone::Accent, "Path      " + scan_.encryptedPath });
-            if (!scan_.isoPath.empty()) rows.push_back({ Tone::Warn, "Image     [ISO] " + scan_.isoNote });
-            rows.push_back({ Tone::Warn, "Encrypted PlayStation 3 SELF (53 43 45 00) detected." });
-            rows.push_back({ Tone::Body, "Decrypt EBOOT.BIN to EBOOT.elf and place it in the same folder." });
+            rows.push_back({ Tone::Accent, Tr("Path      ", ar) + scan_.encryptedPath });
+            if (!scan_.isoPath.empty()) rows.push_back({ Tone::Warn, Tr("Image     [ISO] ", ar) + scan_.isoNote });
+            rows.push_back({ Tone::Warn, Tr("Encrypted PlayStation 3 SELF (53 43 45 00) detected.", ar) });
+            rows.push_back({ Tone::Body, Tr("Decrypt EBOOT.BIN to EBOOT.elf and place it in the same folder.", ar) });
         } else {
-            rows.push_back({ Tone::Bad, "No decrypted EBOOT.elf or EBOOT.BIN detected yet." });
-            rows.push_back({ Tone::Body, "Choose any game folder on USB (E:\\), Dev Storage (D:\\), or LocalState." });
-            rows.push_back({ Tone::Muted, "Accepts game root, PS3_GAME, or USRDIR directly." });
+            rows.push_back({ Tone::Bad, Tr("No decrypted EBOOT.elf or EBOOT.BIN detected yet.", ar) });
+            rows.push_back({ Tone::Body, Tr("Choose any game folder on USB (E:\\), Dev Storage (D:\\), or LocalState.", ar) });
+            rows.push_back({ Tone::Muted, Tr("Accepts game root, PS3_GAME, or USRDIR directly.", ar) });
         }
         return rows;
     }
@@ -832,6 +847,17 @@ public:
         rows.push_back({ "Safe Mode on Next Launch", settings_.forceSafeMode ? "Armed (720p Fallback)" : "OFF",
             "Forces a one-shot 720p native safe launch on the next boot to recover from bad settings.",
             SettingCategory::BootStorage, false });
+        rows.push_back({ "Launcher Language", settings_.arabicUi ? "\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9" : "English",
+            "Launcher screen language. English is the default, and \xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9 shows the launcher in Arabic, right to left. Paths and boot logs stay left to right.",
+            SettingCategory::BootStorage, false });
+        if (settings_.arabicUi) {
+            /* Round 68: the whole Settings page follows the Launcher Language. English stays byte-identical. */
+            for (auto& r : rows) {
+                r.label = Tr(r.label, true);
+                r.value = Tr(r.value, true);
+                r.note = Tr(r.note, true);
+            }
+        }
         return rows;
     }
 
@@ -1088,6 +1114,7 @@ private:
         case kRowResetFolder: return fromSelect ? Effect::ClearSavedPath : Effect::None;
         case kRowDirectBoot:  settings_.directBoot = !settings_.directBoot; break;
         case kRowSafeMode:    settings_.forceSafeMode = !settings_.forceSafeMode; break;
+        case kRowLauncherLang: settings_.arabicUi = !settings_.arabicUi; break;
         default: changed = false; break;
         }
         if (changed) focusRev_++;

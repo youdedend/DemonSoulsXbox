@@ -107,10 +107,14 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"LD_TEX_PAD", "Controller Button Icons", "auto",
             "Picks the button icon set. Auto follows the connected controller; Xbox or PlayStation force one set. Needs the matching icon files. Applies at next launch.", true,
             {{"auto", "Auto (Xbox)"}, {"xbox", "Xbox (A/B/X/Y)"}, {"ps3", "PlayStation (PS3)"}}});
-        /* Round 67: mirrored-camera mode. Appended last so rows 0..20 keep their indices. */
         f.push_back({"DES_FRACTURED", "Fractured Mode (Mirror)", "0",
             "Mirrors the picture left to right and flips the stick directions to match: the left stick X is inverted and the right stick X is toggled. Applies at next launch.", true,
             {{"0", "OFF (Original)"}, {"1", "ON (Mirrored)"}}});
+        /* Round 68: game language. Appended after DES_FRACTURED's neighbours so rows 0..20 keep their indices. */
+        f.push_back({"PS3_LANG", "Game Language (EU Disc / System)", "auto",
+            "Language the game asks for at boot. EU discs include Spanish, French, German and Italian text, selected natively here. Auto keeps the disc default. A built-in US Arabic pack will hook into this selector in the next round. Applies at next launch.", true,
+            {{"auto", "Auto (System)"}, {"en", "English"}, {"es", "Spanish"}, {"fr", "French"}, {"de", "German"}, {"it", "Italian"}, {"ja", "Japanese"}}});
+        /* Round 67: mirrored-camera mode. Appended last so rows 0..20 keep their indices. */
         return f;
     }();
     return fields;

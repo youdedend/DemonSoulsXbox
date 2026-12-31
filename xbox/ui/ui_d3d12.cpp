@@ -47,6 +47,8 @@
 #include <utility>
 #include <vector>
 
+#include "ui_l10n.h"
+
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -399,6 +401,8 @@ struct D3D12Overlay::Impl {
     bool fontFileLoaderRegistered = false;
     Com<IDWriteFontCollection> displayFonts;
     Com<IDWriteFontCollection> bodyFonts;
+    Com<IDWriteFontCollection> arabicFonts;   /* Round 68: optional Noto Sans Arabic, memory stream like Cinzel */
+    bool arabicUi = false;                    /* Round 68: per-frame copy of UiModel::arabicUi() */
     std::wstring assetDirectory;
     Com<IWICImagingFactory> wic;
     std::map<std::string, Com<ID2D1Bitmap1>> icons;
@@ -540,6 +544,26 @@ HRESULT LoadWicBitmapFromApp(D3D12Overlay::Impl& I, std::wstring const& path, Co
     return hr;
 }
 
+/* Round 68: rebuild the local-only fallback so Arabic codepoints map to the packaged Noto Sans Arabic.
+ * The base is empty (no system fallback), so the result stays strictly local. Returns false, leaving the
+ * current fallback unchanged, if anything fails. */
+bool RebuildArabicFallback(D3D12Overlay::Impl& I) {
+    if (!I.arabicFonts || !I.dwrite) return false;
+    Com<IDWriteFactory2> factory2;
+    if (FAILED(I.dwrite.As(factory2))) return false;
+    Com<IDWriteFontFallbackBuilder> builder;
+    if (FAILED(factory2->CreateFontFallbackBuilder(builder.put()))) return false;
+    static const DWRITE_UNICODE_RANGE kArabicRanges[] = {
+        { 0x0600, 0x06FF }, { 0x0750, 0x077F }, { 0x08A0, 0x08FF }, { 0xFB50, 0xFDFF }, { 0xFE70, 0xFEFF } };
+    const WCHAR* families[] = { L"Noto Sans Arabic" };
+    if (FAILED(builder->AddMapping(kArabicRanges, 5, families, 1, I.arabicFonts.get(), nullptr, nullptr, 1.0f)))
+        return false;
+    Com<IDWriteFontFallback> fallback;
+    if (FAILED(builder->CreateFontFallback(fallback.put()))) return false;
+    I.localOnlyFallback = fallback;
+    return true;
+}
+
 void LoadPackageAssets(D3D12Overlay::Impl& I) {
     if (I.assetsLoaded) return;
     I.assetsLoaded = true;
@@ -578,6 +602,22 @@ void LoadPackageAssets(D3D12Overlay::Impl& I) {
             if (FAILED(fontHr)) {
                 I.displayFonts.Reset();
                 I.bodyFonts.Reset();
+            }
+            /* Round 68: optional Arabic face. Missing or failed -> English-only fallback, overlay still inits. */
+            if (I.fontLoaderRegistered) {
+                const std::wstring arabicPath = AssetPath(I.assetDirectory, L"fonts\\NotoSansArabic.ttf");
+                Com<IDWriteFontCollection> arabic;
+                const HRESULT arHr = I.dwrite->CreateCustomFontCollection(I.fontLoader.get(), arabicPath.c_str(),
+                        (UINT32)((arabicPath.size() + 1) * sizeof(wchar_t)), arabic.put());
+                if (SUCCEEDED(arHr) && arabic) {
+                    I.arabicFonts = arabic;
+                    if (!RebuildArabicFallback(I)) I.arabicFonts.Reset();
+                }
+                if (I.log) {
+                    char message[128];
+                    std::snprintf(message, sizeof message, "[overlay] Noto Sans Arabic (memory stream): 0x%08lX", (unsigned long)arHr);
+                    I.log(message);
+                }
             }
         }
     }
@@ -718,13 +758,17 @@ void DrawIcon(D3D12Overlay::Impl& I, const char* name, float x, float y, float w
 void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, float w, float h,
           float size, DWRITE_FONT_WEIGHT weight, Rgba8 color, bool mono = false, bool centre = false,
           bool display = false, bool rightAlign = false) {
-    const std::wstring ws = ToWide(utf8);
+    /* Round 68: mono text (boot logs, paths) is never translated and never flips to RTL. */
+    const std::string shown = (!mono && I.arabicUi) ? xbox::ui::Tr(utf8, true) : utf8;
+    const std::wstring ws = ToWide(shown);
     IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre, display, rightAlign);
     if (!f || ws.empty()) return;
     I.brush->SetColor(Col(color));
     if (!(w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h))) return;
     Com<IDWriteTextLayout> layout;
     HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
+    if (SUCCEEDED(hr) && !mono && xbox::ui::HasArabicUtf8(shown))
+        layout->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
     DWRITE_TEXT_METRICS metrics{};
     if (SUCCEEDED(hr)) hr = layout->GetMetrics(&metrics);
     if (FAILED(hr)) {
@@ -741,12 +785,14 @@ void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, floa
 
 void TextWrap(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, float w, float h,
               float size, DWRITE_FONT_WEIGHT weight, Rgba8 color) {
-    const std::wstring ws = ToWide(utf8);
+    const std::string shown = I.arabicUi ? xbox::ui::Tr(utf8, true) : utf8;
+    const std::wstring ws = ToWide(shown);
     IDWriteTextFormat* f = I.Fmt(size, weight, false, false, false, false);
     if (!f || ws.empty() || !(w > 0 && h > 0)) return;
     Com<IDWriteTextLayout> layout;
     HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
     if (FAILED(hr)) return;
+    if (xbox::ui::HasArabicUtf8(shown)) layout->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
     layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     DWRITE_TEXT_METRICS metrics{};
     if (FAILED(layout->GetMetrics(&metrics))) return;
@@ -1632,6 +1678,7 @@ bool D3D12Overlay::Shutdown() {
     I.d2dDevice.Reset();
     I.d2dFactory.Reset();
     I.localOnlyFallback.Reset();
+    I.arabicFonts.Reset();
     I.dwrite.Reset();
     I.d3d11on12.Reset();
     I.ctx11.Reset();
@@ -1651,6 +1698,7 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
     Impl& I = *p_;
     error.clear();
     if (!I.ready) { error = "overlay not initialised"; return false; }
+    I.arabicUi = m.arabicUi();   /* Round 68: Launcher Language drives Tr() for every Text/TextWrap this frame */
 
     struct FrameOutcome {
         Impl& I;

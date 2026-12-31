@@ -500,7 +500,9 @@ static int pad_fractured_mode(void)
     static int fractured = -1;
     if (fractured < 0) {
         const char* e = getenv("DES_FRACTURED");
-        fractured = e && e[0] == '1' && e[1] == 0;
+        /* Same rule as rsx_post_parse_fractured(): "1" or a case-insensitive "on". */
+        fractured = e && ((e[0] == '1' && e[1] == 0) ||
+                          ((e[0] == 'o' || e[0] == 'O') && (e[1] == 'n' || e[1] == 'N') && e[2] == 0));
     }
     return fractured;
 }
