@@ -314,6 +314,29 @@ int main(int argc, char** argv) {
         printf("[FAIL] could not write the test images under %s\n", dir.c_str());
         return 1;
     }
+    /* Language overlay (DES_LANG_DIR), with the same layout as USRDIR: BIG.BIN, DATA.BIN and MENU/menu.drb.
+     * /dev_hdd1 maps to its own host folder, which holds a stale cache copy of USRDIR/BIG.BIN. PS3_HDD1_ROOT is read
+     * once, at the first guest path, so it is set here. */
+    const std::string langDir = dir + "/iso_test_lang";
+    const std::string hdd1Dir = dir + "/iso_test_hdd1";
+    const std::string cacheCopy = hdd1Dir + "/cache/copy.bin";
+#ifdef _WIN32
+    _mkdir(langDir.c_str()); _mkdir((langDir + "/MENU").c_str());
+    _mkdir(hdd1Dir.c_str()); _mkdir((hdd1Dir + "/cache").c_str());
+#else
+    mkdir(langDir.c_str(), 0777); mkdir((langDir + "/MENU").c_str(), 0777);
+    mkdir(hdd1Dir.c_str(), 0777); mkdir((hdd1Dir + "/cache").c_str(), 0777);
+#endif
+    const char kLangBig[] = "ARABIC-BIG-FILE";
+    const char kLangData[] = "ARABIC-DATA";
+    const char kLangMenu[] = "ARABIC-MENU-DRB";
+    const char kCacheCopy[] = "STALE-ENGLISH-CACHE";
+    write_file(langDir + "/BIG.BIN", kLangBig, sizeof kLangBig - 1);
+    write_file(langDir + "/DATA.BIN", kLangData, sizeof kLangData - 1);
+    write_file(langDir + "/MENU/menu.drb", kLangMenu, sizeof kLangMenu - 1);
+    write_file(cacheCopy, kCacheCopy, sizeof kCacheCopy - 1);
+    set_env("PS3_HDD1_ROOT", hdd1Dir.c_str());
+
     /* Mods: DES_MODS_DIR/DATA.BIN replaces the disc's USRDIR/DATA.BIN for read-only opens and stats. */
 #ifdef _WIN32
     _mkdir(modsDir.c_str());
@@ -514,6 +537,73 @@ int main(int argc, char** argv) {
     CHECK(rc != 0, "empty PS3_ISO_PATH serves no disc content");
     rc = do_open(DATA, CELL_FS_O_RDONLY, nullptr);
     CHECK(rc == 0, "with no disc mounted, the mods folder still serves USRDIR/DATA.BIN from the host tree");
+
+    /* ---- E: DES_LANG_DIR overlay (LocalState\\lang_ar): it beats the .iso; DES_MODS_DIR beats it; cache copies refused ---- */
+    printf("-- DES_LANG_DIR overlay over the mounted image\n");
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_DIR", "");
+    set_env("DES_LANG_DIR", langDir.c_str());
+    set_env("PS3_ISO_PATH", plainPath.c_str());
+    rc = do_open(BIG, CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 64, &n) == 0 && n == sizeof kLangBig - 1 &&
+          memcmp(vm_base + BUF, kLangBig, sizeof kLangBig - 1) == 0,
+          "DES_LANG_DIR file overrides a file inside the mounted .iso (cellFsOpen + cellFsRead)");
+    do_close(fd);
+    CHECK(do_stat(BIG, P_SB) == 0 && rd64(P_SB + 0x24) == sizeof kLangBig - 1 && !(rd32(P_SB) & CELL_FS_S_IFDIR),
+          "cellFsStat reports the overlay file's size, not the disc's");
+    rc = do_open(EB, CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 4, &n) == 0 && vm_base[BUF] == 0x7f,
+          "a file with no overlay still comes from the .iso (EBOOT.elf)");
+    do_close(fd);
+    rc = do_open("/dev_bdvd/PS3_GAME/USRDIR/MENU/menu.drb", CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 64, &n) == 0 && n == sizeof kLangMenu - 1 &&
+          memcmp(vm_base + BUF, kLangMenu, sizeof kLangMenu - 1) == 0,
+          "a DES_LANG_DIR file in a subfolder (MENU/menu.drb) overrides the disc");
+    do_close(fd);
+
+    printf("-- DES_MODS_DIR over DES_LANG_DIR\n");
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_DIR", modsDir.c_str());
+    set_env("DES_LANG_DIR", langDir.c_str());
+    set_env("PS3_ISO_PATH", plainPath.c_str());
+    rc = do_open(DATA, CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 64, &n) == 0 && n == sizeof kMod - 1 &&
+          memcmp(vm_base + BUF, kMod, sizeof kMod - 1) == 0,
+          "DES_MODS_DIR wins over DES_LANG_DIR when both hold USRDIR/DATA.BIN");
+    do_close(fd);
+    CHECK(do_stat(DATA, P_SB) == 0 && rd64(P_SB + 0x24) == sizeof kMod - 1,
+          "stat follows the same order: the mod's size, not the overlay's");
+    rc = do_open(BIG, CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 64, &n) == 0 && n == sizeof kLangBig - 1 &&
+          memcmp(vm_base + BUF, kLangBig, sizeof kLangBig - 1) == 0,
+          "where no mod exists, the overlay still beats the .iso");
+    do_close(fd);
+
+    printf("-- /dev_hdd1/cache copies with DES_LANG_DIR\n");
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_MODS_DIR", "");
+    set_env("DES_LANG_DIR", "");
+    rc = do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 64, &n) == 0 && n == sizeof kCacheCopy - 1,
+          "control: with no overlay set, the cache copy is served");
+    do_close(fd);
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_LANG_DIR", langDir.c_str());
+    CHECK((int64_t)do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, nullptr) == (int64_t)CELL_FS_ENOENT,
+          "with DES_LANG_DIR holding files, a /dev_hdd1/cache copy is refused (ENOENT)");
+    CHECK((int64_t)do_stat("/dev_hdd1/cache/copy.bin", P_SB) == (int64_t)CELL_FS_ENOENT,
+          "the same refusal applies to cellFsStat");
+
+    printf("-- DES_LANG_DIR cleared (switch back to English)\n");
+    ppu_fs_iso_reset_for_test();
+    set_env("DES_LANG_DIR", "");
+    rc = do_open(BIG, CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0 && do_read(fd, BUF, 16, &n) == 0 && vm_base[BUF] == pat(0),
+          "cleared DES_LANG_DIR: BIG.BIN comes from the .iso again");
+    do_close(fd);
+    rc = do_open("/dev_hdd1/cache/copy.bin", CELL_FS_O_RDONLY, &fd);
+    CHECK(rc == 0, "cleared DES_LANG_DIR: the cache copy is served again");
+    do_close(fd);
 
     /* leave the process clean for other tests */
     ppu_fs_iso_reset_for_test();

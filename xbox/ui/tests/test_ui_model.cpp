@@ -706,10 +706,18 @@ static void TestRound68Localization() {
     const auto& f = DesFields();
     CHECK(f.size() == 22 && std::string(f[21].key) == "PS3_LANG" && std::string(f[21].defaultValue) == "auto",
           "PS3_LANG is row 21 with default auto");
-    CHECK(f[21].options.size() == 7 && f[21].options[0].value == "auto" && f[21].options[1].value == "en" &&
-          f[21].options[2].value == "es" && f[21].options[6].value == "ja",
-          "PS3_LANG options are auto/en/es/fr/de/it/ja");
+    CHECK(f[21].options.size() == 8 && f[21].options[0].value == "auto" && f[21].options[1].value == "en" &&
+          f[21].options[2].value == "ar" && f[21].options[3].value == "es" && f[21].options[7].value == "ja",
+          "PS3_LANG options are auto/en/ar/es/fr/de/it/ja");
+    CHECK(f[21].options[2].label == "Arabic (Built-In)", "the ar option is labelled Arabic (Built-In)");
+    CHECK(Tr("Arabic (Built-In)", false) == "Arabic (Built-In)" && Tr("Arabic (Built-In)", true) != "Arabic (Built-In)" &&
+          HasArabicUtf8(Tr("Arabic (Built-In)", true)),
+          "the ar option label is localized: English unchanged, Arabic when the launcher is in Arabic");
+    CHECK(Tr(f[21].note, true) != f[21].note && HasArabicUtf8(Tr(f[21].note, true)) &&
+          std::string(f[21].note).find("Arabic (Built-In)") != std::string::npos,
+          "the PS3_LANG note names the built-in Arabic overlay and is localized");
     CHECK(DesIniValues("PS3_LANG=fr\n")["PS3_LANG"] == "fr", "PS3_LANG loads a saved language from des.ini");
+    CHECK(DesIniValues("PS3_LANG=ar\n")["PS3_LANG"] == "ar", "PS3_LANG loads ar from des.ini");
 
     PortSettings def;
     CHECK(!def.arabicUi, "arabicUi defaults to false (English)");

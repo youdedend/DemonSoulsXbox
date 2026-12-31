@@ -112,8 +112,8 @@ inline const std::vector<DesField>& DesFields() {
             {{"0", "OFF (Original)"}, {"1", "ON (Mirrored)"}}});
         /* Round 68: game language. Appended after DES_FRACTURED's neighbours so rows 0..20 keep their indices. */
         f.push_back({"PS3_LANG", "Game Language (EU Disc / System)", "auto",
-            "Language the game asks for at boot. EU discs include Spanish, French, German and Italian text, selected natively here. Auto keeps the disc default. A built-in US Arabic pack will hook into this selector in the next round. Applies at next launch.", true,
-            {{"auto", "Auto (System)"}, {"en", "English"}, {"es", "Spanish"}, {"fr", "French"}, {"de", "German"}, {"it", "Italian"}, {"ja", "Japanese"}}});
+            "Language the game asks for at boot. Arabic (Built-In) builds the built-in Arabic overlay automatically into LocalState. It works on loose folders and on .iso files and never touches the game files. EU discs include Spanish, French, German and Italian text, selected natively here. Auto keeps the disc default. Applies at next launch.", true,
+            {{"auto", "Auto (System)"}, {"en", "English"}, {"ar", "Arabic (Built-In)"}, {"es", "Spanish"}, {"fr", "French"}, {"de", "German"}, {"it", "Italian"}, {"ja", "Japanese"}}});
         /* Round 67: mirrored-camera mode. Appended last so rows 0..20 keep their indices. */
         return f;
     }();

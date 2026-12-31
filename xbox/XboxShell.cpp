@@ -65,6 +65,7 @@
 #include "../ps3recomp/libs/video/rsx_d3d12_backend.h" /* Trim on PLM suspend */
 #include "uwp_fs.h"     /* uwp_fs_probe_usb: AppContainer-legal USB probing */
 #include "../ps3recomp/runtime/ppu/ppu_iso.h"  /* disc image reader: .iso scan, probe and EBOOT header */
+#include "arabic_patcher.h"   /* built-in Arabic overlay (PS3_LANG=ar); after ppu_iso.h so MakeIsoSourceReader exists */
 
 using namespace winrt::Windows::ApplicationModel::Core;
 using namespace winrt::Windows::UI::Core;
@@ -2477,6 +2478,192 @@ static std::string find_side_folder(std::string const& gameRoot, char const* sub
 
 extern "C" void rsx_d3d12_start_pso_prewarm(void);   /* rsx_d3d12_backend.c, Round 43 */
 
+/* ---------------------------------------------------- built-in Arabic overlay (PS3_LANG=ar)
+ * The overlay is built once into LocalState\lang_ar and read by ppu_fs.cpp as DES_LANG_DIR. Nothing is written to the
+ * USB game folder or the .iso. Every file access here is AppContainer-legal: CreateFile2FromAppW,
+ * CreateDirectoryFromAppW and GetFileAttributesExFromAppW. A failure logs once and the launch stays English. */
+
+namespace {
+
+constexpr size_t kArabicPackMaxBytes   = size_t(2) << 20;     /* the pack is about 226 KB; anything larger is refused */
+constexpr size_t kArabicSourceMaxBytes = size_t(512) << 20;   /* one USRDIR file (a msgbnd is a few MB) */
+constexpr char const* kLangDirName     = "lang_ar";
+
+/* Folder of the running exe: the package root that holds Assets\ (the same root export_install_font_path uses). */
+std::wstring package_root_w() {
+    wchar_t exe[MAX_PATH * 4] = {0};
+    const DWORD cap = (DWORD)(sizeof exe / sizeof exe[0]);
+    const DWORD n = GetModuleFileNameW(nullptr, exe, cap);
+    if (n == 0 || n >= cap) return std::wstring();
+    const std::wstring dir(exe, n);
+    const size_t cut = dir.find_last_of(L"\\/");
+    return cut == std::wstring::npos ? std::wstring() : dir.substr(0, cut);
+}
+
+/* A USRDIR-relative path ("MSG/NA_ENGLISH/menu.msgbnd") under a Windows folder, with '\' separators. */
+std::wstring join_rel_w(std::wstring base, std::string const& rel) {
+    if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+    for (char c : rel) base.push_back(c == '/' ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    return base;
+}
+
+/* Reads a whole file through CreateFile2FromAppW. False when it cannot be opened or is larger than cap. */
+bool app_read_capped(std::wstring const& p, std::vector<uint8_t>& out, size_t cap) {
+    if (!app_read_bytes(p, out, cap + 1)) { out.clear(); return false; }
+    if (out.size() > cap) { out.clear(); return false; }
+    return true;
+}
+
+/* Writes a whole file through CreateFile2FromAppW(CREATE_ALWAYS). */
+bool app_write_bytes(std::wstring const& p, std::vector<uint8_t> const& data) {
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof(params);
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE const h = CreateFile2FromAppW(p.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, &params);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    size_t done = 0;
+    while (ok && done < data.size()) {
+        DWORD const want = static_cast<DWORD>(std::min<size_t>(data.size() - done, size_t(1) << 20));
+        DWORD wrote = 0;
+        ok = WriteFile(h, data.data() + done, want, &wrote, nullptr) != FALSE && wrote == want;
+        done += wrote;
+    }
+    ok = (CloseHandle(h) != FALSE) && ok;
+    return ok;
+}
+
+/* The pack's CRC32 (header bytes 12..15, little-endian), after ArabicPack::Load has checked it. */
+bool load_arabic_pack(xbox::arabic::ArabicPack& pack, uint32_t& packCrc) {
+    std::wstring const path = package_root_w() + L"\\Assets\\arabic\\arabic_pack.bin";
+    std::vector<uint8_t> bytes;
+    if (!app_read_capped(path, bytes, kArabicPackMaxBytes) || bytes.size() < 16) {
+        bootlog("ds_boot: Arabic pack missing or unreadable: %s", narrow(path).c_str());
+        return false;
+    }
+    std::string err;
+    if (!xbox::arabic::ArabicPack::Load(bytes.data(), bytes.size(), pack, &err)) {
+        bootlog("ds_boot: Arabic pack rejected: %s", err.c_str());
+        return false;
+    }
+    packCrc = uint32_t(bytes[12]) | uint32_t(bytes[13]) << 8 | uint32_t(bytes[14]) << 16 | uint32_t(bytes[15]) << 24;
+    return true;
+}
+
+/* Source files: the loose USRDIR under the disc root (PS3_GAME\USRDIR\<rel>), else the root itself (<rel>). */
+xbox::arabic::SourceReader folder_source(std::wstring const& usrdir, std::wstring const& root) {
+    xbox::arabic::SourceReader src;
+    src.read = [usrdir, root](std::string const& rel, xbox::arabic::Bytes& out) {
+        if (app_read_capped(join_rel_w(usrdir, rel), out, kArabicSourceMaxBytes)) return true;
+        return app_read_capped(join_rel_w(root, rel), out, kArabicSourceMaxBytes);
+    };
+    src.exists = [usrdir, root](std::string const& rel) {
+        return app_file_exists(join_rel_w(usrdir, rel)) || app_file_exists(join_rel_w(root, rel));
+    };
+    return src;
+}
+
+/* Output files go under LocalState\lang_ar only. Parent folders are created leaf-first. */
+xbox::arabic::OverlayWriter overlay_writer(std::wstring const& base) {
+    return [base](std::string const& rel, xbox::arabic::Bytes const& data) {
+        std::wstring const full = join_rel_w(base, rel);
+        size_t const cut = full.find_last_of(L'\\');
+        if (cut != std::wstring::npos && !make_dirs_leaf_first(full.substr(0, cut))) return false;
+        return app_write_bytes(full, data);
+    };
+}
+
+/* Size of the source the overlay was built from: the .iso itself, or the USRDIR menu.drb of a loose folder (0 if none). */
+uint64_t arabic_source_size(std::string const& isoPath, std::wstring const& usrdir, std::wstring const& root) {
+    bool isDir = false;
+    uint64_t size = 0;
+    if (!isoPath.empty()) return app_path_info(s2w(isoPath), isDir, &size) ? size : 0;
+    if (app_path_info(join_rel_w(usrdir, "MENU/menu.drb"), isDir, &size) && !isDir) return size;
+    if (app_path_info(join_rel_w(root, "MENU/menu.drb"), isDir, &size) && !isDir) return size;
+    return 0;
+}
+
+/* Builds, or reuses, LocalState\lang_ar. outLangDir is set only on success. Returns false (English launch) otherwise. */
+bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRoot, std::string const& localRoot,
+                            std::string& outLangDir) {
+    outLangDir.clear();
+    if (localRoot.empty()) {
+        bootlog("ds_boot: Arabic overlay FAILED: no LocalState folder");
+        return false;
+    }
+    xbox::arabic::ArabicPack pack;
+    uint32_t packCrc = 0;
+    if (!load_arabic_pack(pack, packCrc)) {
+        bootlog("ds_boot: Arabic overlay FAILED: pack not loaded; launching English");
+        return false;
+    }
+
+    std::string const langDir = localRoot + "\\" + kLangDirName;
+    std::wstring const langW = s2w(langDir);
+    std::wstring const usrdir = s2w(vfsRoot) + L"\\PS3_GAME\\USRDIR";
+    std::wstring const root = s2w(vfsRoot);
+    std::string const sourceId = isoPath.empty() ? vfsRoot : isoPath;
+    char crcHex[16];
+    snprintf(crcHex, sizeof crcHex, "%08x", static_cast<unsigned>(packCrc));
+    std::string const stamp = std::string(crcHex) + "|" + sourceId + "|" +
+                              std::to_string(arabic_source_size(isoPath, usrdir, root));
+
+    /* Cache hit: the stamp matches this pack and this source, and the overlay's menu.drb is still there. */
+    std::vector<uint8_t> have;
+    bool const drbPresent = app_file_exists(langW + L"\\MENU\\menu.drb") ||
+                            app_file_exists(langW + L"\\MENU\\menu.drb.dcx");
+    if (drbPresent && app_read_capped(langW + L"\\PACK_STAMP.txt", have, 4096)) {
+        std::string got(have.begin(), have.end());
+        while (!got.empty() && (got.back() == '\r' || got.back() == '\n')) got.pop_back();
+        if (got == stamp) {
+            outLangDir = langDir;
+            bootlog("ds_boot: Arabic overlay cache hit -> %s", langDir.c_str());
+            return true;
+        }
+    }
+
+    if (!make_dirs_leaf_first(langW)) {
+        bootlog("ds_boot: Arabic overlay FAILED: cannot create %s", langDir.c_str());
+        return false;
+    }
+    /* A stale stamp is emptied first, so an interrupted build never matches on the next launch (an empty stamp never does). */
+    app_write_bytes(langW + L"\\PACK_STAMP.txt", std::vector<uint8_t>());
+
+    xbox::arabic::PatchOptions opt;
+    xbox::arabic::PatchResult res;
+    std::string err;
+    bool ok = false;
+    if (!isoPath.empty()) {
+        ppu_iso iso;
+        std::memset(&iso, 0, sizeof iso);
+        char const* dkey = getenv("PS3_ISO_DKEY");
+        const int st = ppu_iso_open_file(&iso, isoPath.c_str(), (dkey && *dkey) ? dkey : nullptr);
+        if (st != PPU_ISO_OK) {
+            err = "image open status " + std::to_string(st);
+        } else {
+            ok = xbox::arabic::BuildArabicOverlay(pack, xbox::arabic::MakeIsoSourceReader(&iso),
+                                                  overlay_writer(langW), opt, res, &err);
+        }
+        ppu_iso_close(&iso);   /* always, also after a failed open */
+    } else {
+        ok = xbox::arabic::BuildArabicOverlay(pack, folder_source(usrdir, root), overlay_writer(langW), opt, res, &err);
+    }
+    if (!ok) {
+        bootlog("ds_boot: Arabic overlay FAILED: %s; launching English", err.empty() ? "build failed" : err.c_str());
+        return false;
+    }
+    if (!app_write_bytes(langW + L"\\PACK_STAMP.txt", std::vector<uint8_t>(stamp.begin(), stamp.end()))) {
+        bootlog("ds_boot: Arabic overlay FAILED: stamp not written; launching English");
+        return false;
+    }
+    outLangDir = langDir;
+    bootlog("ds_boot: Arabic overlay built -> %s (%zu files, %zu strings)", langDir.c_str(), res.written.size(),
+            res.strChanged[0] + res.strChanged[1]);
+    return true;
+}
+
+} // namespace
+
 int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     persist_preferences();
     /* LocalState is always available and is the final storage fallback. The
@@ -2557,6 +2744,24 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
      * value counts as unset. Written directly rather than with def(), so an old value is replaced. */
     _putenv_s("PS3_ISO_PATH", isoPath.c_str());
     bootlog("ds_boot: disc image = %s", isoPath.empty() ? "(none, folder launch)" : isoPath.c_str());
+
+    /* PS3_LANG=ar: the built Arabic overlay (LocalState\lang_ar) is DES_LANG_DIR, read by ppu_fs.cpp ahead of the disc.
+     * The guest then runs as PS3_LANG=en: cellSysutil (cellSysutil.c) does not know "ar" and would log "not recognised".
+     * Any other value clears DES_LANG_DIR at once, so the game returns to the original English with no overlay. */
+    char const* const langEnv = getenv("PS3_LANG");
+    std::string const requestedLang = langEnv ? langEnv : "";
+    if (_stricmp(requestedLang.c_str(), "ar") == 0) {
+        std::string langDir;
+        if (prepare_arabic_overlay(isoPath, vfs_root, m_localRoot, langDir)) {
+            _putenv_s("DES_LANG_DIR", langDir.c_str());
+        } else {
+            _putenv_s("DES_LANG_DIR", "");
+        }
+        _putenv_s("PS3_LANG", "en");
+    } else {
+        _putenv_s("DES_LANG_DIR", "");
+        if (_stricmp(requestedLang.c_str(), "auto") == 0) _putenv_s("PS3_LANG", "");
+    }
 
     for (char const* k : { "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT" }) {
         char const* d = getenv(k);

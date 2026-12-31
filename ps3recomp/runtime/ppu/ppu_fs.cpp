@@ -343,11 +343,17 @@ static inline const ppu_iso* iso_get(void)
     return iso_mount_slow();
 }
 
+/* Test hook defined with the overlay state below: forgets the DES_MODS_DIR / DES_LANG_DIR probe. */
+static void mods_reset_probe_for_test(void);
+
+/* Test hook: unmounts the disc and forgets the DES_MODS_DIR / DES_LANG_DIR probe, so the next file access reads
+ * both variables again. Production never calls it. */
 extern "C" void ppu_fs_iso_reset_for_test(void)
 {
     std::lock_guard<std::mutex> hold(g_iso_mount_lock);
     if (g_iso_state.load(std::memory_order_acquire) == 1) ppu_iso_close(&g_iso);
     g_iso_state.store(0, std::memory_order_release);
+    mods_reset_probe_for_test();
 }
 
 /* A disc path is /dev_bdvd[/...], /app_home[/...] or PS3_GAME/... . The result is the normalised "/..." path
@@ -504,15 +510,23 @@ static void bgm_note(const char* what, int fd, const char* path)
     fprintf(stderr, "[BGM] %s fd=%d t=%.1f ms %s\n", what, fd,
             (double)ps3_qpc_us() / 1000.0, path ? path : "?");
 }
-/* ---- USB mods override (DES_MODS_DIR) ----
- * A read-only open or stat of <...>/USRDIR/<rel> uses <DES_MODS_DIR>/<rel> when that file exists; otherwise the
- * original game file is used unchanged. Nothing is ever written under the mods folder or the game folder.
- * DES_MODS_DIR is read once, on the first file access. When it is unset or empty the hot path is one branch. */
+/* ---- USB mods override (DES_MODS_DIR) and built-in Arabic overlay (DES_LANG_DIR) ----
+ * A read-only open or stat of <...>/USRDIR/<rel> is answered from one overlay folder, in this order:
+ *   1. DES_MODS_DIR  (the player's own mods, highest priority)
+ *   2. DES_LANG_DIR  (the built-in Arabic overlay, LocalState\lang_ar)
+ *   3. the mounted .iso (PS3_ISO_PATH) or the loose disc (PS3_VFS_ROOT), which the caller falls back to.
+ * Nothing is ever written under the mods folder, the language folder or the game folder.
+ * Both variables are read once, on the first file access. When both are unset the hot path is one branch. */
 #include "ppu_mods_path.h"
 
 static const char* s_mods_root = nullptr;
+static const char* s_lang_root = nullptr;     /* DES_LANG_DIR: the built-in Arabic overlay */
 static int         s_mods_probed = 0;
 static unsigned    s_mods_total = 0;
+static unsigned    s_lang_total = 0;
+/* One "has files" cache per overlay root, so DES_MODS_DIR and DES_LANG_DIR never share an answer. -1 = not scanned. */
+static std::atomic<int> s_mods_has{-1};
+static std::atomic<int> s_lang_has{-1};
 
 static int mods_is_file(const char* p, void*)
 {
@@ -525,11 +539,11 @@ static int mods_is_file(const char* p, void*)
 #endif
 }
 
-/* DES_MODS_DIR holds at least one file: the root or one level below it. Scanned once, bounded, and cached. */
-static int mods_root_has_files(const char* root, void*)
+/* The overlay root holds at least one file: the root or one level below it. Scanned once per root, bounded, and
+ * cached in `cache`. */
+static int overlay_tree_has_files(const char* root, std::atomic<int>& cache)
 {
-    static std::atomic<int> s_has{-1};
-    int known = s_has.load();
+    int known = cache.load();
     if (known >= 0) return known;
     int found = 0;
     DIR* d = opendir(root);
@@ -553,51 +567,74 @@ static int mods_root_has_files(const char* root, void*)
         if (sd) closedir(sd);
     }
     if (d) closedir(d);
-    s_has.store(found);
+    cache.store(found);
     return found;
 }
 
-static unsigned s_mods_cache_refused;
+static int mods_root_has_files(const char* root, void*) { return overlay_tree_has_files(root, s_mods_has); }
+static int lang_root_has_files(const char* root, void*) { return overlay_tree_has_files(root, s_lang_has); }
 
 static void mods_probe(void)
 {
     s_mods_probed = 1;
     const char* e = getenv("DES_MODS_DIR");
     if (e && *e) s_mods_root = e;
+    const char* l = getenv("DES_LANG_DIR");
+    if (l && *l) s_lang_root = l;
 }
 
-/* 1 when a read-only open/stat of a /dev_hdd1/cache copy must fail with ENOENT (see ppu_mods_path.h). */
+static void mods_reset_probe_for_test(void)
+{
+    s_mods_probed = 0;
+    s_mods_root = nullptr;
+    s_lang_root = nullptr;
+    s_mods_has.store(-1);
+    s_lang_has.store(-1);
+}
+
+static unsigned s_mods_cache_refused;
+
+/* 1 when a read-only open/stat of a /dev_hdd1/cache copy must fail with ENOENT (see ppu_mods_path.h). The same rule
+ * applies to DES_MODS_DIR and to DES_LANG_DIR, so a stale English cache copy never shadows an override. */
 static inline int mods_cache_block(const char* gpath)
 {
     if (!s_mods_probed) mods_probe();
-    if (!s_mods_root) return 0;                       /* DES_MODS_DIR unset: one branch, nothing else */
-    if (!mods_cache_refused(s_mods_root, gpath, mods_root_has_files, nullptr)) return 0;
+    if (!s_mods_root && !s_lang_root) return 0;       /* both unset: one branch, nothing else */
+    int refused = 0;
+    if (s_mods_root) refused = mods_cache_refused(s_mods_root, gpath, mods_root_has_files, nullptr);
+    if (!refused && s_lang_root) refused = mods_cache_refused(s_lang_root, gpath, lang_root_has_files, nullptr);
+    if (!refused) return 0;
     s_mods_cache_refused++;
     if (s_mods_cache_refused <= 4)
         fprintf(stderr, "[MODS] cache copy refused (rebuilds from USRDIR): %s\n", gpath);
     return 1;
 }
 
-static int mods_apply_slow(char* hpath, size_t cap, const char* gpath)
+/* Resolves gpath under one overlay root. Returns 1 and writes the host path to hpath when that root holds the file. */
+static int overlay_apply_from(const char* root, const char* tag, unsigned& total, char* hpath, size_t cap,
+                              const char* gpath)
 {
     char rel[512], cand[1100];
-    if (!mods_resolve(s_mods_root, gpath, cand, sizeof cand, rel, sizeof rel, mods_is_file, nullptr)) return 0;
+    if (!mods_resolve(root, gpath, cand, sizeof cand, rel, sizeof rel, mods_is_file, nullptr)) return 0;
     if (cap == 0 || strlen(cand) >= cap) return 0;
-    s_mods_total++;
-    if (s_mods_total <= 16)
-        fprintf(stderr, "[MODS] override: %s\n", rel);
-    else if (s_mods_total == 17)
-        fprintf(stderr, "[MODS] further overrides are served but not logged\n");
+    total++;
+    if (total <= 16)
+        fprintf(stderr, "[%s] override: %s\n", tag, rel);
+    else if (total == 17)
+        fprintf(stderr, "[%s] further overrides are served but not logged\n", tag);
     snprintf(hpath, cap, "%s", cand);
     return 1;
 }
 
-/* Returns 1 when hpath now names an existing host mod file (the DES_MODS_DIR override won), else 0. */
+/* Returns 1 when hpath now names an existing host overlay file (DES_MODS_DIR first, then DES_LANG_DIR), else 0. The
+ * caller then falls back to the mounted disc or the loose game folder. */
 static inline int mods_apply(char* hpath, size_t cap, const char* gpath)
 {
     if (!s_mods_probed) mods_probe();
-    if (!s_mods_root) return 0;
-    return mods_apply_slow(hpath, cap, gpath);
+    if (!s_mods_root && !s_lang_root) return 0;
+    if (s_mods_root && overlay_apply_from(s_mods_root, "MODS", s_mods_total, hpath, cap, gpath)) return 1;
+    if (s_lang_root && overlay_apply_from(s_lang_root, "LANG", s_lang_total, hpath, cap, gpath)) return 1;
+    return 0;
 }
 
 static void cellFsOpen(ppu_context* ctx)
