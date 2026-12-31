@@ -52,6 +52,8 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#include <cerrno>
+#include <map>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -66,6 +68,7 @@
 #include "ds_modmenu_guest.h"   /* Windows: calls by guest address, no weak symbols */
 #include "ds_overlay.h"   /* the one image slot, shared with the trophy popup */
 #include "des_live_visuals.h"   /* Round 75: the Display page changes the live visuals (cellPad.c owns the state) */
+#include "../xbox/ui/des_ini.h"   /* Round 77: DesIniMerge, the same merge the Settings page uses (no second copy) */
 extern "C" int des_screen_picture(int* aw, int* ah);   /* libs/video/des_screen.c: 0 = 16:9 guest picture, else the DES_SCREEN shape */
 /* This tree has no DES_SCREEN shape (the upstream des_screen.c is not carried): the guest picture is always 16:9. */
 extern "C" int des_screen_picture(int*, int*) { return 0; }
@@ -127,7 +130,7 @@ enum RowId {
     R_GOD, R_EASY, R_MANA, R_STAM, R_HEAL, R_S1, R_S10, R_S100,                                    /* page Player */
     I_AREA, I_BLOCK, I_SPAWN, I_X, I_Y, I_Z, I_HP, I_MP, I_SP, I_SOULS, I_STEP, I_SPS, I_BACKUPS,  /* page Info */
     B_COUNT, B_LAST, B_WHERE, B_BACK,                                                              /* sub-page Save backups */
-    D_COLOR, D_FRACT, D_AA, D_SHARP, D_GAMMA, D_HUD                                                /* page Display (live, no restart) */
+    D_COLOR, D_FRACT, D_AA, D_SHARP, D_GAMMA, D_HUD, R_DISP_SAVE                                   /* page Display (live; the last row saves to des.ini) */
 };
 enum { PG_PLAYER, PG_INFO, PG_TELEPORT, PG_ITEMS, PG_SPAWN, PG_DISPLAY, PG_N, SUB_BACKUPS = PG_N, SUB_WORLDS, SUB_BOSSES, SUB_SPOTS, SUB_ITEMLIST, SUB_SEARCH, LIST_N };   /* the lists: the first three are the pages, the rest sub-pages (g_sub) */
 const int kEasySteps[] = { 100, 75, 50, 25 };    /* 100 = off */
@@ -331,7 +334,7 @@ void build_rows(Rows& r, int list)
         add(r, I_BACKUPS, ui::Row::SUBPAGE, "Save backups", "", "Copies of your save made by this menu.");
     } else if (list == PG_DISPLAY) {
         /* Round 75: the renderer's post-process and HUD, changed live. The values are read from the shared state, so a
-         * change made here shows on the next frame, and the sticks follow Fractured Mode at once. Nothing is saved. */
+         * change made here shows on the next frame, and the sticks follow Fractured Mode at once. Changes stay in memory until the Save row writes des.ini (Round 77). */
         DesLiveVisuals lv;
         des_live_visuals_get(&lv, nullptr);
         static const char* const kColorNames[8] = { "Off", "Subtle", "Vivid", "Remake", "Noir", "Sepia", "Dark", "Autumn" };
@@ -349,6 +352,8 @@ void build_rows(Rows& r, int list)
             "Brightness curve, 0.50 to 2.00 in steps of 0.05. 1.00 is the game's own.");
         add(r, D_HUD, ui::Row::STEPPER, "Performance HUD", kHudNames[des_live_clamp(lv.hud, 0, 2)],
             "On-screen stats: Off, FPS only, or the full panel.");
+        add(r, R_DISP_SAVE, ui::Row::ACTION, "Save to des.ini", "",
+            "Writes these six Display settings to des.ini, so they are used at next launch.");
     } else if (is_spawn_list(list)) {
         modsp::build_page_rows(&r.rows, &r.ids);
     } else if (is_items_list(list)) {
@@ -552,6 +557,56 @@ void do_backup_then(long long add, ppu_context* ctx)
     set_banner(now_v == was ? "Souls at the maximum" : "Souls " + fmt_int(was) + " -> " + fmt_int(now_v), now_v == was);
 }
 
+/* Round 77: "Save to des.ini". The six Display values are merged into the file named by DES_INI_PATH (set by
+ * XboxShell to LocalState\des.ini; "des.ini" if unset). DesIniMerge keeps comments, unknown keys and order. The
+ * merged text goes to a .tmp file first and only then replaces the old file, so a failed write never leaves a
+ * half-written des.ini. An existing file that cannot be read is not overwritten. */
+void save_display_to_des_ini()
+{
+    DesLiveVisuals lv;
+    des_live_visuals_get(&lv, nullptr);
+    static const char* const kColorKeys[8] = { "off", "subtle", "vivid", "remake", "noir", "sepia", "dark", "autumn" };
+    static const char* const kSharpKeys[4] = { "off", "low", "med", "high" };
+    static const char* const kHudKeys[3] = { "0", "1", "2" };
+    char gamma[16];
+    snprintf(gamma, sizeof gamma, "%.2f", des_live_clamp(lv.gamma_pct, 50, 200) / 100.0);
+    const std::map<std::string, std::string> updates = {
+        { "DES_COLOR",     kColorKeys[des_live_clamp(lv.color, 0, 7)] },
+        { "DES_FRACTURED", lv.fractured ? "1" : "0" },
+        { "DES_AA",        lv.aa ? "fxaa" : "off" },
+        { "DES_SHARPEN",   kSharpKeys[des_live_clamp(lv.sharpen, 0, 3)] },
+        { "DES_GAMMA",     gamma },
+        { "DES_HUD",       kHudKeys[des_live_clamp(lv.hud, 0, 2)] },
+    };
+    const char* env = getenv("DES_INI_PATH");
+    const std::string path = (env && *env) ? std::string(env) : std::string("des.ini");
+    const std::string tmp = path + ".tmp";
+    const size_t kMaxIni = 1u << 20;
+    std::string existing;
+    if (FILE* in = fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, in)) > 0 && existing.size() <= kMaxIni) existing.append(buf, n);
+        const bool bad = ferror(in) != 0 || existing.size() > kMaxIni;
+        fclose(in);
+        if (bad) { set_banner("Could not read des.ini. Nothing saved.", true); return; }
+    } else if (errno != ENOENT) {
+        set_banner("Could not open des.ini. Nothing saved.", true);
+        return;
+    }
+    const std::string text = xbox::ui::DesIniMerge(existing, updates);
+    FILE* out = fopen(tmp.c_str(), "wb");
+    if (!out) { set_banner("Could not save des.ini.", true); return; }
+    const bool wrote = fwrite(text.data(), 1, text.size(), out) == text.size();
+    const bool closed = fclose(out) == 0;
+    if (!wrote || !closed) { std::remove(tmp.c_str()); set_banner("Could not save des.ini.", true); return; }
+    bool moved = std::rename(tmp.c_str(), path.c_str()) == 0;
+    if (!moved) { std::remove(path.c_str()); moved = std::rename(tmp.c_str(), path.c_str()) == 0; }
+    if (!moved) { std::remove(tmp.c_str()); set_banner("Could not save des.ini.", true); return; }
+    if (g_log) fprintf(stderr, "[modmenu] Display saved to %s\n", path.c_str());
+    set_banner("Saved 6 Display settings to des.ini.", false);
+}
+
 /* ---- the menu's input ---- */
 /* Round 75: one Display row changed (dir: -1 / +1 = left / right; Cross counts as +1 on a stepper, flips a toggle).
  * Reads the live state, steps it, and writes it back at once. Gamma steps on the 5% grid (50..200). */
@@ -617,6 +672,7 @@ void activate(int id, int dir)    /* dir: 0 = Cross, -1 / +1 = left / right, 2 =
     case B_BACK: if (!dir) g_sub = 0; break;
     case D_COLOR: case D_FRACT: case D_AA: case D_SHARP: case D_GAMMA: case D_HUD:
         display_step(id, dir); break;
+    case R_DISP_SAVE: if (!dir) save_display_to_des_ini(); break;
     default: return;
     }
     g_dirty = 1;

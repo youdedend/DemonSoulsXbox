@@ -522,6 +522,29 @@ else:
         pass
 
 print()
+print("== Display page: Save to des.ini merge round trip (Round 77), ASan+UBSan ==")
+_disp_test = os.path.join(XBOX, "tests", "test_des_display_save.cpp")
+if _cc is None:
+    print("  skip no host C++ compiler; Display save test not run")
+else:
+    _disp_exe = os.path.join(XBOX, "tests", ".des_display_save_test_bin")
+    _disp_build = subprocess.run([_cc, "-std=c++17", "-g", "-O1", "-fsanitize=address,undefined",
+                                  "-fno-sanitize-recover=undefined", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                                  "-I" + ROOT, _disp_test, "-o", _disp_exe], capture_output=True, text=True)
+    if _disp_build.returncode != 0:
+        check(False, "Display save test did not compile: " + _disp_build.stderr.strip()[:400])
+    else:
+        _disp_run = subprocess.run([_disp_exe], capture_output=True, text=True)
+        for _ln in _disp_run.stdout.splitlines():
+            if "FAIL" in _ln or "results" in _ln:
+                print("  " + _ln.strip())
+        check(_disp_run.returncode == 0,
+              "Display save: merge keeps comments and unknown keys, and the six keys round-trip")
+    try:
+        os.remove(_disp_exe)
+    except OSError:
+        pass
+print()
 print("== hdd1 cache stamp (Round 75): fast-boot decision, ASan+UBSan ==")
 _stamp_test = os.path.join(XBOX, "tests", "test_hdd1_cache_stamp.cpp")
 if _cc is None:

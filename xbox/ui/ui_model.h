@@ -558,6 +558,10 @@ inline const char* SystemSectionTitle(int idx) {
 
 /* ------------------------------------------------------------ model */
 
+/* Round 77: MemoryManager::AppMemoryUsageLimit() below 2 GiB means the title runs in
+ * App Mode with a reduced budget. 0 (unknown) is not a warning. Limit is in MiB. */
+inline bool IsAppModeMemoryLimit(uint64_t limitMiB) { return limitMiB > 0 && limitMiB < 2048; }
+
 class UiModel {
 public:
     enum class Effect {
@@ -661,6 +665,14 @@ public:
         ClampAll();
     }
     void SetHardware(HardwareInfo h) { hw_ = std::move(h); }
+    /* Round 77: set once at startup from MemoryManager::AppMemoryUsageLimit() >> 20. */
+    void SetAppMemoryLimitMiB(uint64_t mib) {
+        memoryLimitMiB_ = mib;
+        appModeWarning_ = IsAppModeMemoryLimit(mib);
+        focusRev_++;
+    }
+    bool appModeWarning() const { return appModeWarning_; }
+    uint64_t memoryLimitMiB() const { return memoryLimitMiB_; }
     void SetSettings(PortSettings s) {
         settings_ = std::move(s);
         if (settings_.deadzone < 0) settings_.deadzone = 0;
@@ -1201,6 +1213,8 @@ private:
 
     bool dryRunMode_ = false, dryRunResult_ = false, dryRunPassed_ = false;
     std::string launchError_;
+    bool appModeWarning_ = false;
+    uint64_t memoryLimitMiB_ = 0;
     Tab tab_ = Tab::Play;
     Tab browserReturnTab_ = Tab::Play;
     int playFocus_ = 0;

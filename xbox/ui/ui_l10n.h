@@ -12,6 +12,7 @@
 // Arabic text is rendered by ui_d3d12.cpp with a right-to-left reading direction and the
 // local-only Noto Sans Arabic fallback. Paths and boot logs are not translated.
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <utility>
@@ -51,6 +52,7 @@ inline bool HasArabicUtf8(std::string const& s) {
 namespace detail {
 inline std::map<std::string, std::string> const& ArabicTable() {
     static const std::map<std::string, std::string> table = {
+        {"APP MODE: LOW MEMORY", "\331\210\330\266\330\271\040\330\247\331\204\330\252\330\267\330\250\331\212\331\202\072\040\330\260\330\247\331\203\330\261\330\251\040\331\205\331\206\330\256\331\201\330\266\330\251"},
         {"0.80 (Darker)", "0.80 (\330\243\330\272\331\205\331\202)"},
         {"0.85", "0.85"},
         {"0.90", "0.90"},
@@ -318,6 +320,13 @@ inline std::map<std::string, std::string> const& ArabicTable() {
 // True if `en` has an Arabic translation in the table.
 inline bool HasTranslation(std::string const& en) {
     return detail::ArabicTable().find(en) != detail::ArabicTable().end();
+}
+
+// Round 77: Home banner detail for an App Mode memory limit (MiB). EN and AR.
+inline std::string AppModeBannerDetail(uint64_t limitMiB, bool ar) {
+    const std::string n = std::to_string((unsigned long long)limitMiB);
+    if (ar) return "\330\255\330\257\040\330\247\331\204\330\260\330\247\331\203\330\261\330\251\040" + n + "\040\331\205\331\212\330\272\330\247\330\250\330\247\331\212\330\252\056\040\331\202\330\257\040\330\252\330\252\330\271\330\267\331\204\040\330\247\331\204\331\205\330\264\330\247\331\207\330\257\040\330\247\331\204\330\253\331\202\331\212\331\204\330\251\056";
+    return "Memory limit " + n + " MiB. Heavy scenes may crash.";
 }
 
 // The launcher string for `en`: Arabic when `ar` is set and a translation exists, else `en`.

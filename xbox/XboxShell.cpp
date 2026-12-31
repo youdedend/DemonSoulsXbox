@@ -1236,6 +1236,16 @@ void XboxShell::load_persisted_preferences() {
     m_ui.SetSettings(std::move(settings));
     m_ui.SetCustomGameFolder(m_customGameFolder);
     load_des_ini();
+    /* Round 77: App Mode warning. A limit under 2 GiB shows the amber Home banner and a boot log line. */
+    try {
+        const uint64_t limitMiB = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit() >> 20;
+        m_ui.SetAppMemoryLimitMiB(limitMiB);
+        if (xbox::ui::IsAppModeMemoryLimit(limitMiB))
+            bootlog("ds_boot: App Mode memory limit %llu MiB (under 2048 MiB); Home shows the warning", static_cast<unsigned long long>(limitMiB));
+    } catch (...) {
+        bootlog("ds_boot: MemoryManager::AppMemoryUsageLimit unavailable; App Mode warning off");
+    }
+    load_des_ini();
     persist_preferences(); /* normalize values and consume one-shot safe-mode flag */
 }
 
@@ -2837,6 +2847,12 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     g_runtimeLogReady.store(true);
     export_install_font_path();   /* DES_MODMENU_FONT from the package root; des.ini below may override */
     apply_ini(F + "\\des.ini");
+    /* First-launch defaults (Round 77). def() only fills keys des.ini left unset, so a user value always wins. */
+    def("DES_RES", "1080p");
+    def("DES_60FPS", "1");
+    def("DES_HUD", "1");
+    def("DES_MODMENU", "1");
+    _putenv_s("DES_INI_PATH", (F + "\\des.ini").c_str());   /* Display page Save target */
     rsx_d3d12_on_game_launch();   /* DES_RES / DES_TEXPACK* now see the des.ini values */
     /* The runtime's default 64-KiB stdio buffers would hide the latest guest
      * lines from Device Portal until its timer fires. These shared log handles

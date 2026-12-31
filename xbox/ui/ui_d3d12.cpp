@@ -1029,6 +1029,18 @@ void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
         dy += 42.0f;
     }
 
+    /* Round 77: App Mode warning. Drawn only when the title runs under the reduced 2 GiB App Mode budget. */
+    if (m.appModeWarning()) {
+        const Rgba8 amber { 0xF2, 0xB1, 0x3C, 0xFF };
+        const Rect warn = { 608.0f, 180.0f, 1112.0f, 300.0f };
+        FillRound(I, warn, 18.0f, th.surfaceElevated, 0.92f);
+        Outline(I, warn, 18.0f, amber, 2.0f, 0.95f);
+        Text(I, Tr("APP MODE: LOW MEMORY", m.arabicUi()), warn.l + 20.0f, warn.t + 16.0f, 470.0f, 34.0f,
+             23.0f, DWRITE_FONT_WEIGHT_BOLD, amber, false, false, true);
+        Text(I, AppModeBannerDetail(m.memoryLimitMiB(), m.arabicUi()), warn.l + 20.0f, warn.t + 62.0f, 470.0f, 30.0f,
+             19.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary, false, false, true);
+    }
+
     /* 3 Action Buttons on Play Deck */
     const int focus = m.playFocus();
 
