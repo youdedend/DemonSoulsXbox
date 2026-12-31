@@ -1236,15 +1236,6 @@ void XboxShell::load_persisted_preferences() {
     m_ui.SetSettings(std::move(settings));
     m_ui.SetCustomGameFolder(m_customGameFolder);
     load_des_ini();
-    /* Round 77: App Mode warning. A limit under 2 GiB shows the amber Home banner and a boot log line. */
-    try {
-        const uint64_t limitMiB = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit() >> 20;
-        m_ui.SetAppMemoryLimitMiB(limitMiB);
-        if (xbox::ui::IsAppModeMemoryLimit(limitMiB))
-            bootlog("ds_boot: App Mode memory limit %llu MiB (under 2048 MiB); Home shows the warning", static_cast<unsigned long long>(limitMiB));
-    } catch (...) {
-        bootlog("ds_boot: MemoryManager::AppMemoryUsageLimit unavailable; App Mode warning off");
-    }
     load_des_ini();
     persist_preferences(); /* normalize values and consume one-shot safe-mode flag */
 }
@@ -2124,6 +2115,9 @@ DWORD WINAPI XboxShell::guest_thread_entry(void* self) {
     }
 }
 
+/* Round 77: the telemetry worker publishes the App Mode limit (MiB, 0 = not known yet); the UI thread applies it. */
+static std::atomic<uint64_t> g_appMemoryLimitMiB{0};
+
 /* This worker owns no XboxShell pointer: teardown may time out without leaving
  * it dereferencing a destroyed view. MemoryManager can block, so never invoke
  * it from the CoreWindow/present thread. No affinity API is assumed available
@@ -2142,6 +2136,7 @@ static DWORD WINAPI memory_telemetry_thread(void* stop_handle) {
         try {
             uint64_t usage = winrt::Windows::System::MemoryManager::AppMemoryUsage();
             uint64_t limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
+            g_appMemoryLimitMiB.store(limit >> 20, std::memory_order_relaxed);
             if (usage > peak) peak = usage;
             unsigned level = peak >= 4608ull * 1024 * 1024 ? 2 :
                              peak >= 4096ull * 1024 * 1024 ? 1 : 0;
@@ -2186,7 +2181,16 @@ void XboxShell::Run() {
      * runs the guard's healthy-frame timer until the guest returns. */
     try {
         uint64_t lastLogMs = 0;
+        bool appModeApplied = false;   /* Round 77: App Mode warning, applied once on the UI thread */
         while (!m_quit) {
+            if (!appModeApplied) {
+                if (uint64_t const mib = g_appMemoryLimitMiB.load(std::memory_order_relaxed)) {
+                    appModeApplied = true;
+                    m_ui.SetAppMemoryLimitMiB(mib);
+                    if (xbox::ui::IsAppModeMemoryLimit(mib))
+                        bootlog("ds_boot: App Mode memory limit %llu MiB (under 2048 MiB); Home shows the warning", static_cast<unsigned long long>(mib));
+                }
+            }
             m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
 
             if (m_launched) {
