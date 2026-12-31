@@ -1,0 +1,49 @@
+name: Promote Verified Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Target release tag (e.g. v1.0)"
+        required: true
+        type: string
+      source_tag:
+        description: "Source release tag to copy DemonSoulsXbox.msix and .cer from"
+        required: true
+        default: "xbox-rolling"
+        type: string
+      expected_msix_sha256:
+        description: "Optional SHA-256 of DemonSoulsXbox.msix to verify before upload"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified assets from source release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          EXPECTED_SHA: ${{ inputs.expected_msix_sha256 }}
+        run: |
+          mkdir -p /tmp/release-assets
+          gh release download "$SOURCE_TAG"             --repo "${{ github.repository }}"             -p "DemonSoulsXbox.msix"             -p "DemonSoulsXbox.cer"             -D /tmp/release-assets
+          ls -lh /tmp/release-assets
+          ACTUAL_SHA=$(sha256sum /tmp/release-assets/DemonSoulsXbox.msix | awk '{print $1}')
+          echo "DemonSoulsXbox.msix SHA-256: $ACTUAL_SHA"
+          if [ -n "$EXPECTED_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: SHA-256 mismatch! expected=$EXPECTED_SHA actual=$ACTUAL_SHA" >&2
+            exit 1
+          fi
+
+      - name: Upload assets to target release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          gh release upload "$TARGET_TAG"             /tmp/release-assets/DemonSoulsXbox.msix             /tmp/release-assets/DemonSoulsXbox.cer             --repo "${{ github.repository }}"             --clobber
