@@ -522,6 +522,7 @@ static void bgm_note(const char* what, int fd, const char* path)
 static const char* s_mods_root = nullptr;
 static const char* s_lang_root = nullptr;     /* DES_LANG_DIR: the built-in Arabic overlay */
 static int         s_mods_probed = 0;
+static int         s_cache_synced = 0;      /* Round 75: DES_MODS_CACHE_SYNCED == "1" (see mods_cache_block) */
 static unsigned    s_mods_total = 0;
 static unsigned    s_lang_total = 0;
 /* One "has files" cache per overlay root, so DES_MODS_DIR and DES_LANG_DIR never share an answer. -1 = not scanned. */
@@ -581,11 +582,16 @@ static void mods_probe(void)
     if (e && *e) s_mods_root = e;
     const char* l = getenv("DES_LANG_DIR");
     if (l && *l) s_lang_root = l;
+    /* Round 75: XboxShell sets this to "1" only after it has checked that /dev_hdd1/cache matches the current
+     * language overlay and mods (hdd1_cache_stamp.h). Any other value keeps the refusal below. */
+    const char* sync = getenv("DES_MODS_CACHE_SYNCED");
+    s_cache_synced = sync && sync[0] == '1' && sync[1] == 0;
 }
 
 static void mods_reset_probe_for_test(void)
 {
     s_mods_probed = 0;
+    s_cache_synced = 0;
     s_mods_root = nullptr;
     s_lang_root = nullptr;
     s_mods_has.store(-1);
@@ -600,6 +606,7 @@ static inline int mods_cache_block(const char* gpath)
 {
     if (!s_mods_probed) mods_probe();
     if (!s_mods_root && !s_lang_root) return 0;       /* both unset: one branch, nothing else */
+    if (s_cache_synced) return 0;                     /* Round 75: the cache was checked against these overlays */
     int refused = 0;
     if (s_mods_root) refused = mods_cache_refused(s_mods_root, gpath, mods_root_has_files, nullptr);
     if (!refused && s_lang_root) refused = mods_cache_refused(s_lang_root, gpath, lang_root_has_files, nullptr);

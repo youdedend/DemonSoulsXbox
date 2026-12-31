@@ -29,6 +29,7 @@
 #define PS3RECOMP_RSX_RENDER_PIPE_H
 
 #include <stdint.h>
+#include <stdlib.h>   /* getenv: DES_RENDER_PRIO */
 #include <string.h>
 
 #ifdef _WIN32
@@ -139,6 +140,12 @@ static DWORD WINAPI rp_thread_entry(LPVOID arg) { rp_consumer_loop((RenderPipe*)
 static void* rp_thread_entry(void* arg) { rp_consumer_loop((RenderPipe*)arg); return NULL; }
 #endif
 
+/* DES_RENDER_PRIO policy (pure, so the host tests can check it): 1 unless the variable is exactly "0". */
+static inline int rp_render_prio_wanted(const char* env)
+{
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
 /* threaded=0 gives the synchronous path (no thread, rp_submit runs inline). */
 static inline int rp_init(RenderPipe* p, int threaded, rp_run_fn run, void* ctx)
 {
@@ -158,6 +165,13 @@ static inline int rp_init(RenderPipe* p, int threaded, rp_run_fn run, void* ctx)
 #ifdef _WIN32
     p->th = CreateThread(NULL, 1u << 20, rp_thread_entry, p, 0, NULL);
     if (!p->th) return 0;
+#if defined(PS3RECOMP_UWP)
+    /* Xbox only: render_frame runs 6-7 ms a frame in the heaviest scenes, so the render thread goes one step up,
+     * as gcm_pump_thread does. Zero inversion risk: rp_consumer_loop waits only on cv_job, never on an SPU ticket
+     * lock or in a spin, and runs each job with the mutex released. DES_RENDER_PRIO=0 keeps NORMAL. */
+    if (rp_render_prio_wanted(getenv("DES_RENDER_PRIO")))
+        SetThreadPriority(p->th, THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
 #else
     if (pthread_create(&p->th, NULL, rp_thread_entry, p) != 0) return 0;
 #endif

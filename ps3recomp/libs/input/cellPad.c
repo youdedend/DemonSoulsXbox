@@ -44,6 +44,7 @@
 #include "ps3emu/host_input.h"            /* keyboard/mouse state from the window */
 #include "ps3_sdl_lock.h"                  /* SDL is also pumped by the window thread */
 #include "../video/rsx_menu.h"             /* L3+R3 menu state shared with rsx_hud.c */
+#include "../video/des_live_visuals.h"     /* Round 75: live display state (defined below, read by the renderer) */
 #include "pad_input_map.h"                /* PS3_INPUT_MAP: keyboard/mouse/controller bindings */
 #include "modmenu_input.h"                /* Demon's Souls mod menu (DES_MODMENU): chord, stale buttons, menu edges */
 extern unsigned long long ps3_qpc_us(void);   /* cellGcmSys.c: the shared log clock (us) */
@@ -350,6 +351,80 @@ static void pad_rumble_levels(u8 small_on, u8 large, int pct, u16* lo, u16* hi)
     *hi = (u16)(h > 65535ul ? 65535ul : h);
 }
 
+/* ---- Round 75: live visuals (the L3+Select Display page). One definition, here: see ../video/des_live_visuals.h.
+ * A short lock guards the struct. Holders only copy a few ints, so a spin is enough. */
+#if defined(_WIN32)
+static volatile LONG s_dlv_lock;
+#define DLV_LOCK()   while (InterlockedCompareExchange(&s_dlv_lock, 1, 0) != 0) YieldProcessor()
+#define DLV_UNLOCK() InterlockedExchange(&s_dlv_lock, 0)
+#else
+#include <stdatomic.h>
+static atomic_int s_dlv_lock;
+#define DLV_LOCK()   while (atomic_exchange_explicit(&s_dlv_lock, 1, memory_order_acquire) != 0) ;
+#define DLV_UNLOCK() atomic_store_explicit(&s_dlv_lock, 0, memory_order_release)
+#endif
+static DesLiveVisuals s_dlv;        /* guarded by s_dlv_lock */
+static uint32_t       s_dlv_ver;    /* guarded by s_dlv_lock; bumped by every init and set */
+
+static void dlv_defaults(DesLiveVisuals* d)
+{
+    memset(d, 0, sizeof *d);
+    d->gamma_pct = 100;   /* 1.00 */
+    d->hud = 2;           /* full slab, the stock default */
+}
+
+void des_live_visuals_init(int color, int aa, int sharpen, int gamma_pct, int fractured, int hud)
+{
+    DLV_LOCK();
+    s_dlv.initialized = 1;
+    s_dlv.color      = des_live_clamp(color, 0, 7);
+    s_dlv.aa         = des_live_clamp(aa, 0, 1);
+    s_dlv.sharpen    = des_live_clamp(sharpen, 0, 3);
+    s_dlv.gamma_pct  = des_live_clamp(gamma_pct, 50, 200);
+    s_dlv.fractured  = des_live_clamp(fractured, 0, 1);
+    s_dlv.hud        = des_live_clamp(hud, 0, 2);
+    s_dlv_ver++;
+    DLV_UNLOCK();
+}
+
+int des_live_visuals_get(DesLiveVisuals* out, uint32_t* ver_out)
+{
+    int ok;
+    DLV_LOCK();
+    ok = s_dlv.initialized;
+    if (out) {
+        if (ok) *out = s_dlv;
+        else dlv_defaults(out);
+    }
+    if (ver_out) *ver_out = s_dlv_ver;
+    DLV_UNLOCK();
+    return ok;
+}
+
+void des_live_visuals_set(const DesLiveVisuals* in)
+{
+    if (!in) return;
+    DLV_LOCK();
+    s_dlv.initialized = 1;
+    s_dlv.color      = des_live_clamp(in->color, 0, 7);
+    s_dlv.aa         = des_live_clamp(in->aa, 0, 1);
+    s_dlv.sharpen    = des_live_clamp(in->sharpen, 0, 3);
+    s_dlv.gamma_pct  = des_live_clamp(in->gamma_pct, 50, 200);
+    s_dlv.fractured  = des_live_clamp(in->fractured, 0, 1);
+    s_dlv.hud        = des_live_clamp(in->hud, 0, 2);
+    s_dlv_ver++;
+    DLV_UNLOCK();
+}
+
+int des_live_visuals_fractured(void)
+{
+    int f;
+    DLV_LOCK();
+    f = s_dlv.initialized ? s_dlv.fractured : -1;
+    DLV_UNLOCK();
+    return f;
+}
+
 /* ---------------------------------------------------------------------------
  * XInput backend
  * -----------------------------------------------------------------------*/
@@ -494,10 +569,13 @@ static int pad_camera_invert(const char* name)
     return *cached;
 }
 /* DES_FRACTURED=1: the left stick is inverted on X, and the right stick's X
- * inversion is toggled. Same parsing as pad_camera_invert(). */
+ * inversion is toggled. Same parsing as pad_camera_invert(). Round 75: once the live visuals are initialised
+ * (rsx_d3d12_on_game_launch), the Display page's Fractured Mode decides, so the sticks mirror at once. */
 static int pad_fractured_mode(void)
 {
     static int fractured = -1;
+    const int live = des_live_visuals_fractured();
+    if (live >= 0) return live;
     if (fractured < 0) {
         const char* e = getenv("DES_FRACTURED");
         /* Same rule as rsx_post_parse_fractured(): "1" or a case-insensitive "on". */

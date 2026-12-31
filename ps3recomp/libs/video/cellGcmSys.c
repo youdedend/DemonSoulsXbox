@@ -357,6 +357,7 @@ static volatile LONG s_user_command = 0;
 static volatile LONG64 s_user_pending = 0;
 #define GCM_USER_PENDING_STORE(value) InterlockedExchange64(&s_user_pending, (LONG64)(value))
 #define GCM_USER_PENDING_TAKE() ((u64)InterlockedExchange64(&s_user_pending, 0))
+#define GCM_USER_PENDING_PEEK() (s_user_pending != 0)   /* plain read: a hint for the empty fast path only */
 #else
 #include <stdatomic.h>
 static atomic_uint s_user_command = 0;
@@ -364,6 +365,7 @@ static atomic_uint s_user_command = 0;
 static _Atomic(u64) s_user_pending = 0;
 #define GCM_USER_PENDING_STORE(value) atomic_store(&s_user_pending, (value))
 #define GCM_USER_PENDING_TAKE() atomic_exchange(&s_user_pending, 0)
+#define GCM_USER_PENDING_PEEK() (atomic_load_explicit(&s_user_pending, memory_order_relaxed) != 0)
 #endif
 
 /* Tile configuration (up to 15 tiles, 8 commonly used) */
@@ -854,6 +856,7 @@ static HANDLE s_gcm_pump_ev = NULL;
 static void gcm_pump_wake(void) { if (s_gcm_pump_ev) SetEvent(s_gcm_pump_ev); }
 #define GCM_PENDING_SET(bits)  (InterlockedOr(&s_gcm_pending, (bits)), gcm_pump_wake())
 #define GCM_PENDING_TAKE()     InterlockedExchange(&s_gcm_pending, 0)
+#define GCM_PENDING_PEEK()     (s_gcm_pending != 0)
 static volatile LONG s_gcm_pumping = 0;
 #define GCM_PUMP_TRY_ENTER() (InterlockedCompareExchange(&s_gcm_pumping, 1, 0) == 0)
 #define GCM_PUMP_LEAVE()     InterlockedExchange(&s_gcm_pumping, 0)
@@ -862,6 +865,7 @@ static volatile LONG s_gcm_pumping = 0;
 static atomic_int s_gcm_pending = 0;
 #define GCM_PENDING_SET(bits)  atomic_fetch_or(&s_gcm_pending, (bits))
 #define GCM_PENDING_TAKE()     atomic_exchange(&s_gcm_pending, 0)
+#define GCM_PENDING_PEEK()     (atomic_load_explicit(&s_gcm_pending, memory_order_relaxed) != 0)
 static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
 #define GCM_PUMP_TRY_ENTER() (!atomic_flag_test_and_set_explicit(&s_gcm_pumping, memory_order_acquire))
 #define GCM_PUMP_LEAVE()     atomic_flag_clear_explicit(&s_gcm_pumping, memory_order_release)
@@ -939,6 +943,10 @@ void* ppu_gcm_wait_pump(void (**pump)(void))
 static void ppu_gcm_pump_body(void);
 void ppu_gcm_pump(void)
 {
+    /* Empty fast path: nothing pending means the body would take nothing, so skip the wait bookkeeping and the
+     * atomic exchanges. A relaxed peek, as gcm_pump_thread makes before it calls in (a flip or vblank set after
+     * the peek is taken by the next pump, the same as a set after the take). */
+    if (!GCM_PENDING_PEEK() && !GCM_USER_PENDING_PEEK()) return;
     PpuWaitTok _k = ppu_wait_begin();
     ppu_gcm_pump_body();
     ppu_wait_end(_k, PPUW_PUMP);

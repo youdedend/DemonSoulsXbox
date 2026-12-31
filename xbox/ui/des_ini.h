@@ -41,11 +41,11 @@ struct DesField {
 inline const std::vector<DesField>& DesFields() {
     static const std::vector<DesField> fields = [] {
         std::vector<DesField> f;
-        f.push_back({"DES_RES", "Internal Resolution", "auto",
+        f.push_back({"DES_RES", "Internal Resolution", "1080p",
             "Internal D3D12 render scale. Auto keeps native 720p (1.0x). 1080p (1.5x), 1440p (2.0x) and 4K (3.0x) upscale 3D rendering cleanly.", true,
             {{"auto", "Auto (720p Native)"}, {"720p", "720p (1.0x)"}, {"1080p", "1080p (1.5x)"},
              {"1440p", "1440p (2.0x)"}, {"4k", "4K (3.0x)"}}});
-        f.push_back({"DES_60FPS", "Frame Rate Target", "0",
+        f.push_back({"DES_60FPS", "Frame Rate Target", "1",
             "30 FPS matches original PS3 pacing. 60 FPS enables adaptive real-time 60 Hz timestep scaling.", true,
             {{"0", "30 FPS (Original)"}, {"1", "60 FPS (Adaptive)"}}});
         f.push_back({"DES_VSYNC", "Vertical Sync", "1",
@@ -87,10 +87,10 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"PS3_NO_SAIL", "Intro & FMV Cutscenes", "1",
             "Skip bypasses pre-rendered SAIL video streams for instant title entry. Enable plays FMV movies.", true,
             {{"1", "Skip (Fast Boot)"}, {"0", "Enable"}}});
-        f.push_back({"DES_HUD", "Performance Telemetry HUD", "2",
+        f.push_back({"DES_HUD", "Performance Telemetry HUD", "1",
             "Controls the in-game top-left overlay: OFF for clean immersion, FPS Only for minimal counter, or Full Telemetry.", true,
             {{"0", "OFF"}, {"1", "FPS Pill Only"}, {"2", "Full Telemetry"}}});
-        f.push_back({"DES_MODMENU", "In-Game Mod Menu", "0",
+        f.push_back({"DES_MODMENU", "In-Game Mod Menu", "1",
             "Hold SELECT + L3 in-game to open the Liquid Glass Mod Menu (World Tendency, Teleport, Items, Enemy Spawn, Cheats). Applies at next launch.", true,
             {{"0", "OFF"}, {"1", "ON (SELECT + L3)"}}});
         /* Round 64: four Gameplay & QoL settings, already consumed (project/launcher, project/ds_modmenu.cpp,

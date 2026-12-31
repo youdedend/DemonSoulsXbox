@@ -27,6 +27,7 @@
 #include "rsx_hud.h"
 #include "rsx_hud_font.h"
 #include "rsx_menu.h"   /* L3+R3 overlay state (owned by cellPad.c) */
+#include "des_live_visuals.h"   /* Round 75: the Display page sets the HUD mode live */
 
 #define HUD_MAX_VERTS 1536                 /* 6 verts/quad: glass slabs + glyphs */
 /* Round 44: triple-buffered vertex slots. A pass writes slot N while the GPU may still read slot N-1 or N-2;
@@ -434,13 +435,22 @@ void rsx_hud_pass(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
     else
         snprintf(l0, sizeof l0, "FPS  --.-");
 
-    /* des.ini DES_HUD: 0 = stats hidden (only L3+R3 quick menu if open), 1 = FPS pill, 2 (default) = full slab. */
-    static int hud_mode = -1;
-    if (hud_mode < 0) {
-        const char* e = getenv("DES_HUD");
-        if (e && *e == '0') hud_mode = 0;
-        else if (e && *e == '1') hud_mode = 1;
-        else hud_mode = 2;
+    /* HUD mode: 0 = stats hidden (only L3+R3 quick menu if open), 1 = FPS pill, 2 (default) = full slab.
+     * Round 75: the live value (the L3+Select Display page) once the launch has set it, read on every pass, so a
+     * change shows on the next frame. Before that, the des.ini DES_HUD rule, as before. */
+    static int hud_env = -1;
+    DesLiveVisuals lv;
+    int hud_mode;
+    if (des_live_visuals_get(&lv, NULL)) {
+        hud_mode = lv.hud;
+    } else {
+        if (hud_env < 0) {
+            const char* e = getenv("DES_HUD");
+            if (e && *e == '0') hud_env = 0;
+            else if (e && *e == '1') hud_env = 1;
+            else hud_env = 2;
+        }
+        hud_mode = hud_env;
     }
     if (hud_mode == 0 && !g_rsx_menu.open) return;
 

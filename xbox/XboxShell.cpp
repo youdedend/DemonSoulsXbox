@@ -59,6 +59,7 @@
 
 #include "XboxShell.h"
 #include "xbox_paths.h"  /* game/storage root policy, host-tested */
+#include "hdd1_cache_stamp.h"  /* Round 75: /dev_hdd1/cache stamp (pure, host-tested) */
 
 #include "../ps3recomp/libs/audio/cellAudio.h" /* XAudio2 PLM lifecycle hooks */
 #include "../ps3recomp/libs/input/cellPad.h"  /* cellPad_silence_all_rumble (PLM) */
@@ -2113,6 +2114,9 @@ DWORD WINAPI XboxShell::guest_thread_entry(void* self) {
     }
 }
 
+/* Round 77: the telemetry worker publishes the App Mode limit (MiB, 0 = not known yet); the UI thread applies it. */
+static std::atomic<uint64_t> g_appMemoryLimitMiB{0};
+
 /* This worker owns no XboxShell pointer: teardown may time out without leaving
  * it dereferencing a destroyed view. MemoryManager can block, so never invoke
  * it from the CoreWindow/present thread. No affinity API is assumed available
@@ -2131,6 +2135,7 @@ static DWORD WINAPI memory_telemetry_thread(void* stop_handle) {
         try {
             uint64_t usage = winrt::Windows::System::MemoryManager::AppMemoryUsage();
             uint64_t limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
+            g_appMemoryLimitMiB.store(limit >> 20, std::memory_order_relaxed);
             if (usage > peak) peak = usage;
             unsigned level = peak >= 4608ull * 1024 * 1024 ? 2 :
                              peak >= 4096ull * 1024 * 1024 ? 1 : 0;
@@ -2175,7 +2180,16 @@ void XboxShell::Run() {
      * runs the guard's healthy-frame timer until the guest returns. */
     try {
         uint64_t lastLogMs = 0;
+        bool appModeApplied = false;   /* Round 77: App Mode warning, applied once on the UI thread */
         while (!m_quit) {
+            if (!appModeApplied) {
+                if (uint64_t const mib = g_appMemoryLimitMiB.load(std::memory_order_relaxed)) {
+                    appModeApplied = true;
+                    m_ui.SetAppMemoryLimitMiB(mib);
+                    if (xbox::ui::IsAppModeMemoryLimit(mib))
+                        bootlog("ds_boot: App Mode memory limit %llu MiB (under 2048 MiB); Home shows the warning", static_cast<unsigned long long>(mib));
+                }
+            }
             m_window.Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
 
             if (m_launched) {
@@ -2609,9 +2623,12 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     char crcHex[16];
     snprintf(crcHex, sizeof crcHex, "%08x", static_cast<unsigned>(packCrc));
     /* ar=<0|1>|pad=<xbox|ps3> keeps the four combinations (en/ar) x (xbox/ps3) apart: a switch rebuilds or hits cache. */
-    std::string const stamp = std::string(crcHex) + "|" + sourceId + "|" +
-                              std::to_string(arabic_source_size(isoPath, usrdir, root)) +
-                              (wantArabic ? "|ar=1" : "|ar=0") + (wantXboxButtons ? "|pad=xbox" : "|pad=ps3");
+    /* The stamp names the build that was actually written, so a fallback build (Xbox buttons dropped) is keyed as pad=ps3. */
+    auto stampFor = [&](bool xbox) {
+        return std::string(crcHex) + "|" + sourceId + "|" + std::to_string(arabic_source_size(isoPath, usrdir, root)) +
+               (wantArabic ? "|ar=1" : "|ar=0") + (xbox ? "|pad=xbox" : "|pad=ps3");
+    };
+    std::string stamp = stampFor(wantXboxButtons);
 
     /* Cache hit: the stamp matches, and the file this mode writes (menu.drb with Arabic, else menu.tpf) is there. */
     std::vector<uint8_t> have;
@@ -2635,26 +2652,40 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     /* A stale stamp is emptied first, so an interrupted build never matches on the next launch (an empty stamp never does). */
     app_write_bytes(langW + L"\\PACK_STAMP.txt", std::vector<uint8_t>());
 
+    auto build = [&](xbox::arabic::PatchOptions const& o, xbox::arabic::PatchResult& r, std::string& e) -> bool {
+        if (isoPath.empty())
+            return xbox::arabic::BuildArabicOverlay(pack, folder_source(usrdir, root), overlay_writer(langW), o, r, &e);
+        ppu_iso iso;
+        std::memset(&iso, 0, sizeof iso);
+        char const* dkey = getenv("PS3_ISO_DKEY");
+        const int st = ppu_iso_open_file(&iso, isoPath.c_str(), (dkey && *dkey) ? dkey : nullptr);
+        bool built = false;
+        if (st != PPU_ISO_OK) {
+            e = "image open status " + std::to_string(st);
+        } else {
+            built = xbox::arabic::BuildArabicOverlay(pack, xbox::arabic::MakeIsoSourceReader(&iso),
+                                                     overlay_writer(langW), o, r, &e);
+        }
+        ppu_iso_close(&iso);   /* always, also after a failed open */
+        return built;
+    };
+
     xbox::arabic::PatchOptions opt;
     opt.applyArabic = wantArabic;
     opt.xboxButtons = wantXboxButtons;
     xbox::arabic::PatchResult res;
     std::string err;
-    bool ok = false;
-    if (!isoPath.empty()) {
-        ppu_iso iso;
-        std::memset(&iso, 0, sizeof iso);
-        char const* dkey = getenv("PS3_ISO_DKEY");
-        const int st = ppu_iso_open_file(&iso, isoPath.c_str(), (dkey && *dkey) ? dkey : nullptr);
-        if (st != PPU_ISO_OK) {
-            err = "image open status " + std::to_string(st);
-        } else {
-            ok = xbox::arabic::BuildArabicOverlay(pack, xbox::arabic::MakeIsoSourceReader(&iso),
-                                                  overlay_writer(langW), opt, res, &err);
-        }
-        ppu_iso_close(&iso);   /* always, also after a failed open */
-    } else {
-        ok = xbox::arabic::BuildArabicOverlay(pack, folder_source(usrdir, root), overlay_writer(langW), opt, res, &err);
+    bool ok = build(opt, res, err);
+    if (!ok && wantArabic && wantXboxButtons) {
+        /* A texture the Xbox button patch does not understand must never take the Arabic translation down with it:
+         * retry the text alone. The stamp then reads pad=ps3, and the next launch tries the buttons again. */
+        bootlog("ds_boot: Xbox button patch failed (%s); retrying Arabic text only",
+                err.empty() ? "build failed" : err.c_str());
+        opt.xboxButtons = false;
+        res = xbox::arabic::PatchResult{};
+        err.clear();
+        stamp = stampFor(false);
+        ok = build(opt, res, err);
     }
     if (!ok) {
         bootlog("ds_boot: Arabic overlay FAILED: %s; launching English", err.empty() ? "build failed" : err.c_str());
@@ -2666,8 +2697,123 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     }
     outLangDir = langDir;
     bootlog("ds_boot: overlay built -> %s (ar=%d pad=%s, %zu files, %zu strings)", langDir.c_str(), wantArabic ? 1 : 0,
-            wantXboxButtons ? "xbox" : "ps3", res.written.size(), res.strChanged[0] + res.strChanged[1]);
+            opt.xboxButtons ? "xbox" : "ps3", res.written.size(), res.strChanged[0] + res.strChanged[1]);
     return true;
+}
+
+} // namespace
+
+namespace {
+
+/* ---- Round 75: /dev_hdd1/cache reuse (xbox/hdd1_cache_stamp.h holds the pure stamp) ----
+ * The stamp file sits beside the cache. Only AppContainer-legal calls: FindFirstFileExFromAppW, FindNextFileW,
+ * FindClose, DeleteFileFromAppW, and the CreateFile2FromAppW helpers (app_read_capped / app_write_bytes). */
+constexpr wchar_t kHdd1StampName[] = L"DES_OVERLAY_STAMP.txt";
+constexpr int kHdd1ModsMaxDepth = 8;
+constexpr size_t kHdd1ModsMaxFiles = 4096;
+
+/* Lists every regular file under root\rel into out. A missing folder is an empty tree. False when a folder cannot be
+ * listed or a limit is hit: the stamp is then untrusted, and the cache is treated as stale. */
+bool hdd1_walk_mods(std::wstring const& root, std::wstring const& rel, int depth,
+                    std::vector<xbox::hdd1::ModFileEntry>& out) {
+    if (depth > kHdd1ModsMaxDepth) return false;
+    std::wstring const dir = rel.empty() ? root : root + L"\\" + rel;
+    WIN32_FIND_DATAW fd{};
+    HANDLE const find = FindFirstFileExFromAppW((dir + L"\\*").c_str(), FindExInfoBasic, &fd,
+        FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) {
+        DWORD const err = GetLastError();
+        return depth == 0 && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND);
+    }
+    bool ok = true;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring const sub = rel.empty() ? std::wstring(fd.cFileName) : rel + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!hdd1_walk_mods(root, sub, depth + 1, out)) { ok = false; break; }
+            continue;
+        }
+        if (out.size() >= kHdd1ModsMaxFiles) { ok = false; break; }
+        xbox::hdd1::ModFileEntry e;
+        e.rel = ws2s(sub);
+        e.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        e.mtime = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        out.push_back(std::move(e));
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return ok;
+}
+
+/* Deletes every regular file directly inside cacheDir (index.dat, 00, 01, the stamp, ...). Subfolders are kept.
+ * True when no delete failed. A file that is already gone counts as deleted. */
+bool hdd1_clear_cache_files(std::wstring const& cacheDir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE const find = FindFirstFileExFromAppW((cacheDir + L"\\*").c_str(), FindExInfoBasic, &fd,
+        FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!DeleteFileFromAppW((cacheDir + L"\\" + fd.cFileName).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            ok = false;
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return ok;
+}
+
+/* Decides whether /dev_hdd1/cache may be reused, and sets DES_MODS_CACHE_SYNCED for ppu_fs.cpp:
+ *   "1"  the cache is valid for the current language overlay and mods (kept, or cleared and re-stamped);
+ *   "0"  it is not known to be valid. ppu_fs.cpp keeps refusing /dev_hdd1/cache reads (the old behaviour). */
+void hdd1_cache_sync(std::string const& hdd1Root, std::string const& gameId) {
+    _putenv_s("DES_MODS_CACHE_SYNCED", "0");   /* fail-safe until the check below has passed */
+    if (hdd1Root.empty()) {
+        bootlog("ds_boot: hdd1 cache sync skipped (no PS3_HDD1_ROOT)");
+        return;
+    }
+    std::string const cacheDir = hdd1Root + "\\cache";
+    if (!mkdirs(cacheDir)) {
+        bootlog("ds_boot: hdd1 cache sync FAILED: cannot create %s; overlay cache reads stay refused", cacheDir.c_str());
+        return;
+    }
+    std::wstring const cacheW = s2w(cacheDir);
+    std::wstring const stampPath = cacheW + L"\\" + kHdd1StampName;
+
+    /* The inputs: the language overlay's PACK_STAMP.txt, and every file under DES_MODS_DIR. */
+    bool langSet = false;
+    std::string langStamp;
+    char const* const ld = getenv("DES_LANG_DIR");
+    if (ld && *ld) {
+        langSet = true;
+        std::vector<uint8_t> b;
+        if (app_read_capped(s2w(ld) + L"\\PACK_STAMP.txt", b, 4096)) langStamp.assign(b.begin(), b.end());
+    }
+    std::vector<xbox::hdd1::ModFileEntry> mods;
+    bool modsOk = true;
+    char const* const md = getenv("DES_MODS_DIR");
+    if (md && *md) modsOk = hdd1_walk_mods(s2w(md), std::wstring(), 0, mods);
+    std::string const expected = xbox::hdd1::BuildHdd1CacheStamp(langSet, langStamp, mods, gameId);
+
+    std::vector<uint8_t> have;
+    bool const matched = modsOk && app_read_capped(stampPath, have, 65536) &&
+                         xbox::hdd1::Hdd1CacheStampMatches(expected, std::string(have.begin(), have.end()));
+    if (matched) {
+        _putenv_s("DES_MODS_CACHE_SYNCED", "1");
+        bootlog("ds_boot: hdd1 cache synced (fast boot)");
+        return;
+    }
+
+    /* First launch, or a mod, language or game change: clear the cache, then write the new stamp. The stamp is written
+     * only after the clear succeeded, so a half-cleared cache never carries a valid stamp. */
+    bool const cleared = modsOk && hdd1_clear_cache_files(cacheW);
+    bool const wrote = cleared && app_write_bytes(stampPath, std::vector<uint8_t>(expected.begin(), expected.end()));
+    if (cleared && wrote) {
+        _putenv_s("DES_MODS_CACHE_SYNCED", "1");
+        bootlog("ds_boot: hdd1 cache invalidated for overlay change (one-time rebuild)");
+    } else {
+        bootlog("ds_boot: hdd1 cache sync FAILED (mods %s, clear %s, stamp %s); overlay cache reads stay refused",
+                modsOk ? "ok" : "unreadable", cleared ? "ok" : "failed", wrote ? "ok" : "not written");
+    }
 }
 
 } // namespace
@@ -2704,6 +2850,12 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     g_runtimeLogReady.store(true);
     export_install_font_path();   /* DES_MODMENU_FONT from the package root; des.ini below may override */
     apply_ini(F + "\\des.ini");
+    /* First-launch defaults (Round 77). def() only fills keys des.ini left unset, so a user value always wins. */
+    def("DES_RES", "1080p");
+    def("DES_60FPS", "1");
+    def("DES_HUD", "1");
+    def("DES_MODMENU", "1");
+    _putenv_s("DES_INI_PATH", (F + "\\des.ini").c_str());   /* Display page Save target */
     rsx_d3d12_on_game_launch();   /* DES_RES / DES_TEXPACK* now see the des.ini values */
     /* The runtime's default 64-KiB stdio buffers would hide the latest guest
      * lines from Device Portal until its timer fires. These shared log handles
@@ -2740,6 +2892,8 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     /* An image is the disc: its VFS root is the folder that holds it. A folder EBOOT keeps the old rule. */
     std::string const vfs_root = !isoPath.empty() ? xbox::paths::ParentPath(isoPath)
                                                   : xbox::paths::VfsRootForEboot(eboot_path);
+    /* Round 75: the game identity for the hdd1 cache stamp (the same rule as the Arabic overlay stamp). */
+    std::string const sourceIdForCache = isoPath.empty() ? vfs_root : isoPath;
     bootlog("ds_boot: storage root = %s; EBOOT VFS root = %s",
             root_base.c_str(), vfs_root.c_str());
     def("PS3_HDD0_ROOT", (root_base + "\\hdd0").c_str());
@@ -2781,11 +2935,8 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
     for (char const* k : { "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT" }) {
         char const* d = getenv(k);
         if (!d || !*d) continue;
-        if (!strcmp(k, "PS3_HDD1_ROOT")) {
-            /* No recursive delete through the shim: the cache is recreated lazily. */
-            std::string cache = std::string(d) + "\\cache";
-            remove((cache + "\\index.dat").c_str());
-        }
+        /* Round 75: the hdd1 cache is no longer deleted on every launch. hdd1_cache_sync (after the mods folder is
+         * known) keeps it when its stamp still matches, and clears it only when the overlay inputs changed. */
         if (!mkdirs(d)) bootlog("ds_boot: could not create %s", d);
     }
 
@@ -2836,6 +2987,12 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
         const std::string tpDir = m_localRoot + "\\textures";
         CreateDirectoryW(s2w(tpDir).c_str(), NULL);
         def("DES_TEXPACK_DIR", tpDir.c_str());
+    }
+    /* Round 75: decide whether the hdd1 cache survives this launch. It needs DES_LANG_DIR (set above) and
+     * DES_MODS_DIR (resolved just above), so it runs here, before any cellFs call. */
+    {
+        char const* hdd1 = getenv("PS3_HDD1_ROOT");
+        hdd1_cache_sync(hdd1 ? hdd1 : "", sourceIdForCache);
     }
     {
         char const* tp = getenv("DES_TEXPACK_DIR");

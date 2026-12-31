@@ -839,10 +839,13 @@ static void TestMenuTpf(const ArabicPack& pack) {
                 touches = touches || (bx < uint32_t(x0 + 19) && bx + 4 > uint32_t(x0) && by < 423 && by + 4 > 404u);
             onlyCells = onlyCells && touches;
         }
-    for (int x0 : {79, 102}) {
-        const size_t p = (size_t(410 + 4) * 512 + size_t(x0 + 8)) * 4;
-        letterDrawn = letterDrawn || (rgbaOut[p] > 150 && rgbaOut[p + 2] > 120);
-    }
+    // Scan the whole 19x19 label cell: a single probe pixel depends on the exact glyph shape (Round 78 Amiri-Bold).
+    for (int x0 : {79, 102})
+        for (uint32_t y = 404; y < 423; ++y)
+            for (uint32_t x = uint32_t(x0); x < uint32_t(x0 + 19); ++x) {
+                const size_t p = (size_t(y) * 512 + x) * 4;
+                letterDrawn = letterDrawn || (rgbaOut[p] > 150 && rgbaOut[p + 2] > 120);
+            }
     CHECK(onlyCells, "Menu08: only the blocks around the two HUD label cells change");
     CHECK(letterDrawn, "Menu08: the Arabic label letters are drawn in the cream colour");
 
@@ -1666,6 +1669,129 @@ static void TestXboxOverlay(const ArabicPack& pack) {
           "Arabic and Xbox both off: BuildArabicOverlay refuses");
 }
 
+// ---- BC3 mip-chain declarations (round 73). Retail dsfont24 declares mips == 0 with the full chain down to 1x1
+// (that is what BcLevels reads); Menu08 declares one level. A truncated chain must still fail, with its details.
+
+static void TestXboxMipChains(const ArabicPack& pack) {
+    const PackXboxAtlas* f = pack.FindXbox("DSFont24_1000");
+    const PackXboxAtlas* m8 = pack.FindXbox("Menu08");
+    CHECK(f && m8, "mip chains: DSFont24_1000 and Menu08 are both in the pack");
+    if (!f || !m8) return;
+    const size_t level0 = 128 * 128 * 16;                     // BC3 bytes of the 512x512 level 0
+    const size_t level1 = 64 * 64 * 16;
+    const Bytes full = FontTexture();                         // 10 levels, down to 1x1
+    const Bytes top(full.begin(), full.begin() + long(level0));   // level 0 alone
+    std::string err;
+
+    // (a) mips == 0 with the full chain: success, level 0 painted, level 1 updated, far blocks byte-identical
+    {
+        const Bytes tpf = BuildTpf({TestTex{"DSFont24_1000", 5, 0, 512, 512, full}});
+        Bytes out;
+        CHECK(PatchXboxTpf(pack, tpf, {"DSFont24_1000"}, false, out, &err),
+              ("mips 0, full chain: the Xbox font patch succeeds (" + err + ")").c_str());
+        TpfTex mt;
+        const Bytes orig = TexOf(tpf, "DSFont24_1000", mt);
+        const Bytes now = TexOf(out, "DSFont24_1000", mt);
+        if (now.size() != full.size() || orig.size() != full.size()) {
+            CHECK(false, "mips 0, full chain: the patched texture keeps its size");
+        } else {
+            std::vector<uint8_t> dec;
+            Bc3DecodeImage(now.data(), level0, 512, 512, dec, &err);
+            bool painted = true;
+            for (const PackXboxCell& c : f->cells) painted = painted && MeanAlphaError(dec, 512, c) < 40.0;
+            CHECK(painted, "mips 0, full chain: every font cell is painted on level 0");
+            CHECK(std::memcmp(&orig[level0], &now[level0], level1) != 0,
+                  "mips 0, full chain: level 1 carries the change (lower mips updated)");
+        }
+        size_t checked = 0;
+        CHECK(now.size() == full.size() && FarBlockMismatches(orig, now, 512, 512, 10, *f, checked) == 0 && checked > 1000,
+              "mips 0, full chain: far blocks keep their bytes on all 10 mips");
+    }
+
+    // (b) mips == 0 with a single level (only level 0 bytes): success, level 0 painted
+    {
+        const Bytes tpf = BuildTpf({TestTex{"DSFont24_1000", 5, 0, 512, 512, top}});
+        Bytes out;
+        CHECK(PatchXboxTpf(pack, tpf, {"DSFont24_1000"}, false, out, &err),
+              ("mips 0, single level: the Xbox font patch succeeds (" + err + ")").c_str());
+        TpfTex mt;
+        const Bytes now = TexOf(out, "DSFont24_1000", mt);
+        const Bytes orig = TexOf(tpf, "DSFont24_1000", mt);
+        if (now.size() != top.size()) {
+            CHECK(false, "mips 0, single level: the patched texture keeps its size");
+        } else {
+            std::vector<uint8_t> dec;
+            Bc3DecodeImage(now.data(), level0, 512, 512, dec, &err);
+            bool painted = true;
+            for (const PackXboxCell& c : f->cells) painted = painted && MeanAlphaError(dec, 512, c) < 40.0;
+            CHECK(painted, "mips 0, single level: every font cell is painted");
+            size_t checked = 0;
+            CHECK(FarBlockMismatches(orig, now, 512, 512, 1, *f, checked) == 0 && checked > 1000,
+                  "mips 0, single level: far blocks keep their bytes");
+        }
+    }
+
+    // (c) mips == 1 with a single level, as Menu08 stores it: success, level 0 painted
+    {
+        const Bytes tpf = BuildTpf({TestTex{"Menu08", 5, 1, 512, 512, top}});
+        Bytes out;
+        CHECK(PatchXboxTpf(pack, tpf, {"Menu08"}, false, out, &err),
+              ("mips 1, single level (Menu08): the Xbox patch succeeds (" + err + ")").c_str());
+        TpfTex mt;
+        const Bytes now = TexOf(out, "Menu08", mt);
+        if (now.size() != top.size()) {
+            CHECK(false, "mips 1, single level (Menu08): the patched texture keeps its size");
+        } else {
+            std::vector<uint8_t> dec;
+            Bc3DecodeImage(now.data(), level0, 512, 512, dec, &err);
+            bool painted = true;
+            for (const PackXboxCell& c : m8->cells) painted = painted && MeanAlphaError(dec, 512, c) < 40.0;
+            CHECK(painted, "mips 1, single level (Menu08): every Menu08 cell is painted");
+        }
+    }
+
+    // (d) genuine truncation and mismatch still fail, and the message names the atlas and the numbers
+    {
+        const Bytes cut(full.begin(), full.end() - 4);        // the chain ends 4 bytes into its last level
+        const Bytes tpfA = BuildTpf({TestTex{"DSFont24_1000", 5, 10, 512, 512, cut}});
+        Bytes outA;
+        std::string eA;
+        const bool okA = PatchXboxTpf(pack, tpfA, {"DSFont24_1000"}, false, outA, &eA);
+        CHECK(!okA, "truncated chain, mips 10: the patch fails");
+        CHECK(!okA && eA.find("DSFont24_1000") != std::string::npos && eA.find("512x512") != std::string::npos &&
+                  eA.find("mips 10") != std::string::npos && eA.find("past end") != std::string::npos,
+              ("truncated chain, mips 10: the message names the atlas, size, mips and cover (" + eA + ")").c_str());
+
+        const Bytes tpfB = BuildTpf({TestTex{"DSFont24_1000", 5, 0, 512, 512, cut}});
+        Bytes outB;
+        std::string eB;
+        const bool okB = PatchXboxTpf(pack, tpfB, {"DSFont24_1000"}, false, outB, &eB);
+        CHECK(!okB && eB.find("mips 0") != std::string::npos,
+              ("truncated chain, mips 0: fails, and the message carries the declared mips (" + eB + ")").c_str());
+
+        const Bytes prefix(full.begin(), full.begin() + long(349184));   // levels 0-4, exact
+        Bytes extra = prefix;
+        extra.insert(extra.end(), 300, uint8_t(0));                     // 300 bytes more than the chain uses
+        const Bytes tpfC = BuildTpf({TestTex{"DSFont24_1000", 5, 5, 512, 512, extra}});
+        Bytes outC;
+        std::string eC;
+        const bool okC = PatchXboxTpf(pack, tpfC, {"DSFont24_1000"}, false, outC, &eC);
+        CHECK(!okC && eC.find("do not cover") != std::string::npos && eC.find("covered 349184") != std::string::npos,
+              ("mismatch, mips 5 with 300 extra bytes: fails, names what was covered (" + eC + ")").c_str());
+    }
+
+    // (e) trailing alignment padding shorter than the next level is left alone
+    {
+        const Bytes prefix(full.begin(), full.begin() + long(349184));
+        Bytes padded = prefix;
+        padded.insert(padded.end(), 4, uint8_t(0));
+        const Bytes tpf = BuildTpf({TestTex{"DSFont24_1000", 5, 5, 512, 512, padded}});
+        Bytes out;
+        CHECK(PatchXboxTpf(pack, tpf, {"DSFont24_1000"}, false, out, &err),
+              ("mips 5 with 4 bytes of padding: the patch succeeds (" + err + ")").c_str());
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // keep the log complete if a sanitizer aborts the run
     const char* packPath = argc > 1 ? argv[1] : "xbox/Assets/arabic/arabic_pack.bin";
@@ -1691,6 +1817,7 @@ int main(int argc, char** argv) {
     TestFuzzRound69b(loaded);
     TestXboxSection(loaded);
     TestXboxOverlay(loaded);
+    TestXboxMipChains(loaded);
     if (failures) {
         std::printf("\nARABIC PATCHER TEST FAILED (%d of %d)\n", failures, checks);
         return 1;

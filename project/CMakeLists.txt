@@ -774,9 +774,20 @@ endif()
 # game runs at -O1 otherwise (Series S: only 11 of ~140 units are -O2, and HighGraphics, main, ChrInsManThread,
 # ChrProxyThreadMan and Havok stay -O1). Same COMPILE_OPTIONS pattern as the block below. SPU_SOURCES, synth2 and
 # DS_UWP_ISA_FLAGS are not touched. OFF keeps the DS_PPU_O2_UNITS behaviour exactly.
+# DS_PPU_ALL_O3 (Round 74): every lifted PPU unit at -O3 on UWP, the hot DS_PPU_O2_UNITS included. It supersedes
+# DS_PPU_ALL_O2 (the -O2 block is skipped while it is ON). The same COMPILE_OPTIONS pattern, with -ffp-contract=off and
+# DS_PPU_SIMD kept. OFF keeps the DS_PPU_ALL_O2 / DS_PPU_O2_UNITS path exactly.
+option(DS_PPU_ALL_O3 "Build all lifted PPU units at -O3" ${PS3RECOMP_UWP})
+message(STATUS "DS_PPU_ALL_O3=${DS_PPU_ALL_O3}")
 option(DS_PPU_ALL_O2 "Build all lifted PPU units at -O2" ${PS3RECOMP_UWP})
 message(STATUS "DS_PPU_ALL_O2=${DS_PPU_ALL_O2}")
-if(DS_PPU_ALL_O2)
+if(DS_PPU_ALL_O3)
+    if(MSVC)
+        set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "/w;/bigobj${DS_PPU_SIMD};-O3")
+    else()
+        set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-ffp-contract=off${DS_PPU_SIMD};-O3")
+    endif()
+elseif(DS_PPU_ALL_O2)
     if(MSVC)
         set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "/w;/bigobj${DS_PPU_SIMD};-O2")
     else()
@@ -790,11 +801,17 @@ endif()
 # come after the block above, which replaces each file's options.
 set(DS_PPU_O2_UNITS 013 014 015 016 040 056 061 074 075 116 126 CACHE STRING
     "ppu_recomp_NNN.cpp units built at -O2")
+# With DS_PPU_ALL_O3 ON these units stay at -O3 (the loop must not downgrade them to -O2).
+if(DS_PPU_ALL_O3)
+    set(DS_PPU_UNIT_OPT -O3)
+else()
+    set(DS_PPU_UNIT_OPT -O2)
+endif()
 foreach(u IN LISTS DS_PPU_O2_UNITS)
     if(MSVC)
-        set_source_files_properties("${RECOMP_DIR}/ppu_recomp_${u}.cpp" PROPERTIES COMPILE_OPTIONS "/w;/bigobj${DS_PPU_SIMD};-O2")
+        set_source_files_properties("${RECOMP_DIR}/ppu_recomp_${u}.cpp" PROPERTIES COMPILE_OPTIONS "/w;/bigobj${DS_PPU_SIMD};${DS_PPU_UNIT_OPT}")
     else()
-        set_source_files_properties("${RECOMP_DIR}/ppu_recomp_${u}.cpp" PROPERTIES COMPILE_OPTIONS "-w;-ffp-contract=off${DS_PPU_SIMD};-O2")
+        set_source_files_properties("${RECOMP_DIR}/ppu_recomp_${u}.cpp" PROPERTIES COMPILE_OPTIONS "-w;-ffp-contract=off${DS_PPU_SIMD};${DS_PPU_UNIT_OPT}")
     endif()
 endforeach()
 

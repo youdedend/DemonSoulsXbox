@@ -2754,22 +2754,54 @@ inline bool PatchBc3CellsTex(const PackXboxAtlas& atlas, bool skipHud, const Tpf
                              std::string* err) {
     if (tx.fmt != 5 || tx.w % 4 || tx.h % 4 || size_t(tx.w) * tx.h > kMaxTexPixels)
         return detail::Fail(err, "xbox: atlas is not a BC3 texture of whole 4x4 blocks");
-    // the levels the TPF declares (Menu08 has one; dsfont24 has the full chain), and they must use all the data
+    // The levels in the data. mips > 0 declares that many levels (Menu08 has one), at most 16, stopping at 1x1.
+    // mips == 0 is the full chain down to 1x1 (the retail dsfont24 case, as BcLevels reads it): the walk takes
+    // levels until the data is used up or 1x1 is reached. A declared count that leaves data over is retried as the
+    // full chain, which some TPFs store despite the header. Trailing bytes shorter than the next level (alignment
+    // padding) are left as they are. Anything else fails with the details, so the failure names its own cause.
     std::vector<BcLevel> levels;
-    {
-        const uint32_t declared = tx.mips == 0 ? 1 : tx.mips;
+    size_t covered = 0;
+    auto walk = [&](uint32_t maxLevels, bool stopWhenFull, std::vector<BcLevel>& lv, size_t& end) -> bool {
+        lv.clear();
         size_t o = 0;
         uint32_t w = tx.w, h = tx.h;
-        for (uint32_t k = 0; k < declared && k < 16; ++k) {
+        for (uint32_t k = 0; k < maxLevels; ++k) {
             const size_t n = std::max<size_t>(1, (w + 3) / 4) * std::max<size_t>(1, (h + 3) / 4) * 16;
-            if (o > data.size() || n > data.size() - o) return detail::Fail(err, "xbox: mip levels past end");
-            levels.push_back(BcLevel{w, h, uint32_t(o), uint32_t(n)});
+            if (o > data.size() || n > data.size() - o) { end = o; return false; }
+            lv.push_back(BcLevel{w, h, uint32_t(o), uint32_t(n)});
             o += n;
+            if (stopWhenFull && o == data.size()) break;
             if (w == 1 && h == 1) break;
             w = std::max<uint32_t>(1, w / 2);
             h = std::max<uint32_t>(1, h / 2);
         }
-        if (o != data.size()) return detail::Fail(err, "xbox: mip levels do not cover the texture data");
+        end = o;
+        return true;
+    };
+    const std::string where = "xbox: atlas " + atlas.name + " " + std::to_string(tx.w) + "x" +
+                              std::to_string(tx.h) + ", mips " + std::to_string(tx.mips) + ", data " +
+                              std::to_string(data.size()) + " bytes";
+    if (!walk(tx.mips == 0 ? 16u : uint32_t(tx.mips), tx.mips == 0, levels, covered))
+        return detail::Fail(err, (where + ": mip levels past end, covered " + std::to_string(covered)).c_str());
+    if (covered != data.size() && tx.mips > 0) {
+        std::vector<BcLevel> full;
+        size_t fullEnd = 0;
+        if (walk(16, false, full, fullEnd) && fullEnd == data.size()) {
+            levels = std::move(full);
+            covered = fullEnd;
+        }
+    }
+    if (covered != data.size()) {
+        const BcLevel& last = levels.back();
+        const bool more = !(last.w == 1 && last.h == 1);
+        const size_t nextN = more ? std::max<size_t>(1, (std::max<uint32_t>(1, last.w / 2) + 3) / 4) *
+                                        std::max<size_t>(1, (std::max<uint32_t>(1, last.h / 2) + 3) / 4) * 16
+                                  : 0;
+        const size_t rest = data.size() - covered;
+        if (!more || rest >= nextN)
+            return detail::Fail(err, (where + ": mip levels do not cover the texture data, covered " +
+                                      std::to_string(covered) + " bytes in " + std::to_string(levels.size()) +
+                                      " levels").c_str());
     }
     std::vector<uint8_t> prev, prevDirty;   // the previous level's new RGBA and its changed pixels
     uint32_t pw = 0, ph = 0;

@@ -5,11 +5,12 @@ The pack holds ONLY:
   * the community Arabic text (ar_text.json, logical order) shaped with upstream arshape.py, exactly as
     apply_ar.to_game() shapes it when no width is given, plus the EXTRA string; REWRAP strings stay logical;
   * 8-bit alpha glyph masks of the Arabic presentation forms and Arabic-Indic digits, rendered from
-    Noto Sans Arabic (SIL OFL 1.1) at the upstream weights (dsfont24 = 500, talkfont24 = 700), with the
-    upstream dot spacing and joining overlap (make_ar_font.render);
+    Amiri-Bold (SIL OFL 1.1, the bundled xbox/Assets/fonts/Amiri-Bold.ttf, Amiri 1.003) for both dsfont24 and
+    talkfont24 (chosen by inspection: Amiri-Regular loses its hairlines at 20 px), with the upstream dot spacing
+    and joining overlap (make_ar_font.render);
   * the title logo as BC1 (DXT1) texels of the 1024x1024 texture "Title" (make_ar_title.py layout);
   * 8-bit alpha masks of the HUD labels (make_ar_hud.py letters) and of the five centre-screen banners
-    (make_ar_banners.py phrases, Noto Naskh Arabic, SIL OFL 1.1);
+    (make_ar_banners.py phrases, Amiri-Bold, SIL OFL 1.1);
   * the bidi classes of the code points the strings use (exact, from unicodedata).
 It holds no Sony / FromSoftware bytes: no disc file, no CCM / TPF / FMG / DRB, no English game text.
 Layouts that depend on the player's disc (cell positions, BC3 page edits, the banner tint and the label box
@@ -345,6 +346,9 @@ def pack_bidi(texts):
 # Layout of kbm_icons.xbox_cells(): (atlas, cell box (x0, y0, x1, y1)) for every PS3 button cell the Xbox pad
 # redraws. Letters and key names are drawn with the OFL font below; no game glyph is read.
 XBX_ATLASES = ['DSFont24_1000', 'Menu00', 'Menu08']
+AMIRI_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'xbox', 'Assets', 'fonts')
+AMIRI_REG = os.path.join(AMIRI_DIR, 'Amiri-Regular.ttf')
+AMIRI_BOLD = os.path.join(AMIRI_DIR, 'Amiri-Bold.ttf')
 XBX_FONT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         'xbox', 'Assets', 'fonts', 'SourceSans3-VF.ttf')
 XBX_WEIGHT = 700
@@ -540,10 +544,10 @@ def main():
     a = ap.parse_args()
     arab = os.path.join(a.upstream, 'translations', 'arabic')
     text_path = os.path.join(arab, 'ar_text.json')
-    font_path = os.path.join(arab, 'fonts', 'NotoSansArabic.ttf')
-    naskh_path = os.path.join(arab, 'fonts', 'NotoNaskhArabic.ttf')
+    font_path = AMIRI_BOLD      # HUD0 labels
+    naskh_path = AMIRI_BOLD     # BAN0 banners
     logo_path = os.path.join(arab, 'title_logo_ar.png')
-    for p in (text_path, font_path, naskh_path, logo_path):
+    for p in (text_path, font_path, naskh_path, logo_path, AMIRI_REG):
         if not os.path.isfile(p):
             raise SystemExit('missing upstream input: %s' % p)
 
@@ -551,7 +555,13 @@ def main():
     ar = json.load(open(text_path, encoding='utf-8'))
     texts = []
     str_raw, n_str = build_strings(arshape, ar, texts)
-    gly_raw, n_gly = render_glyphs(make_ar_font)
+    # GLY0: make_ar_font.render() reads its font from the module-level FONT; both styles use the bundled Amiri-Bold.
+    saved_font = make_ar_font.FONT
+    make_ar_font.FONT = AMIRI_BOLD
+    try:
+        gly_raw, n_gly = render_glyphs(make_ar_font)
+    finally:
+        make_ar_font.FONT = saved_font
     ttl = title_bc1(make_ar_title, logo_path)
     hud = pack_hud(arshape, font_path)
     ban = pack_banners(arshape, naskh_path)
@@ -569,14 +579,14 @@ def main():
                       'hud_box': list(HUD_BOX)},
         'inputs_sha256': {
             'ar_text.json': sha256(text_path),
-            'fonts/NotoSansArabic.ttf': sha256(font_path),
-            'fonts/NotoNaskhArabic.ttf': sha256(naskh_path),
+            'xbox/Assets/fonts/Amiri-Regular.ttf': sha256(AMIRI_REG),
+            'xbox/Assets/fonts/Amiri-Bold.ttf': sha256(AMIRI_BOLD),
             'title_logo_ar.png': sha256(logo_path),
             'xbox_font: Assets/fonts/SourceSans3-VF.ttf': sha256(XBX_FONT),
             'tools/kbm_icons.py (pure helpers only)': sha256(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kbm_icons.py')),
         },
         'xbox_cells': n_xbx,
-        'licence': 'community text; Noto Sans Arabic and Noto Naskh Arabic SIL OFL 1.1; title logo per upstream README',
+        'licence': 'community text; Amiri 1.003 (Amiri-Bold, Amiri-Regular) SIL OFL 1.1; title logo per upstream README',
     }
     sections = [('STR0', str_raw), ('GLY0', gly_raw), ('TTL0', ttl), ('HUD0', hud), ('BAN0', ban),
                 ('BIDI', bidi_raw), ('XBX0', xbx_raw),

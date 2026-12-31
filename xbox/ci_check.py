@@ -221,6 +221,31 @@ else:
             pass
 
 print()
+print("== Round 76: per-draw profiling policy (DES_PERF_DETAIL, rsx_perf_policy.h) under ASan+UBSan ==")
+_pd_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+if _pd_cc is None:
+    print("  skip no host C compiler; perf-detail policy test not run")
+else:
+    _pd_src = os.path.join(ROOT, "xbox", "tests", "test_perf_detail_policy.c")
+    _pd_exe = os.path.join(ROOT, "xbox", "tests", ".perf_detail_policy_test_bin")
+    _pdb = subprocess.run([_pd_cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
+                           "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                           "-I" + ROOT, _pd_src, "-o", _pd_exe], capture_output=True, text=True)
+    if _pdb.returncode != 0:
+        check(False, "perf-detail policy test did not compile: " + _pdb.stderr.strip()[:400])
+    else:
+        _pdr = subprocess.run([_pd_exe], capture_output=True, text=True, timeout=60)
+        for _ln in _pdr.stdout.splitlines():
+            if "FAIL" in _ln or "Results" in _ln:
+                print("  " + _ln.strip())
+        check(_pdr.returncode == 0 and "Results: OK" in _pdr.stdout,
+              "per-draw timers: UWP off by default, desktop on by default, DES_PERF_DETAIL overrides, edge inputs")
+    try:
+        os.remove(_pd_exe)
+    except OSError:
+        pass
+
+print()
 print("== SPU synth2 fast paths: gain ramp, mixer and resampler bit-exact vs the reference loops (10,000+ randomized cases) ==")
 # runtime/spu/spu_synth2_fast.h (NOTES fix 152). Kill switches SYNTH2_RAMP / SYNTH2_MIX are checked in their own runs.
 _sy_cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
@@ -493,6 +518,54 @@ else:
               "custom/USB/LocalState roots and EBOOT-to-VFS roots resolve correctly")
     try:
         os.remove(_path_exe)
+    except OSError:
+        pass
+
+print()
+print("== Display page: Save to des.ini merge round trip (Round 77), ASan+UBSan ==")
+_disp_test = os.path.join(XBOX, "tests", "test_des_display_save.cpp")
+if _cc is None:
+    print("  skip no host C++ compiler; Display save test not run")
+else:
+    _disp_exe = os.path.join(XBOX, "tests", ".des_display_save_test_bin")
+    _disp_build = subprocess.run([_cc, "-std=c++17", "-g", "-O1", "-fsanitize=address,undefined",
+                                  "-fno-sanitize-recover=undefined", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                                  "-I" + ROOT, _disp_test, "-o", _disp_exe], capture_output=True, text=True)
+    if _disp_build.returncode != 0:
+        check(False, "Display save test did not compile: " + _disp_build.stderr.strip()[:400])
+    else:
+        _disp_run = subprocess.run([_disp_exe], capture_output=True, text=True)
+        for _ln in _disp_run.stdout.splitlines():
+            if "FAIL" in _ln or "results" in _ln:
+                print("  " + _ln.strip())
+        check(_disp_run.returncode == 0,
+              "Display save: merge keeps comments and unknown keys, and the six keys round-trip")
+    try:
+        os.remove(_disp_exe)
+    except OSError:
+        pass
+print()
+print("== hdd1 cache stamp (Round 75): fast-boot decision, ASan+UBSan ==")
+_stamp_test = os.path.join(XBOX, "tests", "test_hdd1_cache_stamp.cpp")
+if _cc is None:
+    print("  skip no host C++ compiler; hdd1 stamp test not run")
+else:
+    _stamp_exe = os.path.join(XBOX, "tests", ".hdd1_cache_stamp_test_bin")
+    _stamp_build = subprocess.run([_cc, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-g", "-O1",
+                                   "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                                   "-I" + ROOT, _stamp_test, "-o", _stamp_exe],
+                                  capture_output=True, text=True)
+    if _stamp_build.returncode != 0:
+        check(False, "hdd1 stamp test did not compile: " + _stamp_build.stderr.strip()[:400])
+    else:
+        _stamp_run = subprocess.run([_stamp_exe], capture_output=True, text=True)
+        for _ln in _stamp_run.stdout.splitlines():
+            if "FAIL" in _ln or "Results" in _ln:
+                print("  " + _ln.strip())
+        check(_stamp_run.returncode == 0,
+              "hdd1 cache stamp: determinism, change detection, and the synced/rebuild comparison")
+    try:
+        os.remove(_stamp_exe)
     except OSError:
         pass
 

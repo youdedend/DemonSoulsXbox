@@ -341,11 +341,11 @@ static void TestUnifiedSettingsAndBrowser() {
     CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 33,
           "Settings exposes all 33 unified rows (11 Graphics + 11 Enhancements & Mods + 6 Controls + 5 Storage)");
 
-    /* Row 0 is DES_RES: invalid falls back to Auto (720p Native); Row 5 is DES_AA=FXAA; Right changes immediately and returns SaveDesIni */
-    CHECK(rows[0].value == "Auto (720p Native)", "invalid des.ini value falls back to clean default label");
+    /* Row 0 is DES_RES: invalid falls back to the 1080p first-launch default; Row 5 is DES_AA=FXAA; Right changes immediately and returns SaveDesIni */
+    CHECK(rows[0].value == "1080p (1.5x)", "invalid des.ini value falls back to the 1080p first-launch default label");
     CHECK(rows[5].value == "FXAA" && rows[12].value == "2048 MB" && rows[13].value == "Enable",
           "saved DES_AA=fxaa, DES_TEXPACK_MB=2048 and PS3_NO_SAIL=0 load into unified Settings");
-    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_RES") == "720p",
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_RES") == "1440p",
           "Right on an engine setting updates immediately and triggers atomic des.ini save");
     m.MarkDesSaved();
     CHECK(m.DesDirty().empty(), "MarkDesSaved commits dirty engine settings");
@@ -868,6 +868,25 @@ int main() {
         AttachIsoToScan(encIso);
         CHECK(encIso.status == GameStatus::Encrypted && encIso.isoPath == "E:\\Games\\Bar.iso",
               "encrypted ISO candidate keeps its image backing");
+    }
+
+    /* Round 77: App Mode memory threshold and the Home banner gate. */
+    CHECK(!IsAppModeMemoryLimit(0) && IsAppModeMemoryLimit(1024) && IsAppModeMemoryLimit(2047) &&
+          !IsAppModeMemoryLimit(2048) && !IsAppModeMemoryLimit(5120),
+          "IsAppModeMemoryLimit: 0 unknown and >= 2048 MiB are not warnings; 1024 and 2047 are");
+    {
+        UiModel a;
+        CHECK(!a.appModeWarning() && a.memoryLimitMiB() == 0, "appModeWarning defaults off (Home unchanged)");
+        a.SetAppMemoryLimitMiB(5120);
+        CHECK(!a.appModeWarning() && a.memoryLimitMiB() == 5120, "5120 MiB limit leaves the warning off");
+        a.SetAppMemoryLimitMiB(1024);
+        CHECK(a.appModeWarning() && a.memoryLimitMiB() == 1024, "1024 MiB limit turns the warning on");
+        CHECK(AppModeBannerDetail(1024, false) == "Memory limit 1024 MiB. In Xbox Dev Home open View Details -> App Type -> Game.",
+              "App Mode banner detail, English");
+        CHECK(AppModeBannerDetail(1024, true).find("1024") != std::string::npos &&
+              HasArabicUtf8(AppModeBannerDetail(1024, true)), "App Mode banner detail, Arabic");
+        CHECK(Tr("APP MODE: LOW MEMORY", true) != "APP MODE: LOW MEMORY" && Tr("APP MODE: LOW MEMORY", false) == "APP MODE: LOW MEMORY",
+              "App Mode banner title translates only in Arabic");
     }
 
     if (failures) {
