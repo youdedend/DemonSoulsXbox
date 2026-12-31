@@ -493,6 +493,17 @@ static int pad_camera_invert(const char* name)
     }
     return *cached;
 }
+/* DES_FRACTURED=1: the left stick is inverted on X, and the right stick's X
+ * inversion is toggled. Same parsing as pad_camera_invert(). */
+static int pad_fractured_mode(void)
+{
+    static int fractured = -1;
+    if (fractured < 0) {
+        const char* e = getenv("DES_FRACTURED");
+        fractured = e && e[0] == '1' && e[1] == 0;
+    }
+    return fractured;
+}
 static void pad_xinput_stick(short sx, short sy, short deadzone, double sensitivity,
                              int invert_x, int invert_y, u8* out_x, u8* out_y)
 {
@@ -1504,10 +1515,10 @@ static void pad_poll_xinput(void)
 
         /* Analog sticks, each as one 2-D vector (radial deadzone, Y flipped). */
         const short deadzone = pad_xinput_deadzone();
-        pad_xinput_stick(gp->sThumbLX, gp->sThumbLY, deadzone, 1.0, 0, 0,
+        pad_xinput_stick(gp->sThumbLX, gp->sThumbLY, deadzone, 1.0, pad_fractured_mode(), 0,
                          &t[i].analog_lx, &t[i].analog_ly);
         pad_xinput_stick(gp->sThumbRX, gp->sThumbRY, deadzone, pad_camera_sensitivity(),
-                         pad_camera_invert("PAD_CAMERA_INVERT_X"),
+                         pad_camera_invert("PAD_CAMERA_INVERT_X") ^ pad_fractured_mode(),
                          pad_camera_invert("PAD_CAMERA_INVERT_Y"),
                          &t[i].analog_rx, &t[i].analog_ry);
 

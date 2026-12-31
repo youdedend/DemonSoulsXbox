@@ -70,7 +70,8 @@ inline const std::vector<DesField>& DesFields() {
              {"1.20", "1.20"}, {"1.25", "1.25"}, {"1.30", "1.30"}, {"1.35", "1.35"}, {"1.40", "1.40 (Brighter)"}}});
         f.push_back({"DES_COLOR", "Color & Tone", "off",
             "Colour grade on the final frame. Subtle and Vivid add vibrance that protects reds and fire; Remake Grade adds a gentle contrast curve and a faint cool-shadow / warm-highlight tint. Applies at next launch.", true,
-            {{"off", "Original PS3 (Default)"}, {"subtle", "Subtle Vibrance"}, {"vivid", "Vivid"}, {"remake", "Remake Grade"}}});
+            {{"off", "Original PS3 (Default)"}, {"subtle", "Subtle Vibrance"}, {"vivid", "Vivid"}, {"remake", "Remake Grade"},
+             {"noir", "Noir (Monochrome)"}, {"sepia", "Sepia"}, {"dark", "Dark (Desaturated)"}, {"autumn", "Autumn"}}});
         f.push_back({"DES_RENDER_THREAD", "Multi-Core Render Thread", "1",
             "Pipelines D3D12 command recording onto a dedicated CPU core for smoother frame pacing in dense areas.", true,
             {{"1", "ON (Pipelined)"}, {"0", "OFF (Synchronous)"}}});
@@ -106,6 +107,10 @@ inline const std::vector<DesField>& DesFields() {
         f.push_back({"LD_TEX_PAD", "Controller Button Icons", "auto",
             "Picks the button icon set. Auto follows the connected controller; Xbox or PlayStation force one set. Needs the matching icon files. Applies at next launch.", true,
             {{"auto", "Auto (Xbox)"}, {"xbox", "Xbox (A/B/X/Y)"}, {"ps3", "PlayStation (PS3)"}}});
+        /* Round 67: mirrored-camera mode. Appended last so rows 0..20 keep their indices. */
+        f.push_back({"DES_FRACTURED", "Fractured Mode (Mirror)", "0",
+            "Mirrors the picture left to right and flips the stick directions to match: the left stick X is inverted and the right stick X is toggled. Applies at next launch.", true,
+            {{"0", "OFF (Original)"}, {"1", "ON (Mirrored)"}}});
         return f;
     }();
     return fields;

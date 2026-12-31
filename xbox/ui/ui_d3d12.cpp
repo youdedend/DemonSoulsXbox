@@ -373,8 +373,8 @@ Rect SystemRailRect(int idx) {
 }
 
 Rect DebugActionRect(int idx) {
-    const float top = 554.0f + (float)idx * 61.0f;
-    return { kSysTelemetry.l + 24.0f, top, kSysTelemetry.r - 24.0f, top + 52.0f };
+    const float top = 548.0f + (float)idx * 54.0f;   /* 7 rows: row 6 bottom 918, above the 936 slab edge */
+    return { kSysTelemetry.l + 24.0f, top, kSysTelemetry.r - 24.0f, top + 46.0f };
 }
 
 } // namespace
@@ -1249,7 +1249,7 @@ void DrawSystemAndGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th
         y += 40.0f;
     }
 
-    Text(I, "Diagnostic Controls", kSysTelemetry.l + 28.0f, 516.0f, 480.0f, 34.0f,
+    Text(I, "Diagnostic Controls", kSysTelemetry.l + 28.0f, 512.0f, 480.0f, 34.0f,
          26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
     const char* labels[UiModel::kDebugActionCount] = {
         "Verbose Runtime Logging",
@@ -1257,7 +1257,8 @@ void DrawSystemAndGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th
         "Export Boot Log Snapshot",
         "Run Hardware Dry-Run",
         "Clear Shader Cache",
-        "Backup Save Data"
+        "Backup Save Data",
+        "Restore Save Backup"
     };
     const std::string values[UiModel::kDebugActionCount] = {
         m.verboseLogging() ? "ON" : "OFF",
@@ -1265,15 +1266,16 @@ void DrawSystemAndGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th
         "Save ds_boot_export.log",
         m.status() == GameStatus::Ready ? "Test Without PPU" : "Needs Valid ELF",
         m.ShaderCacheStatus(),
-        m.SaveBackupStatus()
+        m.SaveBackupStatus(),
+        m.RestoreSaveStatus()
     };
     for (int i = 0; i < UiModel::kDebugActionCount; ++i) {
         const Rect rc = DebugActionRect(i);
         const bool focused = m.systemColumn() == 1 && m.debugFocus() == i;
         DrawGlassRow(I, rc, 12.0f, focused, th, false);
-        Text(I, labels[i], rc.l + 20.0f, rc.t + 16.0f, 340.0f, 32.0f, 22.0f,
+        Text(I, labels[i], rc.l + 20.0f, rc.t + 7.0f, 340.0f, 32.0f, 22.0f,
              focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
-        Text(I, values[i], rc.l + 350.0f, rc.t + 18.0f, rc.r - rc.l - 370.0f, 28.0f, 19.0f,
+        Text(I, values[i], rc.l + 350.0f, rc.t + 9.0f, rc.r - rc.l - 370.0f, 28.0f, 19.0f,
              DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textMuted, false, false, false, true);
     }
 

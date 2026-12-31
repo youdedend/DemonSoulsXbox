@@ -1513,6 +1513,64 @@ void XboxShell::backup_saves() {
     }
 }
 
+/* Round 67: the inverse of backup_saves(). Only runs after the two-press confirmation in UiModel.
+ * Source: USB\DemonsSouls\savedata_backup first, then LocalState\savedata_backup. If neither folder
+ * exists nothing is touched. Otherwise the backup is copied over the savedata folder (CREATE_ALWAYS).
+ * Existing saves are never deleted. */
+void XboxShell::restore_saves() {
+    try {
+        std::string const eboot = m_ui.scan().readyPath;
+        if (eboot.empty()) {
+            m_ui.SetRestoreSaveStatus("Select a game first");
+            bootlog("ds_boot: save restore skipped: no ready EBOOT");
+            return;
+        }
+        /* The same storage root backup_saves() and the launch use: PS3_GAMEDATA_ROOT = <root>\gamedata. */
+        char usb_root[512] = "";
+        uwp_fs_probe_usb("DemonsSouls", usb_root, sizeof usb_root);
+        std::string const storageEboot = !m_ui.scan().isoPath.empty() ? m_ui.scan().isoPath : eboot;
+        std::string const root = xbox::paths::SelectStorageRootForEboot(
+            m_customGameFolder, usb_root, m_localRoot, storageEboot);
+        std::wstring const dst = s2w(root + "\\gamedata\\dev_hdd0\\home\\00000001\\savedata");
+
+        /* USB first, then LocalState. The first folder that exists is the backup. */
+        std::wstring src;
+        std::string where;
+        if (usb_root[0]) {
+            std::wstring const cand = s2w(std::string(usb_root) + "\\savedata_backup");
+            if (maint_dir_exists(cand)) { src = cand; where = "USB"; }
+        }
+        if (where.empty()) {
+            std::wstring const cand = s2w(m_localRoot + "\\savedata_backup");
+            if (maint_dir_exists(cand)) { src = cand; where = "LocalState"; }
+        }
+        if (where.empty()) {
+            m_ui.SetRestoreSaveStatus("No save backup found");
+            bootlog("ds_boot: save restore: no backup folder on USB or LocalState; saves untouched");
+            return;
+        }
+        if (!make_dirs_leaf_first(dst)) {
+            m_ui.SetRestoreSaveStatus("Restore failed: cannot open the save folder");
+            bootlog("ds_boot: save restore: cannot create savedata folder (GetLastError=%lu)", (unsigned long)GetLastError());
+            return;
+        }
+
+        MaintTally t;
+        maint_copy_tree(src, dst, 0, t);
+
+        std::string text;
+        if (t.files == 0 && t.failed == 0) text = "No save files in " + where + " backup";
+        else if (t.failed == 0)            text = "Restored " + std::to_string(t.files) + " file(s) from " + where;
+        else                               text = "Restore incomplete: " + std::to_string(t.failed) + " file(s) failed";
+        m_ui.SetRestoreSaveStatus(text);
+        bootlog("ds_boot: save restore <- %s files=%u failed=%u bytes=%llu",
+                where.c_str(), t.files, t.failed, t.bytes);
+    } catch (...) {
+        m_ui.SetRestoreSaveStatus("Save restore failed");
+        bootlog("ds_boot: save restore threw (ignored)");
+    }
+}
+
 xbox::ui::FolderStatus inspect_game_folder(std::string const& folder, std::string const& localRoot);
 
 void XboxShell::refresh_browser(std::string path) {
@@ -2240,6 +2298,8 @@ void XboxShell::Run() {
                     clear_shader_cache();
                 } else if (effect == Effect::BackupSaves) {
                     backup_saves();
+                } else if (effect == Effect::RestoreSaves) {
+                    restore_saves();
                 } else if (effect == Effect::SettingsChanged) {
                     persist_preferences();
                 } else if (effect == Effect::SaveDesIni) {

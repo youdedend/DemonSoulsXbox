@@ -312,7 +312,7 @@ static void TestParamSfoAndSystemRows() {
 static void TestUnifiedSettingsAndBrowser() {
     std::printf("unified zero-bloat settings and inline USB browser:\n");
     const auto& f = DesFields();
-    CHECK(f.size() == 20, "des.ini table exposes 20 live engine settings (16 + four Gameplay & QoL rows)");
+    CHECK(f.size() == 21, "des.ini table exposes 21 live engine settings (16 + four Gameplay & QoL rows + DES_FRACTURED)");
     bool hasGamma = false, hasRenderThread = false, hasOcclusion = false, hasAa = false, hasTexpack = false, hasModmenu = false;
     for (auto const& x : f) {
         if (x.key == "DES_GAMMA") hasGamma = true;
@@ -338,8 +338,8 @@ static void TestUnifiedSettingsAndBrowser() {
     m.Apply(Action::TabNext); /* Play -> Settings */
     CHECK(m.tab() == Tab::Settings && m.settingsColumn() == 1, "Settings opens directly in the active category's options list");
     const auto rows = m.SettingsRows();
-    CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 30,
-          "Settings exposes all 26 unified rows (11 Graphics + 5 Enhancements + 6 Controls + 4 Storage)");
+    CHECK(rows.size() == UiModel::kTotalSettingsRows && UiModel::kTotalSettingsRows == 31,
+          "Settings exposes all 31 unified rows (11 Graphics + 10 Enhancements & Mods + 6 Controls + 4 Storage)");
 
     /* Row 0 is DES_RES: invalid falls back to Auto (720p Native); Row 5 is DES_AA=FXAA; Right changes immediately and returns SaveDesIni */
     CHECK(rows[0].value == "Auto (720p Native)", "invalid des.ini value falls back to clean default label");
@@ -357,7 +357,7 @@ static void TestUnifiedSettingsAndBrowser() {
     CHECK(m.settingsCategory() == SettingCategory::TexturesMod && m.settingsFocus() == 11,
           "Category 2 focuses Enhancements & Mods");
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 20,
+    CHECK(m.settingsCategory() == SettingCategory::Controls && m.settingsFocus() == 21,
           "Category 3 focuses Controller & Audio (Stick Deadzone)");
     m.Apply(Action::Right);
     CHECK(m.settingsColumn() == 1, "Right enters Controller & Audio rows");
@@ -374,7 +374,7 @@ static void TestUnifiedSettingsAndBrowser() {
     /* Category 4: Storage & Startup -> Browse USB Folder modal */
     m.Apply(Action::Back);
     m.Apply(Action::Down);
-    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 26,
+    CHECK(m.settingsCategory() == SettingCategory::BootStorage && m.settingsFocus() == 27,
           "Category 4 focuses Storage & Startup (Game Folder)");
     m.Apply(Action::Select); /* enters column 1 */
     const uint32_t beforeBrowser = m.screenRevision();
@@ -413,19 +413,27 @@ static void TestGraphicsRowsScrollAndRoundTrip() {
           gm.options.front().value == "0.80" && gm.options.back().value == "1.40",
           "DES_GAMMA defaults to 1.00 with 13 steps from 0.80 to 1.40 (step 0.05)");
     const auto& cl = f[(size_t)idxColor];
-    CHECK(cl.defaultValue == "off" && cl.options.size() == 4 && cl.live && cl.options.back().value == "remake",
-          "DES_COLOR defaults to off with options off|subtle|vivid|remake");
+    CHECK(cl.defaultValue == "off" && cl.options.size() == 8 && cl.live && cl.options.back().value == "autumn",
+          "DES_COLOR defaults to off with options off|subtle|vivid|remake|noir|sepia|dark|autumn");
+    CHECK(cl.options[4].value == "noir" && cl.options[5].value == "sepia" && cl.options[6].value == "dark",
+          "DES_COLOR modes 4..6 are noir, sepia, dark");
+    int idxFrac = -1;
+    for (int i = 0; i < (int)f.size(); i++) if (f[(size_t)i].key == "DES_FRACTURED") idxFrac = i;
+    CHECK(idxFrac == 20 && f[20].defaultValue == "0" && f[20].live && f[20].options.size() == 2 &&
+          f[20].options[0].value == "0" && f[20].options[1].value == "1",
+          "DES_FRACTURED is appended as row 20, defaults to 0, options 0|1");
+    CHECK(DesIniValues("DES_FRACTURED=1\n")["DES_FRACTURED"] == "1", "DES_FRACTURED round-trips through des.ini");
 
-    /* Layout: Graphics = DesFields 0..10, TexturesMod = 11..19, Controls = 20..25, Storage = 26..29. */
-    CHECK(UiModel::kGraphicsRowCount == 11 && UiModel::kTexturesModRowCount == 9 && UiModel::kControlsRowCount == 6 &&
-          UiModel::kBootStorageRowCount == 4, "category row counts are 11 / 9 / 6 / 4");
+    /* Layout: Graphics = DesFields 0..10, TexturesMod = 11..20, Controls = 21..26, Storage = 27..30. */
+    CHECK(UiModel::kGraphicsRowCount == 11 && UiModel::kTexturesModRowCount == 10 && UiModel::kControlsRowCount == 6 &&
+          UiModel::kBootStorageRowCount == 4, "category row counts are 11 / 10 / 6 / 4");
     CHECK(UiModel::CategoryOfRow(10) == SettingCategory::Graphics && UiModel::CategoryOfRow(11) == SettingCategory::TexturesMod &&
-          UiModel::CategoryOfRow(19) == SettingCategory::TexturesMod && UiModel::CategoryOfRow(20) == SettingCategory::Controls &&
-          UiModel::CategoryOfRow(25) == SettingCategory::Controls && UiModel::CategoryOfRow(26) == SettingCategory::BootStorage &&
-          UiModel::CategoryOfRow(29) == SettingCategory::BootStorage, "category boundaries land on the shifted rows");
+          UiModel::CategoryOfRow(20) == SettingCategory::TexturesMod && UiModel::CategoryOfRow(21) == SettingCategory::Controls &&
+          UiModel::CategoryOfRow(26) == SettingCategory::Controls && UiModel::CategoryOfRow(27) == SettingCategory::BootStorage &&
+          UiModel::CategoryOfRow(30) == SettingCategory::BootStorage, "category boundaries land on the shifted rows");
     CHECK(UiModel::RowRangeOfCategory(SettingCategory::Graphics) == std::make_pair(0, 11) &&
-          UiModel::RowRangeOfCategory(SettingCategory::BootStorage) == std::make_pair(26, 30),
-          "category row ranges are contiguous and cover all 30 rows");
+          UiModel::RowRangeOfCategory(SettingCategory::BootStorage) == std::make_pair(27, 31),
+          "category row ranges are contiguous and cover all 31 rows");
 
     /* Scroll window: 8 rows fit kSetListSlab (784 px tall, rows at y=236 with pitch 82, height 68). */
     CHECK(UiModel::kSettingsVisibleRows == 8, "8 visible rows fit the options slab");
@@ -529,7 +537,7 @@ static void TestEngineQolSettings() {
     UiModel m;
     m.SetDesFile(DesIniValues(""));
     const auto rows = m.SettingsRows();
-    CHECK(rows.size() == 30 && rows[16].value == "OFF (PS3 4-Way)" && rows[17].value == "OFF (Original)" &&
+    CHECK(rows.size() == 31 && rows[16].value == "OFF (PS3 4-Way)" && rows[17].value == "OFF (Original)" &&
           rows[18].value == "OFF (Original)" && rows[19].value == "Auto (Xbox)",
           "absent keys show their defaults in the settings rows");
 
@@ -552,11 +560,16 @@ static void TestEngineQolSettings() {
           "Right on DES_MANA_REGEN toggles it ON");
     m.MarkDesSaved();
     m.Apply(Action::Down);
-    CHECK(m.settingsFocus() == 19, "Down reaches LD_TEX_PAD (last TexturesMod row)");
+    CHECK(m.settingsFocus() == 19, "Down reaches LD_TEX_PAD");
     CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("LD_TEX_PAD") == "xbox",
           "Right on LD_TEX_PAD steps auto -> xbox");
     m.MarkDesSaved();
-    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 19,
+    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 20,
+          "Down reaches DES_FRACTURED, the last TexturesMod row");
+    CHECK(m.Apply(Action::Right) == UiModel::Effect::SaveDesIni && m.DesDirty().at("DES_FRACTURED") == "1",
+          "Right on DES_FRACTURED turns it ON");
+    m.MarkDesSaved();
+    CHECK(m.Apply(Action::Down) == UiModel::Effect::None && m.settingsFocus() == 20,
           "Down stops at the last TexturesMod row and does not leak into Controls");
 
     /* Loaded values show as their labels. */
@@ -580,10 +593,10 @@ static void TestEngineQolSettings() {
 
 static void TestTexturesScrollAndDiagnosticActions() {
     std::printf("enhancements scroll, diagnostic rows 4-5, and status text:\n");
-    /* TexturesMod is 9 rows and the slab shows 8, so the window must scroll. */
-    CHECK(UiModel::ScrollWindowFirst(0, 9, 8) == 0 && UiModel::ScrollWindowFirst(4, 9, 8) == 0 &&
-          UiModel::ScrollWindowFirst(5, 9, 8) == 1 && UiModel::ScrollWindowFirst(8, 9, 8) == 1,
-          "TexturesMod window centres the focused row and clamps at its end (rows 12..19 visible at the bottom)");
+    /* TexturesMod is 10 rows and the slab shows 8, so the window must scroll. */
+    CHECK(UiModel::ScrollWindowFirst(0, 10, 8) == 0 && UiModel::ScrollWindowFirst(4, 10, 8) == 0 &&
+          UiModel::ScrollWindowFirst(5, 10, 8) == 1 && UiModel::ScrollWindowFirst(9, 10, 8) == 2,
+          "TexturesMod window centres the focused row and clamps at its end (rows 13..20 visible at the bottom)");
 
     UiModel m;
     m.SetDesFile(DesIniValues(""));
@@ -592,13 +605,14 @@ static void TestTexturesScrollAndDiagnosticActions() {
     m.Apply(Action::Down);
     m.Apply(Action::Right);
     for (int i = 0; i < 8; ++i) m.Apply(Action::Down);
-    CHECK(m.settingsFocus() == 19 && m.settingsCategory() == SettingCategory::TexturesMod,
-          "Down in TexturesMod reaches row 19 without leaving the category");
-    CHECK(m.settingsFocus() - UiModel::RowRangeOfCategory(SettingCategory::TexturesMod).first == 8, "focus local index is 8");
+    m.Apply(Action::Down);
+    CHECK(m.settingsFocus() == 20 && m.settingsCategory() == SettingCategory::TexturesMod,
+          "Down in TexturesMod reaches row 20 (DES_FRACTURED) without leaving the category");
+    CHECK(m.settingsFocus() - UiModel::RowRangeOfCategory(SettingCategory::TexturesMod).first == 9, "focus local index is 9");
 
     /* Diagnostic Controls: rows 4 and 5 are the new maintenance actions. */
     UiModel d;
-    CHECK(UiModel::kDebugActionCount == 6, "Diagnostic Controls has six rows");
+    CHECK(UiModel::kDebugActionCount == 7, "Diagnostic Controls has seven rows");
     d.Apply(Action::TabPrev);
     d.Apply(Action::Right);
     CHECK(d.systemColumn() == 1 && d.debugFocus() == 0, "Diagnostic Controls is focused");
@@ -609,9 +623,9 @@ static void TestTexturesScrollAndDiagnosticActions() {
     CHECK(d.debugFocus() == 5, "Down reaches row 5");
     CHECK(d.Apply(Action::Select) == UiModel::Effect::BackupSaves, "Select on row 5 returns BackupSaves");
     for (int i = 0; i < 10; ++i) d.Apply(Action::Down);
-    CHECK(d.debugFocus() == 5, "debugFocus clamps at row 5");
+    CHECK(d.debugFocus() == 6, "debugFocus clamps at row 6");
     d.Apply(Action::Up);
-    CHECK(d.debugFocus() == 4, "Up from the clamped end returns to row 4");
+    CHECK(d.debugFocus() == 5, "Up from the clamped end returns to row 5");
 
     /* Default status text. */
     CHECK(d.ShaderCacheStatus() == "Delete cached DXBC/PSO" && d.SaveBackupStatus() == "Copy saves to backup folder",
@@ -626,6 +640,51 @@ static void TestTexturesScrollAndDiagnosticActions() {
     d.SetSaveBackupStatus("Backed up 12 file(s) to USB");
     CHECK(d.focusRevision() != r && d.SaveBackupStatus() == "Backed up 12 file(s) to USB",
           "SetSaveBackupStatus stores the text and bumps focusRev_");
+
+    /* Restore Save Backup (row 6): two presses. The first arms, the second fires, anything else disarms. */
+    const std::string restoreDefault = "Copy USB or LocalState backup over saves";
+    auto onRestoreRow = [] {
+        UiModel u;
+        u.Apply(Action::TabPrev);
+        u.Apply(Action::Right);
+        for (int i = 0; i < 6; ++i) u.Apply(Action::Down);
+        return u;
+    };
+    UiModel rs = onRestoreRow();
+    CHECK(rs.debugFocus() == UiModel::kRestoreSavesRow && rs.debugFocus() == 6, "Restore Save Backup is row 6");
+    CHECK(rs.RestoreSaveStatus() == restoreDefault && !rs.restoreArmed(), "restore row starts unarmed with its default text");
+    CHECK(rs.Apply(Action::Select) == UiModel::Effect::None && rs.restoreArmed(),
+          "first Select arms the restore and fires nothing");
+    CHECK(rs.RestoreSaveStatus() == "Press A again to overwrite saves", "armed status asks for a second press");
+    CHECK(rs.Apply(Action::Select) == UiModel::Effect::RestoreSaves && !rs.restoreArmed(),
+          "second Select fires RestoreSaves and disarms");
+    CHECK(rs.Apply(Action::Select) == UiModel::Effect::None && rs.restoreArmed(),
+          "after a restore, the next Select only arms again");
+
+    /* Every other input disarms: Up, Down (even at the clamp), Left, Right, Back, tab switches. */
+    UiModel u1 = onRestoreRow(); u1.Apply(Action::Select); u1.Apply(Action::Up);
+    CHECK(!u1.restoreArmed() && u1.RestoreSaveStatus() == restoreDefault && u1.debugFocus() == 5, "Up disarms and returns the text");
+    UiModel u2 = onRestoreRow(); u2.Apply(Action::Select); u2.Apply(Action::Down);
+    CHECK(!u2.restoreArmed() && u2.debugFocus() == 6 && u2.RestoreSaveStatus() == restoreDefault, "Down at the clamp still disarms");
+    UiModel u3 = onRestoreRow(); u3.Apply(Action::Select); u3.Apply(Action::Left);
+    CHECK(!u3.restoreArmed() && u3.systemColumn() == 0, "Left disarms");
+    UiModel u4 = onRestoreRow(); u4.Apply(Action::Select); u4.Apply(Action::Right);
+    CHECK(!u4.restoreArmed() && u4.systemColumn() == 2, "Right disarms");
+    UiModel u5 = onRestoreRow(); u5.Apply(Action::Select); u5.Apply(Action::Back);
+    CHECK(!u5.restoreArmed() && u5.systemColumn() == 0, "Back disarms");
+    UiModel u6 = onRestoreRow(); u6.Apply(Action::Select); u6.Apply(Action::TabNext);
+    CHECK(!u6.restoreArmed() && u6.tab() != Tab::System, "a tab switch disarms");
+    UiModel u7 = onRestoreRow(); u7.Apply(Action::Select); u7.Apply(Action::TabPrev);
+    CHECK(!u7.restoreArmed(), "the other tab switch disarms too");
+    /* the armed first press is not kept across a tab trip: back on System, the row is unarmed */
+    u6.Apply(Action::TabPrev);
+    CHECK(!u6.restoreArmed() && u6.RestoreSaveStatus() == restoreDefault, "unarmed after returning to System");
+
+    /* Restore status setter stores the result text and bumps focusRev_. */
+    uint32_t rr = rs.focusRevision();
+    rs.SetRestoreSaveStatus("Restored 4 file(s) from USB");
+    CHECK(rs.focusRevision() != rr && rs.RestoreSaveStatus() == "Restored 4 file(s) from USB",
+          "SetRestoreSaveStatus stores the text and bumps focusRev_");
 }
 
 static void TestGuide() {

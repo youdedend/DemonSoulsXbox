@@ -553,20 +553,21 @@ public:
     enum class Effect {
         None, Launch, Rescan, BrowserOpen, BrowserEnter, BrowserUp, ChooseFolder,
         ClearSavedPath, ExportLogs, HardwareDryRun, SettingsChanged, SaveDesIni,
-        ClearShaderCache, BackupSaves
+        ClearShaderCache, BackupSaves, RestoreSaves
     };
 
     /* Unified Settings rows, by category. Graphics = DesFields 0..10 (11 rows), TexturesMod = 11..19,
      * then Controls (6) and Storage & Startup (4). Every index below derives from these counts. */
     static constexpr int kGraphicsRowCount = 11;
-    static constexpr int kTexturesModRowCount = 9;
-    static constexpr int kEngineRowCount = kGraphicsRowCount + kTexturesModRowCount;   /* 20 des.ini rows */
+    static constexpr int kTexturesModRowCount = 10;
+    static constexpr int kEngineRowCount = kGraphicsRowCount + kTexturesModRowCount;   /* 21 des.ini rows */
     static constexpr int kControlsRowCount = 6;
     static constexpr int kBootStorageRowCount = 4;
-    static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;   /* 30 */
+    static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;   /* 31 */
     /* System > Diagnostic Controls rows: 0 verbose, 1 force safe, 2 export logs, 3 hardware dry run,
-     * 4 clear shader cache, 5 back up save data. */
-    static constexpr int kDebugActionCount = 6;
+     * 4 clear shader cache, 5 back up save data, 6 restore save backup (two presses). */
+    static constexpr int kDebugActionCount = 7;
+    static constexpr int kRestoreSavesRow = 6;
     /* Runtime rows follow the des.ini rows. */
     static constexpr int kRowDeadzone = kEngineRowCount;
     static constexpr int kRowCameraSens = kRowDeadzone + 1;
@@ -662,6 +663,9 @@ public:
     /* One-line results shown beside the Diagnostic Controls rows 4 and 5. */
     void SetShaderCacheStatus(std::string text) { shaderCacheStatus_ = std::move(text); focusRev_++; }
     void SetSaveBackupStatus(std::string text) { saveBackupStatus_ = std::move(text); focusRev_++; }
+    void SetRestoreSaveStatus(std::string text) { restoreSaveStatus_ = std::move(text); focusRev_++; }
+    bool restoreArmed() const { return restoreArmed_; }
+    std::string const& RestoreSaveStatus() const { return restoreSaveStatus_; }
     std::string const& ShaderCacheStatus() const { return shaderCacheStatus_; }
     std::string const& SaveBackupStatus() const { return saveBackupStatus_; }
     void SetBrowserState(std::string path, std::vector<BrowserEntry> entries, FolderStatus status) {
@@ -858,6 +862,8 @@ public:
     }
 
     Effect Apply(Action a) {
+        /* Restore Save Backup is two-press: any other input cancels the armed first press. */
+        if (a != Action::Select && a != Action::None) DisarmRestore();
         if (browserMode_) {
             switch (a) {
             case Action::Back:
@@ -1089,6 +1095,9 @@ private:
     }
 
     Effect Select() {
+        if (!(tab_ == Tab::System && systemSection_ == 0 && systemColumn_ == 1 &&
+              debugFocus_ == kRestoreSavesRow))
+            DisarmRestore();
         if (tab_ == Tab::Play) {
             if (playFocus_ == 0) {
                 if (scan_.status == GameStatus::Ready) return Effect::Launch;
@@ -1132,9 +1141,28 @@ private:
                 if (debugFocus_ == 3) return scan_.status == GameStatus::Ready ? Effect::HardwareDryRun : Effect::None;
                 if (debugFocus_ == 4) return Effect::ClearShaderCache;
                 if (debugFocus_ == 5) return Effect::BackupSaves;
+                if (debugFocus_ == kRestoreSavesRow) {
+                    if (!restoreArmed_) {
+                        restoreArmed_ = true;
+                        restoreSaveStatus_ = "Press A again to overwrite saves";
+                        focusRev_++;
+                        return Effect::None;
+                    }
+                    restoreArmed_ = false;
+                    focusRev_++;
+                    return Effect::RestoreSaves;
+                }
             }
         }
         return Effect::None;
+    }
+
+    /* Cancels an armed first press and puts the row's text back. */
+    void DisarmRestore() {
+        if (!restoreArmed_) return;
+        restoreArmed_ = false;
+        restoreSaveStatus_ = kRestoreSaveDefault;
+        focusRev_++;
     }
 
     void ClampAll() {
@@ -1160,6 +1188,9 @@ private:
     int debugFocus_ = 0;
     std::string shaderCacheStatus_ = "Delete cached DXBC/PSO";
     std::string saveBackupStatus_ = "Copy saves to backup folder";
+    static constexpr const char* kRestoreSaveDefault = "Copy USB or LocalState backup over saves";
+    std::string restoreSaveStatus_ = kRestoreSaveDefault;
+    bool restoreArmed_ = false;
     int guideScroll_ = 0;
     int guideViewport_ = 18;
 

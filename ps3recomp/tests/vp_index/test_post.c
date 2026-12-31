@@ -8,7 +8,8 @@
  *   - rsx_post_active() is 0 for the defaults and 1 for each stage, with the 0.001 gamma tolerance;
  *   - the root constants and the pass plan (1 or 2 passes, shader variants) for every combination;
  *   - every composed pixel shader is complete, balanced, binds t0/s0/b0 and has the right entry logic;
- *   - the CPU reference maths (gamma, CAS, colour grade) hold the properties the shader relies on. */
+ *   - the CPU reference maths (gamma, CAS, colour grade) hold the properties the shader relies on;
+ *   - DES_COLOR noir/sepia/dark/autumn (modes 4..7), DES_FRACTURED (parser, rc.w, the grade-pass-only x flip). */
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -330,6 +331,155 @@ static void test_grade_ref(void)
     CHECK(range_bad == 0);
 }
 
+static int count_sub(const char* hay, const char* needle)
+{
+    int n = 0;
+    const size_t len = strlen(needle);
+    for (const char* p = hay; (p = strstr(p, needle)) != NULL; p += len) n++;
+    return n;
+}
+
+static void test_filters_and_fractured(void)
+{
+    /* DES_COLOR: the four new modes, and the old names keep their numbers */
+    CHECK(rsx_post_parse_color("noir") == 4);
+    CHECK(rsx_post_parse_color("SEPIA") == 5);
+    CHECK(rsx_post_parse_color("dark") == 6);
+    CHECK(rsx_post_parse_color("Autumn") == 7);
+    CHECK(rsx_post_parse_color("sepiaa") == 0 && rsx_post_parse_color("nope") == 0);
+    CHECK(rsx_post_parse_color("remake") == 3 && rsx_post_parse_color("vivid") == 2);
+    CHECK(strcmp(rsx_post_color_name(4), "noir") == 0 && strcmp(rsx_post_color_name(5), "sepia") == 0);
+    CHECK(strcmp(rsx_post_color_name(6), "dark") == 0 && strcmp(rsx_post_color_name(7), "autumn") == 0);
+    CHECK(strcmp(rsx_post_color_name(8), "off") == 0 && strcmp(rsx_post_color_name(3), "remake") == 0);
+
+    /* DES_FRACTURED: "1" and "on" (any case) are on; everything else is off */
+    CHECK(rsx_post_parse_fractured(NULL) == 0);
+    CHECK(rsx_post_parse_fractured("") == 0);
+    CHECK(rsx_post_parse_fractured("0") == 0);
+    CHECK(rsx_post_parse_fractured("1") == 1);
+    CHECK(rsx_post_parse_fractured("on") == 1);
+    CHECK(rsx_post_parse_fractured("ON") == 1 && rsx_post_parse_fractured("On") == 1);
+    CHECK(rsx_post_parse_fractured("off") == 0 && rsx_post_parse_fractured("yes") == 0);
+    CHECK(rsx_post_parse_fractured("11") == 0 && rsx_post_parse_fractured("true") == 0);
+
+    /* config: the old entry point sets fractured = 0; the _ex entry point reads it */
+    RsxPostCfg c;
+    rsx_post_cfg_from_env(&c, NULL, NULL, NULL, NULL);
+    CHECK(c.fractured == 0);
+    rsx_post_cfg_from_env_ex(&c, NULL, NULL, NULL, NULL, NULL);
+    CHECK(c.fractured == 0 && rsx_post_active(&c) == 0);          /* defaults stay zero overhead */
+    rsx_post_cfg_from_env_ex(&c, NULL, NULL, NULL, NULL, "1");
+    CHECK(c.fractured == 1 && rsx_post_active(&c) == 1);          /* fractured alone turns the pass on */
+    rsx_post_cfg_from_env_ex(&c, "off", "off", "1", "off", "0");
+    CHECK(c.fractured == 0 && rsx_post_active(&c) == 0);
+    rsx_post_cfg_from_env_ex(&c, NULL, NULL, NULL, "noir", "on");
+    CHECK(c.color == 4 && c.fractured == 1);
+
+    /* root constants: rc.w carries the flag, the other slots are unchanged */
+    float rc[4];
+    rsx_post_cfg_from_env_ex(&c, NULL, NULL, NULL, "autumn", "1");
+    rsx_post_consts(&c, rc);
+    CHECK(near(rc[2], 7.0f, 1e-6f) && near(rc[3], 1.0f, 1e-6f));
+    rsx_post_cfg_from_env_ex(&c, NULL, NULL, NULL, "autumn", NULL);
+    rsx_post_consts(&c, rc);
+    CHECK(near(rc[2], 7.0f, 1e-6f) && near(rc[3], 0.0f, 1e-6f));
+
+    /* plan: fractured alone is one grade pass (identity grade, the flip lives there) */
+    RsxPostPlan p;
+    rsx_post_cfg_from_env_ex(&c, NULL, NULL, NULL, NULL, "1");
+    rsx_post_plan(&c, &p);
+    CHECK(p.passes == 1 && p.v1 == RSX_POST_V_GRADE);
+
+    /* shader: the flip is in the grade pass only, first in main, exactly once */
+    const char* flip = "rc.w > 0.5";
+    const char* flipLine = "pos.x = float(fw) - pos.x;";
+    char ps[16384];
+    const unsigned gradeVariants[] = { RSX_POST_V_GRADE, RSX_POST_V_FXAA | RSX_POST_V_GRADE,
+                                       RSX_POST_V_CAS | RSX_POST_V_GRADE };
+    for (size_t i = 0; i < sizeof gradeVariants / sizeof gradeVariants[0]; i++) {
+        const size_t n = rsx_post_compose_ps(ps, sizeof ps, gradeVariants[i]);
+        CHECK(n > 0 && n == strlen(ps));
+        CHECK(count_sub(ps, flip) == 1 && count_sub(ps, flipLine) == 1);
+        const char* mainp = strstr(ps, "float4 main(float4 pos : SV_Position)");
+        const char* fp = strstr(ps, flip);
+        const char* tap = strstr(ps, "    float4 o = ");
+        CHECK(mainp && fp && tap && mainp < fp && fp < tap);      /* before any tap reads pos */
+        CHECK(!has(ps, "fma("));
+    }
+    /* the non-grade pass (pass 1 of FXAA + CAS) never flips */
+    const unsigned plainVariants[] = { RSX_POST_V_FXAA, RSX_POST_V_CAS, 0u };
+    for (size_t i = 0; i < sizeof plainVariants / sizeof plainVariants[0]; i++) {
+        const size_t n = rsx_post_compose_ps(ps, sizeof ps, plainVariants[i]);
+        CHECK(n > 0);
+        CHECK(!has(ps, flip) && !has(ps, "pos.x = float(fw)"));
+        CHECK(!has(ps, "rc.w"));
+    }
+    /* the grade body: every new mode has its own exact branch; the old ones keep theirs */
+    const char* branches[] = { "mode > 0.5 && mode < 3.5", "mode > 2.5 && mode < 3.5",
+                               "mode > 3.5 && mode < 4.5", "mode > 4.5 && mode < 5.5",
+                               "mode > 5.5 && mode < 6.5", "mode > 6.5" };
+    for (size_t i = 0; i < sizeof branches / sizeof branches[0]; i++)
+        CHECK(has(RSX_POST_GRADE_CORE, branches[i]));
+    CHECK(!has(RSX_POST_GRADE_CORE, "fma(") && !has(RSX_POST_GRADE_CORE, "PipelineLibrary"));
+    CHECK(!has(RSX_POST_GRADE_CORE, "GetCachedBlob") && !has(RSX_POST_GRADE_CORE, "GetCompletedValue"));
+
+    /* CPU reference, noir: monochrome (fixed channel ratio for any input) and a cool silver tint */
+    float g[3] = { 0.5f, 0.5f, 0.5f };
+    rsx_post_grade_ref(g, 4);
+    CHECK(g[2] > g[1] && g[1] > g[0]);
+    float col[3] = { 0.9f, 0.2f, 0.1f };
+    rsx_post_grade_ref(col, 4);
+    CHECK(near(col[0] / col[1], 0.975f / 0.990f, 1e-4f));
+    CHECK(near(col[2] / col[1], 1.035f / 0.990f, 1e-4f));
+    float nd[3] = { 0.2f, 0.2f, 0.2f }, nb[3] = { 0.8f, 0.8f, 0.8f };
+    rsx_post_grade_ref(nd, 4);
+    rsx_post_grade_ref(nb, 4);
+    CHECK(nd[1] < 0.2f);                                  /* S-curve: darks go down */
+    CHECK(nb[1] > 0.8f);                                  /* S-curve: brights go up */
+
+    /* sepia: warm, with the R:G:B ratio of the parchment tint for a mid grey */
+    float sp[3] = { 0.5f, 0.5f, 0.5f };
+    rsx_post_grade_ref(sp, 5);
+    CHECK(near(sp[0], 0.535f, 1e-4f) && near(sp[1], 0.475f, 1e-4f) && near(sp[2], 0.390f, 1e-4f));
+    CHECK(sp[0] > sp[1] && sp[1] > sp[2]);
+
+    /* dark: 35% desaturation (saturation falls well below the input), darker shadows, cool shadow cast */
+    float dk[3] = { 0.8f, 0.3f, 0.2f };
+    const float satIn = 0.8f - 0.2f;
+    rsx_post_grade_ref(dk, 6);
+    const float satOut = fmaxf(dk[0], fmaxf(dk[1], dk[2])) - fminf(dk[0], fminf(dk[1], dk[2]));
+    CHECK(satOut < satIn * 0.75f);
+    float dsh[3] = { 0.2f, 0.2f, 0.2f };
+    rsx_post_grade_ref(dsh, 6);
+    CHECK(dsh[0] < 0.2f && dsh[2] > dsh[0]);            /* deeper shadows, slate blue lift */
+    float dhi[3] = { 0.9f, 0.9f, 0.9f };
+    rsx_post_grade_ref(dhi, 6);
+    CHECK(dhi[0] > 0.9f);                               /* crisp highlights */
+
+    /* autumn: golden highlights (red over blue), ochre midtones (red > green > blue), teal shadows */
+    float ah[3] = { 0.9f, 0.9f, 0.9f }, am[3] = { 0.5f, 0.5f, 0.5f }, as[3] = { 0.1f, 0.1f, 0.1f };
+    rsx_post_grade_ref(ah, 7);
+    rsx_post_grade_ref(am, 7);
+    rsx_post_grade_ref(as, 7);
+    CHECK(ah[0] > ah[2]);
+    CHECK(am[0] > am[1] && am[1] > am[2]);
+    CHECK(as[2] > as[0]);
+
+    /* every mode 0..7 keeps values in [0, 1] over a sweep; out-of-range modes are identity */
+    int bad = 0;
+    for (int m = 0; m <= 7; m++)
+        for (int i = 0; i <= 20; i++)
+            for (int j = 0; j <= 20; j += 4) {
+                float v[3] = { i / 20.0f, j / 20.0f, (20 - i) / 20.0f };
+                rsx_post_grade_ref(v, m);
+                for (int k = 0; k < 3; k++) if (!(v[k] >= 0.0f && v[k] <= 1.0f)) bad++;
+            }
+    CHECK(bad == 0);
+    float idv[3] = { 0.3f, 0.6f, 0.2f };
+    rsx_post_grade_ref(idv, 8);
+    CHECK(idv[0] == 0.3f && idv[1] == 0.6f && idv[2] == 0.2f);
+}
+
 int main(void)
 {
     test_parsers();
@@ -340,6 +490,7 @@ int main(void)
     test_gamma_ref();
     test_cas_ref();
     test_grade_ref();
+    test_filters_and_fractured();
     printf("%s: %d checks, %d failures\n", __FILE__, checks, fails);
     return fails != 0;
 }

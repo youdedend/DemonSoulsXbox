@@ -130,6 +130,7 @@ private:
     /* Round 64 Diagnostic Controls maintenance. Never throws; results go to the row's status text. */
     void clear_shader_cache();   /* LocalState\shader_cache: delete the cached DXBC/PSO files */
     void backup_saves();         /* savedata -> USB\savedata_backup, else LocalState\savedata_backup */
+    void restore_saves();        /* USB\savedata_backup, else LocalState\savedata_backup -> savedata (two-press, Round 67) */
     void start_overlay();
     bool recover_graphics();
     void stop_graphics(std::string const& error);

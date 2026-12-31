@@ -14308,16 +14308,16 @@ void rsx_d3d12_on_game_launch(void)
     /* DES_AA / DES_SHARPEN / DES_GAMMA / DES_COLOR (des.ini, read after the file loads): all off by
      * default. Re-read on every launch; when none is active, the post resources are released. */
     { static int s_aa_logged = 0;
-      rsx_post_cfg_from_env(&s_post_cfg, getenv("DES_AA"), getenv("DES_SHARPEN"), getenv("DES_GAMMA"),
-                            getenv("DES_COLOR"));
+      rsx_post_cfg_from_env_ex(&s_post_cfg, getenv("DES_AA"), getenv("DES_SHARPEN"), getenv("DES_GAMMA"),
+                               getenv("DES_COLOR"), getenv("DES_FRACTURED"));
       s_post_on = rsx_post_active(&s_post_cfg);
       if (!s_aa_logged) {
           s_aa_logged = 1;
           printf("[D3D12] anti-aliasing: %s\n", rsx_post_aa_name(s_post_cfg.aa));
       }
-      printf("[D3D12] post-process: aa=%s sharpen=%s gamma=%.2f color=%s (active=%d)\n",
+      printf("[D3D12] post-process: aa=%s sharpen=%s gamma=%.2f color=%s fractured=%d (active=%d)\n",
              rsx_post_aa_name(s_post_cfg.aa), rsx_post_sharpen_name(s_post_cfg.sharpen), s_post_cfg.gamma,
-             rsx_post_color_name(s_post_cfg.color), s_post_on);
+             rsx_post_color_name(s_post_cfg.color), s_post_cfg.fractured, s_post_on);
       if (!s_post_on) post_release(); }
     /* DES_OCCLUSION (fallback LD_OCCLUSION), default on; =0 keeps the old 0xFFFF ZPASS report. */
     { const char* e = getenv("DES_OCCLUSION");
