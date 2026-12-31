@@ -3,13 +3,17 @@
 
 The pack holds ONLY:
   * the community Arabic text (ar_text.json, logical order) shaped with upstream arshape.py, exactly as
-    apply_ar.to_game() shapes it when no width is given, plus the EXTRA string;
+    apply_ar.to_game() shapes it when no width is given, plus the EXTRA string; REWRAP strings stay logical;
   * 8-bit alpha glyph masks of the Arabic presentation forms and Arabic-Indic digits, rendered from
-    Noto Sans Arabic (SIL OFL 1.1) at the upstream weights (dsfont24 = 500, talkfont24 = 700);
-  * the community title logo picture (title_logo_ar.png).
+    Noto Sans Arabic (SIL OFL 1.1) at the upstream weights (dsfont24 = 500, talkfont24 = 700), with the
+    upstream dot spacing and joining overlap (make_ar_font.render);
+  * the title logo as BC1 (DXT1) texels of the 1024x1024 texture "Title" (make_ar_title.py layout);
+  * 8-bit alpha masks of the HUD labels (make_ar_hud.py letters) and of the five centre-screen banners
+    (make_ar_banners.py phrases, Noto Naskh Arabic, SIL OFL 1.1);
+  * the bidi classes of the code points the strings use (exact, from unicodedata).
 It holds no Sony / FromSoftware bytes: no disc file, no CCM / TPF / FMG / DRB, no English game text.
-Layouts that depend on the player's disc (cell positions, BC3 page edits, DRB patches) are NOT in the
-pack; the Part 2 patcher derives them at install time from the player's own files.
+Layouts that depend on the player's disc (cell positions, BC3 page edits, the banner tint and the label box
+colours) are NOT in the pack; the patcher derives them at install time from the player's own files.
 
 Usage:
   build_arabic_pack.py --upstream /tmp/upstream_des --out xbox/Assets/arabic/arabic_pack.bin
@@ -22,9 +26,15 @@ Format (little-endian), version 1:
         units x UTF-16LE code units. flags: 1 US_ONLY, 2 REWRAP (logical text, wrapped by the patcher),
         4 EXTRA (string the game does not have, added for a menu.drb shape).
   GLY0: u32 count; per glyph: u32 cp, u8 style (0 dsfont24, 1 talkfont24), u8 is_digit, u8 width,
-        u8 height, u8 advance, i8 pre, i8 bearing_y, u8 reserved, then width*height alpha bytes.
-  TTL0: the title logo PNG, unchanged.
-  META: UTF-8 JSON with the upstream commit and the SHA-256 of each input.
+        u8 height, u8 advance (the CCM advance: width - 1 for joining-right forms, else width), i8 pre,
+        i8 bearing_y, u8 reserved, then width*height alpha bytes. Cell height is 26, baseline row 19.
+  TTL0: BC1 mip 0 of the 1024x1024 "Title" texture (524288 bytes); not compressed further than zlib.
+  HUD0: u32 count (2); per label: u16 x0, u16 y0, u16 w, u16 h, u16 n, n x UTF-16LE text, w*h alpha.
+  BAN0: u32 count (5); per banner: u8 name_len, name, u16 w, u16 h, u16 area_count, per area: u16 x0,
+        u16 x1, u16 n, n x UTF-16LE text; then w*h alpha (the whole texture, areas composed).
+  BIDI: u32 count; per entry: u32 cp, u8 class (0 L,1 R,2 AL,3 EN,4 ES,5 ET,6 AN,7 CS,8 NSM,9 BN,10 B,
+        11 S,12 WS,13 ON).
+  META: UTF-8 JSON with the upstream commit, the rendering settings and the SHA-256 of each input.
 """
 import argparse
 import hashlib
@@ -34,8 +44,10 @@ import os
 import re
 import struct
 import sys
+import unicodedata
 import zlib
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 # Upstream rules, mirrored from translations/arabic/apply_ar.py (kept in step by the cross-check test).
@@ -48,17 +60,22 @@ US_ONLY = {('menu', 77): {30101}}
 BND_ID = {'menu': 0, 'item': 1}
 
 FLAG_US_ONLY, FLAG_REWRAP, FLAG_EXTRA = 1, 2, 4
-
-# glyph set: apply_ar / make_ar_font ARABIC + DIGITS
-ARABIC_CPS = list(range(0xFE80, 0xFEFD)) + [0x060C, 0x061B, 0x061F, 0x0640]
-DIGIT_CPS = list(range(0x0660, 0x066A))
-JOIN_OVERLAP = 1
-STYLES = {'dsfont24': (0, 500), 'talkfont24': (1, 700)}   # style id, weight
-GLYPH_SIZE = 20
+BIDI_CLASSES = ['L', 'R', 'AL', 'EN', 'ES', 'ET', 'AN', 'CS', 'NSM', 'BN', 'B', 'S', 'WS', 'ON']
 CELL_H = 26
 BASELINE = 19
-
-GLYPH_TAG = 'GLY0'
+# The banner and HUD masks are drawn with Pillow's BASIC layout (arshape shapes the text) on every build machine,
+# so the pack is the same wherever it is built (RAQM, when present, would order the text differently).
+BANNER_SS, BANNER_ALEF, BANNER_WGHT, BANNER_MARGIN = 4, 1.0, 500, 12
+BANNER_CAP_H, BANNER_BASE = 40, 84          # canonical capital height and baseline row of an English banner
+HUD_SS, HUD_BOX = 6, (1, 2, 18, 17)         # canonical letter box inside the 19x19 label cell (x0, y0, x1, y1)
+HUD_LABELS = [((79, 404), 'يس'), ((102, 404), 'يم')]   # menu.drb's L and R labels (make_ar_hud.py)
+BANNERS = [('Menu15', [((0, 440), 'لقد مت'), ((440, 1024), 'ثم بعثت')]),     # YOU DIED / YOU REVIVED
+           ('Menu14', [((0, 1024), 'تدمر الشيطان')]),                       # THE DEMON WAS DESTROYED
+           ('Menu16', [((0, 1024), 'إسترجعت الأرواح المفقودة')]),           # YOU REGAINED LOST SOUL
+           ('Menu17', [((0, 1024), 'تدمر الهدف')]),                         # TARGET WAS DESTROYED
+           ('Menu18', [((0, 1024), 'تدمر الطيف الأسود')])]                  # BLACK PHANTOM WAS DESTROYED
+BANNER_ORDER = ['Menu14', 'Menu15', 'Menu16', 'Menu17', 'Menu18']
+TITLE_W, TITLE_H = 1024, 1024
 
 
 def sha256(path):
@@ -82,10 +99,15 @@ def upstream_sha(root):
     return head
 
 
-def load_shaper(upstream):
-    sys.path.insert(0, os.path.join(upstream, 'translations', 'arabic'))
-    import arshape  # noqa: E402  (pure stdlib)
-    return arshape
+def load_upstream(upstream):
+    """arshape (pure stdlib), make_ar_font and make_ar_title (their own imports resolve inside the clone)."""
+    arab = os.path.join(upstream, 'translations', 'arabic')
+    sys.path.insert(0, arab)
+    sys.path.insert(0, os.path.join(upstream, 'tools'))
+    import arshape                    # noqa: E402
+    import make_ar_font               # noqa: E402
+    import make_ar_title              # noqa: E402
+    return arshape, make_ar_font, make_ar_title
 
 
 def to_game(arshape, text):
@@ -114,7 +136,7 @@ def check_no_latin(text, where):
         MIXED[0] += 1
 
 
-def build_strings(arshape, ar):
+def build_strings(arshape, ar, seen_text):
     records = []
     seen = set()
     for bnd in ('menu', 'item'):
@@ -125,7 +147,8 @@ def build_strings(arshape, ar):
                 flags = 0
                 if (bnd, fmg) in REWRAP:
                     flags |= FLAG_REWRAP
-                    stored = '\n'.join(l.strip(' ') for l in text.split('\n'))   # logical; wrapped on device
+                    # logical; wrapped on device. NFC here, as arshape.shape() normalises first.
+                    stored = unicodedata.normalize('NFC', '\n'.join(l.strip(' ') for l in text.split('\n')))
                 else:
                     stored = to_game(arshape, text)
                 if eid in US_ONLY.get((bnd, fmg), set()):
@@ -133,12 +156,15 @@ def build_strings(arshape, ar):
                 check_no_latin(text, '%s/%d/%d' % (bnd, fmg, eid))
                 records.append((BND_ID[bnd], fmg, eid, flags, stored))
                 seen.add((bnd, fmg, eid))
+                seen_text.append(stored)
     for (bnd, fmg), table in EXTRA.items():
         for eid, text in table.items():
             if (bnd, fmg, eid) in seen:
                 raise SystemExit('EXTRA id already in ar_text.json: %s/%d/%d' % (bnd, fmg, eid))
             check_no_latin(text, 'extra %s/%d/%d' % (bnd, fmg, eid))
-            records.append((BND_ID[bnd], fmg, eid, FLAG_EXTRA, to_game(arshape, text)))
+            stored = to_game(arshape, text)
+            records.append((BND_ID[bnd], fmg, eid, FLAG_EXTRA, stored))
+            seen_text.append(stored)
     records.sort(key=lambda r: (r[0], r[1], r[2]))
     out = bytearray(struct.pack('<I', len(records)))
     for bnd, fmg, eid, flags, text in records:
@@ -147,29 +173,164 @@ def build_strings(arshape, ar):
     return bytes(out), len(records)
 
 
-def render_glyphs(font_path):
+def render_glyphs(make_ar_font):
+    """The glyph cells of make_ar_font.build(): render() for every presentation form and digit, with the
+    upstream dot spreading and joining strokes. The advance stored is the CCM advance the patcher writes."""
     out = bytearray()
     count = 0
     records = []
-    for style_name, (style_id, weight) in STYLES.items():
-        font = ImageFont.truetype(font_path, GLYPH_SIZE)
-        font.set_variation_by_axes([weight])
-        for cp in ARABIC_CPS + DIGIT_CPS:
-            ch = chr(cp)
-            adv = font.getlength(ch)
-            width = int(math.ceil(adv)) + 4
-            img = Image.new('L', (width, CELL_H), 0)
-            ImageDraw.Draw(img).text((2, BASELINE), ch, font=font, fill=255, anchor='ls')
-            is_digit = 1 if cp in DIGIT_CPS else 0
-            overlap = 0 if is_digit or cp not in ARABIC_CPS else JOIN_OVERLAP
-            advance = max(0, min(255, int(adv) - overlap))
-            records.append((cp, style_id, is_digit, width, CELL_H, advance, 0, 0, img.tobytes()))
+    for style_name, st0 in make_ar_font.STYLE.items():
+        st = dict(st0)
+        style_id = 0 if style_name == 'dsfont24' else 1
+        for cp in make_ar_font.ARABIC + list(make_ar_font.DIGITS):
+            cell = make_ar_font.render(cp, st, CELL_H)
+            if cell is None:
+                continue
+            w = cell.shape[1]
+            is_digit = 1 if cp in make_ar_font.DIGITS else 0
+            if is_digit:
+                adv = w
+            else:
+                adv = w - st['overlap'] if cp in make_ar_font.JOINS_RIGHT else w
+            if not (0 < w <= 255 and 0 < adv <= 255):
+                raise SystemExit('glyph U+%04X does not fit the record' % cp)
+            records.append((cp, style_id, is_digit, w, CELL_H, adv, 0, 0, cell.tobytes()))
             count += 1
     out += struct.pack('<I', count)
     for cp, style_id, is_digit, width, height, advance, pre, bearing, alpha in records:
         out += struct.pack('<IBBBBBbbB', cp, style_id, is_digit, width, height, advance, pre, bearing, 0)
         out += alpha
     return bytes(out), count
+
+
+def title_bc1(make_ar_title, art_path):
+    """TTL0: mip 0 of the Title texture, built as make_ar_title.build() does (its layout and BC1 encoder)."""
+    im = Image.open(art_path)
+    if im.mode in ('RGBA', 'LA'):
+        bg = Image.new('RGBA', im.size, (0, 0, 0, 255))
+        bg.alpha_composite(im.convert('RGBA'))
+        im = bg
+    scr = np.asarray(im.convert('L').resize((make_ar_title.W, make_ar_title.H), Image.LANCZOS))
+    page = np.zeros((TITLE_H, TITLE_W), np.uint8)
+    page[0:720, 0:1024] = scr[:, :1024]
+    page[729:985, 0:720] = np.asarray(Image.fromarray(scr[:, 1024:1280]).transpose(Image.ROTATE_270))
+    data = make_ar_title.bc1_encode(page)
+    if len(data) != TITLE_W * TITLE_H // 2:
+        raise SystemExit('title BC1 size %d' % len(data))
+    return data
+
+
+def banner_font(size, naskh):
+    f = ImageFont.truetype(naskh, size, layout_engine=ImageFont.Layout.BASIC)
+    try:
+        f.set_variation_by_axes([BANNER_WGHT])
+    except Exception:
+        pass
+    return f
+
+
+def alef_height(size, naskh):
+    f = banner_font(size, naskh)
+    im = Image.new('L', (size * 2, size * 3), 0)
+    ImageDraw.Draw(im).text((size // 2, size * 2), 'ا', font=f, fill=255, anchor='ls')
+    b = im.getbbox()
+    return b[3] - b[1]
+
+
+def banner_area_alpha(x0, x1, text, arshape, naskh):
+    """make_ar_banners.draw_area with the English capitals replaced by BANNER_CAP_H, baseline BANNER_BASE, and
+    the centre of the area. Returns an (128, x1-x0) uint8 alpha mask."""
+    SS = BANNER_SS
+    cx = (x1 - x0) / 2
+    size = round(1000 * BANNER_CAP_H * SS * BANNER_ALEF / alef_height(1000, naskh))
+    f = banner_font(size, naskh)
+    W, H = (x1 - x0) * SS * 3, 128 * SS * 2
+    big = Image.new('L', (W, H), 0)
+    by = 128 * SS
+    ImageDraw.Draw(big).text((W // 2, by), arshape.layout(text), font=f, fill=255, anchor='ms')
+    l, t, r, b = big.getbbox()
+    room = ((x1 - x0) - 2 * BANNER_MARGIN) * SS
+    k = min(1.0, room / (r - l))
+    g = big.crop((l, 0, r, H))
+    if k < 1:
+        g = g.resize((round(g.width * k), round(H * k)), Image.LANCZOS)
+    out = Image.new('L', ((x1 - x0) * SS, 128 * SS), 0)
+    out.paste(g, (round(cx * SS - g.width / 2), round(BANNER_BASE * SS - by * k)))
+    return np.asarray(out.resize((x1 - x0, 128), Image.LANCZOS)).astype(np.uint8)
+
+
+def hud_alpha(text, arshape, font_path):
+    """make_ar_hud.draw_label's glyph, fitted to the canonical letter box, as a 19x19 alpha mask."""
+    SS = HUD_SS
+    ix0, iy0, ix1, iy1 = HUD_BOX
+    w, h = 19, 19
+    bw_, bh_ = (ix1 - ix0) * SS, (iy1 - iy0) * SS
+    vis = arshape.visual(arshape.shape(text))
+    f = ImageFont.truetype(font_path, 16 * SS, layout_engine=ImageFont.Layout.BASIC)
+    try:
+        f.set_variation_by_axes([700])
+    except Exception:
+        pass
+    tmp = Image.new('L', (40 * SS, 30 * SS), 0)
+    td = ImageDraw.Draw(tmp)
+    bb = td.textbbox((4 * SS, 4 * SS), vis, font=f)
+    td.text((4 * SS, 4 * SS), vis, font=f, fill=255)
+    glyph = tmp.crop(bb)
+    gh = bh_
+    gw = round(glyph.width * gh / glyph.height)
+    if gw > bw_:
+        gw2 = max(bw_, round(gw * 0.7))
+        if gw2 > bw_:
+            gh = round(gh * bw_ / gw2)
+            gw2 = bw_
+        gw = gw2
+    glyph = glyph.resize((gw, gh), Image.LANCZOS)
+    big = Image.new('L', (w * SS, h * SS), 0)
+    big.paste(glyph, (round((ix0 + ix1) / 2 * SS - gw / 2), round((iy0 + iy1) / 2 * SS - gh / 2)))
+    return np.asarray(big.resize((w, h), Image.LANCZOS)).astype(np.uint8)
+
+
+def pack_hud(arshape, font_path):
+    out = bytearray(struct.pack('<I', len(HUD_LABELS)))
+    for (x0, y0), text in HUD_LABELS:
+        alpha = hud_alpha(text, arshape, font_path)
+        units = text.encode('utf-16-le')
+        out += struct.pack('<HHHHH', x0, y0, alpha.shape[1], alpha.shape[0], len(units) // 2) + units
+        out += alpha.tobytes()
+    return bytes(out)
+
+
+def pack_banners(arshape, naskh):
+    out = bytearray(struct.pack('<I', len(BANNER_ORDER)))
+    table = dict(BANNERS)
+    for name in BANNER_ORDER:
+        areas = table[name]
+        mask = np.zeros((128, 1024), np.uint8)
+        for (x0, x1), text in areas:
+            mask[:, x0:x1] = banner_area_alpha(x0, x1, text, arshape, naskh)
+        nb = name.encode('ascii')
+        out += struct.pack('<B', len(nb)) + nb + struct.pack('<HHH', 1024, 128, len(areas))
+        for (x0, x1), text in areas:
+            units = text.encode('utf-16-le')
+            out += struct.pack('<HHH', x0, x1, len(units) // 2) + units
+        out += mask.tobytes()
+    return bytes(out)
+
+
+def pack_bidi(texts):
+    cps = set()
+    for t in texts:
+        cps.update(ord(ch) for ch in t)
+    cps.discard(0x0A)                       # line breaks are not in a line
+    out = bytearray(struct.pack('<I', len(cps)))
+    for cp in sorted(cps):
+        cls = unicodedata.bidirectional(chr(cp)) or 'L'
+        if cls in ('LRE', 'RLE', 'LRO', 'RLO', 'PDF', 'LRI', 'RLI', 'FSI', 'PDI', 'BN'):
+            cls = 'BN'
+        if cls not in BIDI_CLASSES:
+            raise SystemExit('bidi class %s of U+%04X is not supported' % (cls, cp))
+        out += struct.pack('<IB', cp, BIDI_CLASSES.index(cls))
+    return bytes(out), len(cps)
 
 
 def build_pack(sections):
@@ -197,39 +358,50 @@ def main():
     arab = os.path.join(a.upstream, 'translations', 'arabic')
     text_path = os.path.join(arab, 'ar_text.json')
     font_path = os.path.join(arab, 'fonts', 'NotoSansArabic.ttf')
+    naskh_path = os.path.join(arab, 'fonts', 'NotoNaskhArabic.ttf')
     logo_path = os.path.join(arab, 'title_logo_ar.png')
-    for p in (text_path, font_path, logo_path):
+    for p in (text_path, font_path, naskh_path, logo_path):
         if not os.path.isfile(p):
             raise SystemExit('missing upstream input: %s' % p)
 
-    arshape = load_shaper(a.upstream)
+    arshape, make_ar_font, make_ar_title = load_upstream(a.upstream)
     ar = json.load(open(text_path, encoding='utf-8'))
-    str_raw, n_str = build_strings(arshape, ar)
-    gly_raw, n_gly = render_glyphs(font_path)
-    logo = open(logo_path, 'rb').read()
-    if logo[:8] != b'\x89PNG\r\n\x1a\n':
-        raise SystemExit('title_logo_ar.png is not a PNG')
+    texts = []
+    str_raw, n_str = build_strings(arshape, ar, texts)
+    gly_raw, n_gly = render_glyphs(make_ar_font)
+    ttl = title_bc1(make_ar_title, logo_path)
+    hud = pack_hud(arshape, font_path)
+    ban = pack_banners(arshape, naskh_path)
+    bidi_raw, n_bidi = pack_bidi(texts)
     meta = {
         'format': 'DSAR v1',
         'upstream': 'timboat/demons-souls-recomp',
         'upstream_commit': upstream_sha(a.upstream),
         'strings': n_str,
         'glyphs': n_gly,
+        'bidi_codepoints': n_bidi,
+        'rendering': {'glyph_cell_height': CELL_H, 'glyph_baseline': BASELINE, 'banner_layout': 'BASIC',
+                      'banner_cap_height': BANNER_CAP_H, 'banner_baseline': BANNER_BASE,
+                      'hud_box': list(HUD_BOX)},
         'inputs_sha256': {
             'ar_text.json': sha256(text_path),
             'fonts/NotoSansArabic.ttf': sha256(font_path),
+            'fonts/NotoNaskhArabic.ttf': sha256(naskh_path),
             'title_logo_ar.png': sha256(logo_path),
         },
-        'licence': 'community text; Noto Sans Arabic SIL OFL 1.1; title logo per upstream README',
+        'licence': 'community text; Noto Sans Arabic and Noto Naskh Arabic SIL OFL 1.1; title logo per upstream README',
     }
-    sections = [('STR0', str_raw), (GLYPH_TAG, gly_raw), ('TTL0', logo),
+    sections = [('STR0', str_raw), ('GLY0', gly_raw), ('TTL0', ttl), ('HUD0', hud), ('BAN0', ban),
+                ('BIDI', bidi_raw),
                 ('META', json.dumps(meta, sort_keys=True, ensure_ascii=False).encode('utf-8'))]
     data = build_pack(sections)
+    if len(data) > 1_200_000:
+        raise SystemExit('arabic_pack.bin is over 1.2 MiB: %d bytes' % len(data))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'wb') as f:
         f.write(data)
-    print('strings %d (%d with a Latin button name), glyphs %d, title logo %d bytes'
-          % (n_str, MIXED[0], n_gly, len(logo)))
+    print('strings %d (%d with a Latin button name), glyphs %d, title BC1 %d bytes, bidi %d code points'
+          % (n_str, MIXED[0], n_gly, len(ttl), n_bidi))
     print('arabic_pack.bin %d bytes, crc32 %08x' % (len(data), struct.unpack_from('<I', data, 0x0C)[0]))
 
 
