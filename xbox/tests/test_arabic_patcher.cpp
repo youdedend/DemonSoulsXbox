@@ -733,7 +733,14 @@ static void TestDrbPatch() {
 
 // ---- a synthetic menu.tpf with Title, Menu08 (BC3, HUD labels) and Menu14-18 (BC1 banners)
 
-static Bytes BuildMenuTpf() {
+// Menu00 (the L1/R1/L2/R2 and face cells of the start menu): BC3 512x512, a checker of alpha, all mips.
+static Bytes XboxMenu00Texture() {
+    std::vector<int> a(512 * 512);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = (((i % 512) ^ (i / 512)) & 1) ? 255 : 0;
+    return WithMipChain(EncodeBc3Alpha(a, 512, 512, kWhiteBc3Colour), 512, 512);
+}
+
+static Bytes BuildMenuTpf(bool withMenu00 = false) {
     // Title: any BC1 (the patch overwrites mip 0)
     Bytes title(512 * 1024, 0x55);
     // Menu08: dark box, cream letters in both label cells (79,404) and (102,404), BC3 512x512
@@ -787,6 +794,7 @@ static Bytes BuildMenuTpf() {
     Bytes other(32);
     for (size_t i = 0; i < other.size(); ++i) other[i] = uint8_t(i * 7 + 3);
     texs.push_back(TestTex{"Other", 0, 1, 16, 16, other});
+    if (withMenu00) texs.push_back(TestTex{"Menu00", 5, 10, 512, 512, XboxMenu00Texture()});
     return BuildTpf(texs);
 }
 
@@ -1104,6 +1112,16 @@ static bool RunOverlay(const ArabicPack& pack, const SourceReader& src, Files& o
     return BuildArabicOverlay(pack, src, w, PatchOptions{}, res, &err);
 }
 
+static bool RunOverlayOpts(const ArabicPack& pack, const SourceReader& src, const PatchOptions& opt, Files& out,
+                           PatchResult& res, std::string& err) {
+    out.clear();
+    OverlayWriter w = [&out](const std::string& rel, const Bytes& d) {
+        out[rel] = d;
+        return true;
+    };
+    return BuildArabicOverlay(pack, src, w, opt, res, &err);
+}
+
 static void TestOverlay(const ArabicPack& pack) {
     ArabicPack subset;
     const Files usr = BuildUsrdir(pack, subset);
@@ -1389,6 +1407,265 @@ static void TestWrap(const ArabicPack& pack) {
     CHECK(chars >= text.size() / 2, "WrapArabicToWidth: the text is kept (no line is dropped)");
 }
 
+// ---- Xbox pad button sprites (XBX0): the section, the BC3 cell painter and the two overlay modes
+
+static Bytes XboxFontTpf() { return BuildTpf({TestTex{"DSFont24_1000", 5, 10, 512, 512, FontTexture()}}); }
+
+// The source of a US disc whose dsfont24 and menu.tpf carry the Xbox atlases' textures by their game names.
+static Files BuildXboxUsrdir(const ArabicPack& pack, ArabicPack& subset) {
+    Files f = BuildUsrdir(pack, subset);
+    f["FONT/NA_ENGLISH/dsfont24.tpf"] = XboxFontTpf();
+    f["MENU/menu.tpf"] = BuildMenuTpf(true);
+    return f;
+}
+
+// Blocks whose pixels are more than 8 px (Chebyshev) from every cell, scaled to each mip level, must keep their
+// bytes. Returns how many such blocks differ between a and b; checked counts the far blocks compared.
+static size_t FarBlockMismatches(const Bytes& a, const Bytes& b, uint32_t w, uint32_t h, uint32_t mips,
+                                 const PackXboxAtlas& at, size_t& checked) {
+    std::vector<BcLevel> lv;
+    size_t o = 0;
+    uint32_t lw = w, lh = h;
+    for (uint32_t k = 0; k < mips && k < 16; ++k) {
+        const size_t n = std::max<size_t>(1, (lw + 3) / 4) * std::max<size_t>(1, (lh + 3) / 4) * 16;
+        if (o + n > a.size()) return size_t(-1);
+        lv.push_back(BcLevel{lw, lh, uint32_t(o), uint32_t(n)});
+        o += n;
+        if (lw == 1 && lh == 1) break;
+        lw = std::max<uint32_t>(1, lw / 2);
+        lh = std::max<uint32_t>(1, lh / 2);
+    }
+    if (a.size() != b.size() || o != a.size()) return size_t(-1);
+    size_t bad = 0;
+    for (size_t k = 0; k < lv.size(); ++k) {
+        const BcLevel& L = lv[k];
+        const int sc = 1 << k;
+        const size_t bw = std::max<uint32_t>(1, (L.w + 3) / 4), bh = std::max<uint32_t>(1, (L.h + 3) / 4);
+        for (size_t by = 0; by < bh; ++by)
+            for (size_t bx = 0; bx < bw; ++bx) {
+                const int px0 = int(bx * 4), py0 = int(by * 4), px1 = px0 + 4, py1 = py0 + 4;
+                bool far = true;
+                for (const PackXboxCell& c : at.cells) {
+                    const int cx0 = c.x0 / sc, cy0 = c.y0 / sc, cx1 = (c.x1 + sc - 1) / sc, cy1 = (c.y1 + sc - 1) / sc;
+                    const int dx = std::max(0, std::max(cx0 - px1, px0 - cx1));
+                    const int dy = std::max(0, std::max(cy0 - py1, py0 - cy1));
+                    if (std::max(dx, dy) <= 8) far = false;
+                }
+                if (!far) continue;
+                ++checked;
+                const size_t off = L.off + (by * bw + bx) * 16;
+                if (std::memcmp(&a[off], &b[off], 16) != 0) ++bad;
+            }
+    }
+    return bad;
+}
+
+// Mean alpha error of the decoded level 0 against a cell's sprite (BC3 is lossy; the sprites are mostly 0 / 255).
+static double MeanAlphaError(const std::vector<uint8_t>& dec, uint32_t w, const PackXboxCell& c) {
+    const uint32_t cw = c.x1 - c.x0;
+    double sum = 0;
+    size_t n = 0;
+    for (uint32_t y = c.y0; y < c.y1; ++y)
+        for (uint32_t x = c.x0; x < c.x1; ++x, ++n) {
+            const int got = dec[(size_t(y) * w + x) * 4 + 3];
+            const int want = c.rgba[(size_t(y - c.y0) * cw + (x - c.x0)) * 4 + 3];
+            sum += std::abs(got - want);
+        }
+    return n ? sum / double(n) : 1e9;
+}
+
+static Bytes TexOf(const Bytes& tpf, const char* name, TpfTex& tx) {
+    Tpf t;
+    std::string e;
+    size_t i = 0;
+    if (!TpfParse(tpf, t, &e) || !FindTex(t, name, i)) return Bytes();
+    tx = t.tex[i];
+    return Bytes(tpf.begin() + long(tx.off), tpf.begin() + long(tx.off + tx.size));
+}
+
+static void TestXboxSection(const ArabicPack& pack) {
+    CHECK(pack.xbox.size() == 3, "XBX0: three atlases (DSFont24_1000, Menu00, Menu08)");
+    const PackXboxAtlas* f = pack.FindXbox("DSFont24_1000");
+    const PackXboxAtlas* m0 = pack.FindXbox("Menu00");
+    const PackXboxAtlas* m8 = pack.FindXbox("Menu08");
+    CHECK(f && m0 && m8, "XBX0: each atlas is found by its game name");
+    if (!f || !m0 || !m8) return;
+    CHECK(f->cells.size() == 14 && m0->cells.size() == 10 && m8->cells.size() == 3,
+          "XBX0: 14 font cells, 10 Menu00 cells, 3 Menu08 cells");
+    size_t hud = 0;
+    bool xAtSquare = false;
+    for (const PackXboxCell& c : m8->cells) {
+        hud += (c.flags & 1) ? 1 : 0;
+        xAtSquare = xAtSquare || (c.x0 == 79 && c.y0 == 426 && c.x1 == 98 && c.y1 == 445 && !(c.flags & 1));
+    }
+    CHECK(hud == 2 && xAtSquare, "XBX0: the L and R HUD cells are flagged, the Square cell at (79,426) is not");
+    bool sized = true;
+    for (const PackXboxAtlas* a : {f, m0, m8})
+        for (const PackXboxCell& c : a->cells) sized = sized && c.rgba.size() == size_t(c.x1 - c.x0) * (c.y1 - c.y0) * 4;
+    CHECK(sized, "XBX0: every cell holds (x1-x0)*(y1-y0)*4 RGBA bytes");
+
+    // the cell painter on a synthetic dsfont24: every cell shows its sprite, far blocks keep their bytes
+    const Bytes tpf = XboxFontTpf();
+    Tpf t;
+    std::string err;
+    CHECK(TpfParse(tpf, t, &err) && t.tex.size() == 1, "synthetic DSFont24_1000 TPF parses");
+    const Bytes orig = TexOf(tpf, "DSFont24_1000", t.tex[0]);
+    Bytes d = orig;
+    CHECK(PatchBc3CellsTex(*f, false, t.tex[0], d, &err), "PatchBc3CellsTex paints the font cells");
+    CHECK(d.size() == orig.size() && d != orig, "the font texture changes inside the cells");
+    std::vector<uint8_t> dec;
+    Bc3DecodeImage(d.data(), d.size(), 512, 512, dec, &err);
+    bool close = true;
+    for (const PackXboxCell& c : f->cells) close = close && MeanAlphaError(dec, 512, c) < 40.0;
+    CHECK(close, "every font cell decodes to its sprite (mean alpha error < 40 of 255)");
+    size_t checked = 0;
+    CHECK(FarBlockMismatches(orig, d, 512, 512, 10, *f, checked) == 0 && checked > 1000,
+          "font: every block far from the cells keeps its bytes, on all 10 mips");
+
+    // skipHud: the flagged Menu08 cells are left as they are
+    const Bytes menu = BuildMenuTpf(true);
+    TpfTex mt;
+    const Bytes m08 = TexOf(menu, "Menu08", mt);
+    Bytes m08out = m08;
+    CHECK(PatchBc3CellsTex(*m8, true, mt, m08out, &err), "PatchBc3CellsTex paints Menu08 with the HUD cells skipped");
+    std::vector<uint8_t> a8, b8;
+    Bc3DecodeImage(m08.data(), m08.size(), 512, 512, a8, &err);
+    Bc3DecodeImage(m08out.data(), m08out.size(), 512, 512, b8, &err);
+    bool hudSame = true;
+    for (const PackXboxCell& c : m8->cells)
+        if (c.flags & 1)
+            for (uint32_t y = c.y0; y < c.y1; ++y)
+                for (uint32_t x = c.x0; x < c.x1; ++x)
+                    hudSame = hudSame && std::memcmp(&a8[(size_t(y) * 512 + x) * 4], &b8[(size_t(y) * 512 + x) * 4], 4) == 0;
+    CHECK(hudSame, "Menu08 with skipHud: the Arabic HUD cells decode exactly as before");
+    CHECK(MeanAlphaError(b8, 512, m8->cells[2]) < 40.0, "Menu08 with skipHud: the Square cell is painted");
+}
+
+static void TestXboxOverlay(const ArabicPack& pack) {
+    ArabicPack subset;
+    const Files usr = BuildXboxUsrdir(pack, subset);
+    std::string err;
+
+    // English + Xbox buttons only: exactly the two files, every far block byte-identical, no text written
+    Files xo;
+    PatchResult rx;
+    PatchOptions oX;
+    oX.applyArabic = false;
+    oX.xboxButtons = true;
+    CHECK(RunOverlayOpts(subset, MapReader(usr), oX, xo, rx, err), "Xbox-only overlay builds");
+    CHECK(rx.release == ReleaseKind::US, "Xbox-only: US release");
+    std::set<std::string> keys;
+    for (const auto& kv : xo) keys.insert(kv.first);
+    const std::set<std::string> want = {"FONT/NA_ENGLISH/dsfont24.tpf", "MENU/menu.tpf"};
+    CHECK(keys == want,
+          "Xbox-only writes only dsfont24.tpf and menu.tpf");
+    TpfTex fx, mx;
+    const Bytes fontSrc = TexOf(usr.at("FONT/NA_ENGLISH/dsfont24.tpf"), "DSFont24_1000", fx);
+    const Bytes fontOut = TexOf(xo.at("FONT/NA_ENGLISH/dsfont24.tpf"), "DSFont24_1000", fx);
+    const PackXboxAtlas* f = pack.FindXbox("DSFont24_1000");
+    const PackXboxAtlas* m0 = pack.FindXbox("Menu00");
+    const PackXboxAtlas* m8 = pack.FindXbox("Menu08");
+    size_t far = 0;
+    CHECK(f && FarBlockMismatches(fontSrc, fontOut, 512, 512, 10, *f, far) == 0 && far > 1000 && fontOut != fontSrc,
+          "Xbox-only font: changed only inside the cells, the rest byte-identical");
+    const Bytes menuSrc = usr.at("MENU/menu.tpf");
+    const Bytes menuOut = xo.at("MENU/menu.tpf");
+    const Bytes m0src = TexOf(menuSrc, "Menu00", mx), m0out = TexOf(menuOut, "Menu00", mx);
+    const Bytes m8src = TexOf(menuSrc, "Menu08", mx), m8out = TexOf(menuOut, "Menu08", mx);
+    far = 0;
+    CHECK(m0 && FarBlockMismatches(m0src, m0out, 512, 512, 10, *m0, far) == 0 && far > 1000,
+          "Xbox-only Menu00: far blocks byte-identical");
+    far = 0;
+    CHECK(m8 && FarBlockMismatches(m8src, m8out, 512, 512, 1, *m8, far) == 0 && far > 1000,
+          "Xbox-only Menu08: far blocks byte-identical (HUD cells included: no Arabic here)");
+    CHECK(TexOf(menuOut, "Menu14", mx) == TexOf(menuSrc, "Menu14", mx) &&
+              TexOf(menuOut, "Title", mx) == TexOf(menuSrc, "Title", mx),
+          "Xbox-only: Title and the banners are untouched");
+    CHECK(TexOf(menuOut, "Other", mx) == TexOf(menuSrc, "Other", mx), "Xbox-only: other textures are untouched");
+
+    // Arabic + Xbox buttons, on a loose folder and on a disc image: the same files
+    PatchOptions oAX;
+    oAX.xboxButtons = true;
+    PatchOptions oA;   // Arabic only, the reference for the text cells
+    Files ao, ax, axIso;
+    PatchResult ra, rax, raIso;
+    CHECK(RunOverlayOpts(subset, MapReader(usr), oA, ao, ra, err), "Arabic-only overlay builds (reference)");
+    CHECK(RunOverlayOpts(subset, MapReader(usr), oAX, ax, rax, err), "Arabic + Xbox overlay builds");
+
+    const fs::path base = fs::temp_directory_path() / "arabic_patcher_round71";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    WriteTree(base / "in", usr);
+    Files axFolder;
+    PatchResult rf;
+    CHECK(RunOverlayOpts(subset, FolderReader(base / "in"), oAX, axFolder, rf, err) && axFolder == ax,
+          "Arabic + Xbox over a loose folder gives the same files as over the map");
+    Files isoFiles;
+    for (const auto& kv : usr) isoFiles["PS3_GAME/USRDIR/" + kv.first] = kv.second;
+    isoFiles["PS3_GAME/USRDIR/EBOOT.BIN"] = Bytes{0x7F, 'E', 'L', 'F', 0, 0, 0, 0};
+    const Bytes img = BuildIso(isoFiles);
+    MemImage mi{&img};
+    ppu_iso iso;
+    std::memset(&iso, 0, sizeof iso);
+    CHECK(ppu_iso_open_stream(&iso, MemPread, &mi, img.size(), nullptr) == PPU_ISO_OK, "the Xbox test disc image opens");
+    CHECK(RunOverlayOpts(subset, MakeIsoSourceReader(&iso), oAX, axIso, raIso, err) && axIso == ax,
+          "Arabic + Xbox over the disc image gives the same files as the map");
+    ppu_iso_close(&iso);
+    fs::remove_all(base, ec);
+
+    // Arabic text is kept: the font differs from the Arabic-only build only inside the cells
+    const Bytes fontA = TexOf(ao.at("FONT/NA_ENGLISH/dsfont24.tpf"), "DSFont24_1000", fx);
+    const Bytes fontAX = TexOf(ax.at("FONT/NA_ENGLISH/dsfont24.tpf"), "DSFont24_1000", fx);
+    far = 0;
+    CHECK(f && FarBlockMismatches(fontA, fontAX, 512, 512, 10, *f, far) == 0 && far > 1000 && fontAX != fontA,
+          "Arabic + Xbox font: the Arabic glyphs outside the cells are unchanged");
+    CHECK(ax.count("FONT/NA_ENGLISH/dsfont24.ccm") && ax.at("FONT/NA_ENGLISH/dsfont24.ccm") == ao.at("FONT/NA_ENGLISH/dsfont24.ccm"),
+          "Arabic + Xbox: the glyph table is the Arabic one");
+    const Bytes menuAX = ax.at("MENU/menu.tpf");
+    TpfTex hx;
+    const Bytes m8AX = TexOf(menuAX, "Menu08", hx), m8A = TexOf(ao.at("MENU/menu.tpf"), "Menu08", hx);
+    std::vector<uint8_t> dA, dAX, dX;
+    Bc3DecodeImage(m8A.data(), m8A.size(), 512, 512, dA, &err);
+    Bc3DecodeImage(m8AX.data(), m8AX.size(), 512, 512, dAX, &err);
+    Bc3DecodeImage(m8out.data(), m8out.size(), 512, 512, dX, &err);
+    bool hudKept = true, squareX = true, m0Same = true;
+    for (const PackXboxCell& c : m8->cells) {
+        if (c.flags & 1) {
+            for (uint32_t y = c.y0; y < c.y1; ++y)
+                for (uint32_t x = c.x0; x < c.x1; ++x)
+                    hudKept = hudKept && std::memcmp(&dA[(size_t(y) * 512 + x) * 4], &dAX[(size_t(y) * 512 + x) * 4], 4) == 0;
+        } else {
+            for (uint32_t y = c.y0; y < c.y1; ++y)
+                for (uint32_t x = c.x0; x < c.x1; ++x)
+                    squareX = squareX && std::memcmp(&dX[(size_t(y) * 512 + x) * 4], &dAX[(size_t(y) * 512 + x) * 4], 4) == 0;
+        }
+    }
+    CHECK(hudKept, "Arabic + Xbox: the Arabic L and R HUD labels decode exactly as in the Arabic-only build");
+    CHECK(squareX, "Arabic + Xbox: the Xbox Square sits in Menu08 exactly as in the Xbox-only build");
+    const Bytes m0AX = TexOf(menuAX, "Menu00", hx), m0X = TexOf(menuOut, "Menu00", hx);
+    std::vector<uint8_t> d0AX, d0X;
+    Bc3DecodeImage(m0AX.data(), m0AX.size(), 512, 512, d0AX, &err);
+    Bc3DecodeImage(m0X.data(), m0X.size(), 512, 512, d0X, &err);
+    for (const PackXboxCell& c : m0->cells)
+        for (uint32_t y = c.y0; y < c.y1; ++y)
+            for (uint32_t x = c.x0; x < c.x1; ++x)
+                m0Same = m0Same && std::memcmp(&d0X[(size_t(y) * 512 + x) * 4], &d0AX[(size_t(y) * 512 + x) * 4], 4) == 0;
+    CHECK(m0Same, "Arabic + Xbox: Menu00 carries the Xbox cells, as in the Xbox-only build");
+    CHECK(TexOf(menuAX, "Menu14", hx) == TexOf(ao.at("MENU/menu.tpf"), "Menu14", hx) &&
+              TexOf(menuAX, "Title", hx) == TexOf(ao.at("MENU/menu.tpf"), "Title", hx),
+          "Arabic + Xbox: the Arabic title and banners are the Arabic-only ones");
+    CHECK(ax.count("MENU/menu.drb") && ax.count("MSG/NA_ENGLISH/menu.msgbnd") && ax.count("MSG/NA_ENGLISH/item.msgbnd"),
+          "Arabic + Xbox: the messages and menu.drb are written too");
+
+    // Xbox-only must not change when Arabic is also refused of nothing: both off is an error
+    Files none;
+    PatchResult rn;
+    PatchOptions oNone;
+    oNone.applyArabic = false;
+    CHECK(!RunOverlayOpts(subset, MapReader(usr), oNone, none, rn, err) && none.empty(),
+          "Arabic and Xbox both off: BuildArabicOverlay refuses");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // keep the log complete if a sanitizer aborts the run
     const char* packPath = argc > 1 ? argv[1] : "xbox/Assets/arabic/arabic_pack.bin";
@@ -1412,6 +1689,8 @@ int main(int argc, char** argv) {
     TestOverlay(loaded);
     TestFuzz(pack);
     TestFuzzRound69b(loaded);
+    TestXboxSection(loaded);
+    TestXboxOverlay(loaded);
     if (failures) {
         std::printf("\nARABIC PATCHER TEST FAILED (%d of %d)\n", failures, checks);
         return 1;

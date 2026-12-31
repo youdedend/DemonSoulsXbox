@@ -1281,6 +1281,8 @@ void XboxShell::persist_preferences() {
     xbox::ui::PortSettings const& s = m_ui.settings();
     if (!m_settingsFilePath.empty() && !app_write_text_atomic(s2w(m_settingsFilePath), xbox::ui::SerializeSettings(s)))
         bootlog("ds_boot: settings save failed (GetLastError=%lu)", (unsigned long)GetLastError());
+    else if (!m_settingsFilePath.empty())
+        bootlog("ds_boot: settings saved (ui_lang=%s)", s.arabicUi ? "ar" : "en");
     if (!m_forceSafeFilePath.empty()) {
         if (s.forceSafeMode) {
             if (!app_write_text_atomic(s2w(m_forceSafeFilePath), "force_safe=1\n"))
@@ -2583,9 +2585,10 @@ uint64_t arabic_source_size(std::string const& isoPath, std::wstring const& usrd
     return 0;
 }
 
-/* Builds, or reuses, LocalState\lang_ar. outLangDir is set only on success. Returns false (English launch) otherwise. */
+/* Builds, or reuses, LocalState\lang_ar: the Arabic text (wantArabic) and / or the Xbox pad's button sprites
+ * (wantXboxButtons). outLangDir is set only on success. Returns false (no overlay: the launch stays on the disc) otherwise. */
 bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRoot, std::string const& localRoot,
-                            std::string& outLangDir) {
+                            bool wantArabic, bool wantXboxButtons, std::string& outLangDir) {
     outLangDir.clear();
     if (localRoot.empty()) {
         bootlog("ds_boot: Arabic overlay FAILED: no LocalState folder");
@@ -2605,19 +2608,22 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     std::string const sourceId = isoPath.empty() ? vfsRoot : isoPath;
     char crcHex[16];
     snprintf(crcHex, sizeof crcHex, "%08x", static_cast<unsigned>(packCrc));
+    /* ar=<0|1>|pad=<xbox|ps3> keeps the four combinations (en/ar) x (xbox/ps3) apart: a switch rebuilds or hits cache. */
     std::string const stamp = std::string(crcHex) + "|" + sourceId + "|" +
-                              std::to_string(arabic_source_size(isoPath, usrdir, root));
+                              std::to_string(arabic_source_size(isoPath, usrdir, root)) +
+                              (wantArabic ? "|ar=1" : "|ar=0") + (wantXboxButtons ? "|pad=xbox" : "|pad=ps3");
 
-    /* Cache hit: the stamp matches this pack and this source, and the overlay's menu.drb is still there. */
+    /* Cache hit: the stamp matches, and the file this mode writes (menu.drb with Arabic, else menu.tpf) is there. */
     std::vector<uint8_t> have;
-    bool const drbPresent = app_file_exists(langW + L"\\MENU\\menu.drb") ||
-                            app_file_exists(langW + L"\\MENU\\menu.drb.dcx");
+    wchar_t const* const sentinel = wantArabic ? L"\\MENU\\menu.drb" : L"\\MENU\\menu.tpf";
+    bool const drbPresent = app_file_exists(langW + sentinel) || app_file_exists(langW + sentinel + std::wstring(L".dcx"));
     if (drbPresent && app_read_capped(langW + L"\\PACK_STAMP.txt", have, 4096)) {
         std::string got(have.begin(), have.end());
         while (!got.empty() && (got.back() == '\r' || got.back() == '\n')) got.pop_back();
         if (got == stamp) {
             outLangDir = langDir;
-            bootlog("ds_boot: Arabic overlay cache hit -> %s", langDir.c_str());
+            bootlog("ds_boot: overlay cache hit -> %s (ar=%d pad=%s)", langDir.c_str(), wantArabic ? 1 : 0,
+                    wantXboxButtons ? "xbox" : "ps3");
             return true;
         }
     }
@@ -2630,6 +2636,8 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
     app_write_bytes(langW + L"\\PACK_STAMP.txt", std::vector<uint8_t>());
 
     xbox::arabic::PatchOptions opt;
+    opt.applyArabic = wantArabic;
+    opt.xboxButtons = wantXboxButtons;
     xbox::arabic::PatchResult res;
     std::string err;
     bool ok = false;
@@ -2657,8 +2665,8 @@ bool prepare_arabic_overlay(std::string const& isoPath, std::string const& vfsRo
         return false;
     }
     outLangDir = langDir;
-    bootlog("ds_boot: Arabic overlay built -> %s (%zu files, %zu strings)", langDir.c_str(), res.written.size(),
-            res.strChanged[0] + res.strChanged[1]);
+    bootlog("ds_boot: overlay built -> %s (ar=%d pad=%s, %zu files, %zu strings)", langDir.c_str(), wantArabic ? 1 : 0,
+            wantXboxButtons ? "xbox" : "ps3", res.written.size(), res.strChanged[0] + res.strChanged[1]);
     return true;
 }
 
@@ -2750,17 +2758,24 @@ int XboxShell::setup_filesystem_and_env(std::string const& eboot_path) {
      * Any other value clears DES_LANG_DIR at once, so the game returns to the original English with no overlay. */
     char const* const langEnv = getenv("PS3_LANG");
     std::string const requestedLang = langEnv ? langEnv : "";
-    if (_stricmp(requestedLang.c_str(), "ar") == 0) {
+    /* LD_TEX_PAD=ps3 keeps the PS3 button art; auto and xbox (the default) draw the Xbox pad's sprites (Round 71). */
+    char const* const padEnv = getenv("LD_TEX_PAD");
+    bool const wantArabic = _stricmp(requestedLang.c_str(), "ar") == 0;
+    bool const wantXboxButtons = !(padEnv && _stricmp(padEnv, "ps3") == 0);
+    if (wantArabic) {
+        _putenv_s("PS3_LANG", "en");   /* cellSysutil does not know "ar" (it would log "not recognised") */
+    } else if (_stricmp(requestedLang.c_str(), "auto") == 0) {
+        _putenv_s("PS3_LANG", "");
+    }
+    if (wantArabic || wantXboxButtons) {
         std::string langDir;
-        if (prepare_arabic_overlay(isoPath, vfs_root, m_localRoot, langDir)) {
+        if (prepare_arabic_overlay(isoPath, vfs_root, m_localRoot, wantArabic, wantXboxButtons, langDir)) {
             _putenv_s("DES_LANG_DIR", langDir.c_str());
         } else {
-            _putenv_s("DES_LANG_DIR", "");
+            _putenv_s("DES_LANG_DIR", "");   /* no overlay: the English launch continues on the disc */
         }
-        _putenv_s("PS3_LANG", "en");
     } else {
         _putenv_s("DES_LANG_DIR", "");
-        if (_stricmp(requestedLang.c_str(), "auto") == 0) _putenv_s("PS3_LANG", "");
     }
 
     for (char const* k : { "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_DEV_FLASH", "PS3_GAMEDATA_ROOT" }) {

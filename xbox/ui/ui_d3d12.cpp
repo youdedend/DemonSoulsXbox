@@ -442,10 +442,12 @@ struct D3D12Overlay::Impl {
     uint32_t ringRev = 0;
     bool ringSeeded = false;
 
-    IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT weight, bool mono, bool centre, bool display, bool rightAlign = false) {
-        char key[112];
-        std::snprintf(key, sizeof key, "%.1f|%d|%d|%d|%d|%d",
-                      size, (int)weight, mono ? 1 : 0, centre ? 1 : 0, display ? 1 : 0, rightAlign ? 1 : 0);
+    IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT weight, bool mono, bool centre, bool display, bool rightAlign = false,
+                           bool useArabic = false) {
+        char key[128];
+        std::snprintf(key, sizeof key, "%.1f|%d|%d|%d|%d|%d|%d",
+                      size, (int)weight, mono ? 1 : 0, centre ? 1 : 0, display ? 1 : 0, rightAlign ? 1 : 0,
+                      useArabic ? 1 : 0);
         auto it = formats.find(key);
         if (it != formats.end()) return it->second.get();
 
@@ -761,10 +763,17 @@ void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, floa
     /* Round 68: mono text (boot logs, paths) is never translated and never flips to RTL. */
     const std::string shown = (!mono && I.arabicUi) ? xbox::ui::Tr(utf8, true) : utf8;
     const std::wstring ws = ToWide(shown);
-    IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre, display, rightAlign);
+    /* Round 71: Arabic boxes are at least 1.95x the font size tall and start 4 px higher, and are not clipped,
+     * so the tall Arabic ascenders and marks are not cut off at the bottom of a row. */
+    const bool useArabic = !mono && I.arabicUi;
+    IDWriteTextFormat* f = I.Fmt(size, weight, mono, centre, display, rightAlign, useArabic);
     if (!f || ws.empty()) return;
     I.brush->SetColor(Col(color));
     if (!(w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h))) return;
+    if (useArabic) {
+        h = std::max(h + 14.0f, size * 1.95f);
+        t -= 4.0f;
+    }
     Com<IDWriteTextLayout> layout;
     HRESULT hr = I.dwrite->CreateTextLayout(ws.c_str(), (UINT32)ws.size(), f, w, h, layout.put());
     if (SUCCEEDED(hr) && !mono && xbox::ui::HasArabicUtf8(shown))
@@ -780,7 +789,29 @@ void Text(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, floa
         }
         return;
     }
-    I.d2d->DrawTextLayout(D2D1::Point2F(l, t), layout.get(), I.brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    I.d2d->DrawTextLayout(D2D1::Point2F(l, t), layout.get(), I.brush.get(),
+                          useArabic ? D2D1_DRAW_TEXT_OPTIONS_NONE : D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+/* Round 71: a label and its value on one row. English keeps the original columns (label left, value right-aligned).
+ * Arabic swaps them physically: the label sits at the row's right edge, the value at its left, and the value is
+ * clipped to leave a 16 px gutter. Both boxes use leading alignment, so a right-to-left label is flush right and
+ * an LTR value is flush left. */
+void TextPair(D3D12Overlay::Impl& I, const std::string& label, const std::string& value,
+              float labelL, float labelW, float valueL, float valueW, float y, float h,
+              float labelSize, DWRITE_FONT_WEIGHT labelWeight, Rgba8 labelColor,
+              float valueSize, DWRITE_FONT_WEIGHT valueWeight, Rgba8 valueColor) {
+    if (!I.arabicUi) {
+        Text(I, label, labelL, y, labelW, h, labelSize, labelWeight, labelColor);
+        Text(I, value, valueL, y, valueW, h, valueSize, valueWeight, valueColor, false, false, false, true);
+        return;
+    }
+    const float spanL = std::min(labelL, valueL);
+    const float spanR = std::max(labelL + labelW, valueL + valueW);
+    const float newLabelL = spanR - labelW;
+    const float newValueW = std::min(valueW, newLabelL - 16.0f - spanL);
+    Text(I, label, newLabelL, y, labelW, h, labelSize, labelWeight, labelColor);
+    if (newValueW > 0.0f) Text(I, value, spanL, y, newValueW, h, valueSize, valueWeight, valueColor);
 }
 
 void TextWrap(D3D12Overlay::Impl& I, const std::string& utf8, float l, float t, float w, float h,
@@ -1051,10 +1082,10 @@ void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
                            : r.verdict == RootVerdict::AccessDenied ? th.danger : th.textMuted;
             const char* vlabel = r.verdict == RootVerdict::Accessible ? "READY"
                                : r.verdict == RootVerdict::AccessDenied ? "ACL DENIED" : "ABSENT";
-            Text(I, CompactPath(r.label, 28), pill.l + 18.0f, pill.t + 13.0f, 360.0f, 30.0f,
-                 22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, r.verdict == RootVerdict::Accessible ? th.textPrimary : th.textMuted);
-            Text(I, vlabel, pill.r - 170.0f, pill.t + 14.0f, 150.0f, 28.0f,
-                 19.0f, DWRITE_FONT_WEIGHT_BOLD, vc, false, false, false, true);
+            TextPair(I, CompactPath(r.label, 28), vlabel, pill.l + 18.0f, 360.0f, pill.r - 170.0f, 150.0f,
+                     pill.t + 13.0f, 30.0f, 22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                     r.verdict == RootVerdict::Accessible ? th.textPrimary : th.textMuted,
+                     19.0f, DWRITE_FONT_WEIGHT_BOLD, vc);
             ry += 62.0f;
             ++shown;
         }
@@ -1070,10 +1101,10 @@ void DrawPlay(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th) {
     float sy = kQuickSpecCard.t + 80.0f;
     for (int idx : summaryIndices) {
         if (idx >= (int)allRows.size()) continue;
-        Text(I, allRows[(size_t)idx].label, kQuickSpecCard.l + 30.0f, sy, 310.0f, 30.0f,
-             21.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted);
-        Text(I, allRows[(size_t)idx].value, kQuickSpecCard.l + 320.0f, sy, 294.0f, 30.0f,
-             21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, false, true);
+        TextPair(I, allRows[(size_t)idx].label, allRows[(size_t)idx].value, kQuickSpecCard.l + 30.0f, 310.0f,
+                 kQuickSpecCard.l + 320.0f, 294.0f, sy, 30.0f,
+                 21.0f, DWRITE_FONT_WEIGHT_NORMAL, th.textMuted,
+                 21.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent);
         sy += 48.0f;
     }
 }
@@ -1130,13 +1161,10 @@ void DrawSettings(D3D12Overlay::Impl& I, UiModel const& m, ThemeTokens const& th
         DrawGlassRow(I, rc, 14.0f, focused, th, false);
 
         const SettingRow& row = allRows[(size_t)i];
-        Text(I, row.label, rc.l + 22.0f, rc.t + 21.0f, 390.0f, 34.0f, 24.0f,
-             focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
-
         const std::string val = row.isAction ? CompactPath(row.value, 32) : ("<  " + row.value + "  >");
-        Text(I, val, rc.l + 400.0f, rc.t + 22.0f, rc.r - rc.l - 424.0f, 34.0f, 22.0f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textPrimary,
-             false, false, false, true);
+        TextPair(I, row.label, val, rc.l + 22.0f, 390.0f, rc.l + 400.0f, rc.r - rc.l - 424.0f, rc.t + 21.0f, 34.0f,
+                 24.0f, focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary,
+                 22.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textPrimary);
     }
 
     ScrollBar(I, kSetListSlab, count, UiModel::kSettingsVisibleRows, first, th);
@@ -1295,7 +1323,7 @@ void DrawSystemAndGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th
         y += 40.0f;
     }
 
-    Text(I, "Diagnostic Controls", kSysTelemetry.l + 28.0f, 512.0f, 480.0f, 34.0f,
+    Text(I, "Diagnostic Controls", kSysTelemetry.l + 28.0f, 506.0f, 480.0f, 34.0f,
          26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, th.accent, false, false, true);
     const char* labels[UiModel::kDebugActionCount] = {
         "Verbose Runtime Logging",
@@ -1319,10 +1347,9 @@ void DrawSystemAndGuide(D3D12Overlay::Impl& I, UiModel& m, ThemeTokens const& th
         const Rect rc = DebugActionRect(i);
         const bool focused = m.systemColumn() == 1 && m.debugFocus() == i;
         DrawGlassRow(I, rc, 12.0f, focused, th, false);
-        Text(I, labels[i], rc.l + 20.0f, rc.t + 7.0f, 340.0f, 32.0f, 22.0f,
-             focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary);
-        Text(I, values[i], rc.l + 350.0f, rc.t + 9.0f, rc.r - rc.l - 370.0f, 28.0f, 19.0f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textMuted, false, false, false, true);
+        TextPair(I, labels[i], values[i], rc.l + 20.0f, 340.0f, rc.l + 350.0f, rc.r - rc.l - 370.0f, rc.t + 7.0f, 32.0f,
+                 22.0f, focused ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, th.textPrimary,
+                 19.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, focused ? th.accent : th.textMuted);
     }
 
     /* Right Slab: Live ds_boot.log Stream */

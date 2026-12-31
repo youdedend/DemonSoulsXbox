@@ -804,6 +804,17 @@ struct PackHud {
     Bytes alpha;
 };
 
+struct PackXboxCell {
+    uint16_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // cell box on the atlas
+    uint8_t flags = 0;                          // 1 = Menu08 HUD label (skipped when the Arabic HUD is applied)
+    Bytes rgba;                                 // (x1 - x0) * (y1 - y0) * 4, straight alpha
+};
+
+struct PackXboxAtlas {
+    std::string name;                           // "DSFont24_1000", "Menu00", "Menu08"
+    std::vector<PackXboxCell> cells;
+};
+
 class ArabicPack {
 public:
     static constexpr uint16_t kVersion = 1;
@@ -826,7 +837,8 @@ public:
         if (Crc32(d + 0x10, n - 0x10) != crc) return detail::Fail(err, "pack: CRC32 mismatch");
         if (!detail::Has(n, 0x10, size_t(count) * 16)) return detail::Fail(err, "pack: section table past end");
 
-        bool haveStr = false, haveGly = false, haveTtl = false, haveHud = false, haveBan = false, haveBidi = false;
+        bool haveStr = false, haveGly = false, haveTtl = false, haveHud = false, haveBan = false, haveBidi = false,
+             haveXbx = false;
         for (uint16_t i = 0; i < count; ++i) {
             const size_t e = 0x10 + size_t(i) * 16;
             const std::string tag(reinterpret_cast<const char*>(d + e), 4);
@@ -857,13 +869,27 @@ public:
             } else if (tag == "BIDI") {
                 if (!ParseBidi(body, out.bidi, err)) return false;
                 haveBidi = true;
+            } else if (tag == "XBX0") {
+                if (!ParseXbox(body, out.xbox, err)) return false;
+                haveXbx = true;
             } else if (tag == "META") {
                 out.meta.assign(reinterpret_cast<const char*>(body.data()), body.size());
             }   // unknown sections are skipped
         }
-        if (!haveStr || !haveGly || !haveTtl || !haveHud || !haveBan || !haveBidi)
+        if (!haveStr || !haveGly || !haveTtl || !haveHud || !haveBan || !haveBidi || !haveXbx)
             return detail::Fail(err, "pack: missing required section");
+        for (const char* nm : {"DSFont24_1000", "Menu00", "Menu08"}) {
+            bool found = false;
+            for (const auto& a : out.xbox) found = found || a.name == nm;
+            if (!found) return detail::Fail(err, "pack: XBX0 without an atlas");
+        }
         return true;
+    }
+
+    const PackXboxAtlas* FindXbox(const char* name) const {
+        for (const auto& a : xbox)
+            if (a.name == name) return &a;
+        return nullptr;
     }
 
     const PackString* FindString(uint8_t bnd, uint16_t fmg, uint32_t id) const {
@@ -882,6 +908,7 @@ public:
     Bytes titleBc1;
     std::vector<PackHud> hud;
     std::vector<PackBanner> banners;
+    std::vector<PackXboxAtlas> xbox;
     BidiMap bidi;
     std::string meta;
 
@@ -1009,6 +1036,45 @@ private:
             out.push_back(std::move(bn));
         }
         if (o != b.size()) return detail::Fail(err, "pack: trailing bytes in BAN0");
+        return true;
+    }
+
+    static bool ParseXbox(const Bytes& b, std::vector<PackXboxAtlas>& out, std::string* err) {
+        uint32_t count = 0;
+        if (!detail::RdLE32(b.data(), b.size(), 0, count) || count == 0 || count > 8)
+            return detail::Fail(err, "pack: bad XBX0 atlas count");
+        size_t o = 4;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!detail::Has(b.size(), o, 1)) return detail::Fail(err, "pack: XBX0 atlas past end");
+            const uint8_t nl = b[o];
+            o += 1;
+            if (!detail::Has(b.size(), o, size_t(nl) + 2)) return detail::Fail(err, "pack: XBX0 atlas header past end");
+            PackXboxAtlas atlas;
+            atlas.name.assign(reinterpret_cast<const char*>(b.data() + o), nl);
+            o += nl;
+            uint16_t cells = 0;
+            detail::RdLE16(b.data(), b.size(), o, cells);
+            o += 2;
+            for (uint16_t c = 0; c < cells; ++c) {
+                if (!detail::Has(b.size(), o, 9)) return detail::Fail(err, "pack: XBX0 cell past end");
+                PackXboxCell cl;
+                detail::RdLE16(b.data(), b.size(), o, cl.x0);
+                detail::RdLE16(b.data(), b.size(), o + 2, cl.y0);
+                detail::RdLE16(b.data(), b.size(), o + 4, cl.x1);
+                detail::RdLE16(b.data(), b.size(), o + 6, cl.y1);
+                cl.flags = b[o + 8];
+                o += 9;
+                if (cl.x1 <= cl.x0 || cl.y1 <= cl.y0 || cl.x1 - cl.x0 > 512 || cl.y1 - cl.y0 > 512)
+                    return detail::Fail(err, "pack: XBX0 cell box");
+                const size_t n = size_t(cl.x1 - cl.x0) * size_t(cl.y1 - cl.y0) * 4;
+                if (!detail::Has(b.size(), o, n)) return detail::Fail(err, "pack: XBX0 pixels past end");
+                cl.rgba.assign(b.begin() + long(o), b.begin() + long(o + n));
+                o += n;
+                atlas.cells.push_back(std::move(cl));
+            }
+            out.push_back(std::move(atlas));
+        }
+        if (o != b.size()) return detail::Fail(err, "pack: trailing bytes in XBX0");
         return true;
     }
 
@@ -2668,11 +2734,141 @@ inline bool PatchMenuTpf(const ArabicPack& pack, const Bytes& in, Bytes& out, st
     return TpfRebuild(in, t, repl, out, err);
 }
 
+// ----------------------------------------------------------------- Xbox pad button sprites (XBX0)
+
+// src-over of one straight-alpha pixel onto another (integer, rounded). A cleared destination (alpha 0) takes the
+// source colour exactly, so painting a sprite over a cleared cell is a copy.
+inline void OverPixel(uint8_t* d, const uint8_t* s) {
+    const int sa = s[3], da = d[3];
+    if (sa == 0) return;
+    const int oa = sa + da * (255 - sa) / 255;
+    for (int k = 0; k < 3; ++k) d[k] = uint8_t((s[k] * sa + d[k] * da * (255 - sa) / 255 + oa / 2) / oa);
+    d[3] = uint8_t(oa);
+}
+
+// One BC3 texture (its mip chain, every level in turn): clears and paints the atlas's Xbox cells on level 0,
+// then carries the change down the chain (a mip pixel is averaged from its 2x2 children only where a child
+// changed). A 4x4 block is re-encoded only when its colour or its alpha changed: an untouched block keeps its
+// bytes.
+inline bool PatchBc3CellsTex(const PackXboxAtlas& atlas, bool skipHud, const TpfTex& tx, Bytes& data,
+                             std::string* err) {
+    if (tx.fmt != 5 || tx.w % 4 || tx.h % 4 || size_t(tx.w) * tx.h > kMaxTexPixels)
+        return detail::Fail(err, "xbox: atlas is not a BC3 texture of whole 4x4 blocks");
+    // the levels the TPF declares (Menu08 has one; dsfont24 has the full chain), and they must use all the data
+    std::vector<BcLevel> levels;
+    {
+        const uint32_t declared = tx.mips == 0 ? 1 : tx.mips;
+        size_t o = 0;
+        uint32_t w = tx.w, h = tx.h;
+        for (uint32_t k = 0; k < declared && k < 16; ++k) {
+            const size_t n = std::max<size_t>(1, (w + 3) / 4) * std::max<size_t>(1, (h + 3) / 4) * 16;
+            if (o > data.size() || n > data.size() - o) return detail::Fail(err, "xbox: mip levels past end");
+            levels.push_back(BcLevel{w, h, uint32_t(o), uint32_t(n)});
+            o += n;
+            if (w == 1 && h == 1) break;
+            w = std::max<uint32_t>(1, w / 2);
+            h = std::max<uint32_t>(1, h / 2);
+        }
+        if (o != data.size()) return detail::Fail(err, "xbox: mip levels do not cover the texture data");
+    }
+    std::vector<uint8_t> prev, prevDirty;   // the previous level's new RGBA and its changed pixels
+    uint32_t pw = 0, ph = 0;
+    for (size_t k = 0; k < levels.size(); ++k) {
+        const BcLevel& L = levels[k];
+        std::vector<uint8_t> orig, cur;
+        if (!Bc3DecodeImage(data.data() + L.off, L.n, L.w, L.h, orig, err)) return false;
+        cur = orig;
+        std::vector<uint8_t> dirty(size_t(L.w) * L.h, 0);
+        if (k == 0) {
+            for (const PackXboxCell& c : atlas.cells) {
+                if (skipHud && (c.flags & 1)) continue;
+                if (c.x1 > L.w || c.y1 > L.h) return detail::Fail(err, "xbox: cell outside its atlas");
+                const uint32_t cw = c.x1 - c.x0;
+                for (uint32_t y = c.y0; y < c.y1; ++y)
+                    for (uint32_t x = c.x0; x < c.x1; ++x) {
+                        uint8_t* d = &cur[(size_t(y) * L.w + x) * 4];
+                        const uint8_t* src = &c.rgba[(size_t(y - c.y0) * cw + (x - c.x0)) * 4];
+                        d[0] = d[1] = d[2] = d[3] = 0;          // clear to transparent black, then composite
+                        OverPixel(d, src);
+                    }
+            }
+        } else {
+            for (uint32_t y = 0; y < L.h; ++y)
+                for (uint32_t x = 0; x < L.w; ++x) {
+                    bool any = false;
+                    int sum[4] = {0, 0, 0, 0}, n = 0;
+                    for (uint32_t dy = 0; dy < 2; ++dy)
+                        for (uint32_t dx = 0; dx < 2; ++dx) {
+                            const uint32_t cx = std::min(2 * x + dx, pw - 1), cy = std::min(2 * y + dy, ph - 1);
+                            any = any || prevDirty[size_t(cy) * pw + cx];
+                            for (int q = 0; q < 4; ++q) sum[q] += prev[(size_t(cy) * pw + cx) * 4 + q];
+                            ++n;
+                        }
+                    if (!any) continue;
+                    for (int q = 0; q < 4; ++q) cur[(size_t(y) * L.w + x) * 4 + q] = uint8_t((sum[q] + n / 2) / n);
+                }
+        }
+        for (size_t i = 0; i < dirty.size(); ++i)
+            dirty[i] = std::memcmp(&cur[i * 4], &orig[i * 4], 4) != 0;
+        const size_t bw = std::max<uint32_t>(1, (L.w + 3) / 4), bh = std::max<uint32_t>(1, (L.h + 3) / 4);
+        for (size_t by = 0; by < bh; ++by)
+            for (size_t bx = 0; bx < bw; ++bx) {
+                bool colChanged = false, alphaChanged = false;
+                int a[16];
+                uint8_t px[16][3];
+                for (size_t i = 0; i < 16; ++i) {
+                    const size_t x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
+                    if (x >= L.w || y >= L.h) {   // outside the level: as the encoder pads it, zero
+                        a[i] = 0;
+                        px[i][0] = px[i][1] = px[i][2] = 0;
+                        continue;
+                    }
+                    const size_t o = (y * L.w + x) * 4;
+                    a[i] = cur[o + 3];
+                    for (int q = 0; q < 3; ++q) px[i][q] = cur[o + q];
+                    colChanged = colChanged || std::memcmp(&cur[o], &orig[o], 3) != 0;
+                    alphaChanged = alphaChanged || cur[o + 3] != orig[o + 3];
+                }
+                if (!colChanged && !alphaChanged) continue;
+                uint8_t* blk = data.data() + L.off + (by * bw + bx) * 16;
+                if (alphaChanged) EncAlphaBlock(a, blk);
+                if (colChanged) Bc1EncodeBlock(px, blk + 8);
+            }
+        prev = std::move(cur);
+        prevDirty = std::move(dirty);
+        pw = L.w;
+        ph = L.h;
+    }
+    return true;
+}
+
+// The named atlases of an XBX0 pack painted on one TPF (every other texture stays byte for byte).
+inline bool PatchXboxTpf(const ArabicPack& pack, const Bytes& in, const std::vector<const char*>& atlases,
+                         bool skipHud, Bytes& out, std::string* err) {
+    Tpf t;
+    if (!TpfParse(in, t, err)) return false;
+    std::map<size_t, Bytes> repl;
+    for (const char* name : atlases) {
+        const PackXboxAtlas* atlas = pack.FindXbox(name);
+        size_t ti = 0;
+        if (!atlas) return detail::Fail(err, "xbox: atlas missing from the pack");
+        if (!FindTex(t, name, ti)) return detail::Fail(err, (std::string("tpf: no ") + name + " texture").c_str());
+        const TpfTex& tx = t.tex[ti];
+        if (tx.size > in.size() || tx.off > in.size() - tx.size) return detail::Fail(err, "tpf: texture past end");
+        Bytes d(in.begin() + long(tx.off), in.begin() + long(tx.off + tx.size));
+        if (!PatchBc3CellsTex(*atlas, skipHud, tx, d, err)) return false;
+        repl[ti] = std::move(d);
+    }
+    return TpfRebuild(in, t, repl, out, err);
+}
+
 // ----------------------------------------------------------------- source, overlay and release
 
 enum class ReleaseKind { Unknown, US, EU, Asia, Japan };
 
 struct PatchOptions {
+    bool applyArabic = true;    // the Arabic text, font, HUD, banners and title (false: Xbox buttons only)
+    bool xboxButtons = false;   // the Xbox pad's button sprites on DSFont24_1000, Menu00 and Menu08
     bool latinDigits = false;   // keep 0-9 as they are (default: Arabic-Indic digits)
 };
 
@@ -2910,12 +3106,32 @@ inline bool PatchBndStrings(const ArabicPack& pack, uint8_t bnd, Bnd3& archive, 
 
 // apply_ar.main for one release: fonts, the two text archives, menu.drb and menu.tpf. Reads only from src and
 // writes only through dst. Every output with a .dcx in the source gets one too.
+// Xbox buttons only (no Arabic text): dsfont24.tpf (DSFont24_1000) and menu.tpf (Menu00, Menu08) carry the button
+// sprites. The .ccm, the messages, menu.drb and talkfont24 stay as they are on the disc.
+inline bool BuildXboxOnly(const ArabicPack& pack, const SourceReader& src, const OverlayWriter& dst,
+                          const ReleaseFolders& R, PatchResult& res, std::string* err) {
+    SrcFile font;
+    if (!LoadSrc(src, FontFromOf(R) + "/dsfont24.tpf", font, err)) return false;
+    Bytes fontOut;
+    if (!PatchXboxTpf(pack, font.data, {"DSFont24_1000"}, false, fontOut, err)) return false;
+    if (!SaveOut(dst, FontDirOf(R) + "/dsfont24.tpf", fontOut, font, res, err)) return false;
+    SrcFile menu;
+    if (!LoadSrc(src, "MENU/menu.tpf", menu, err)) return false;
+    Bytes menuOut;
+    if (!PatchXboxTpf(pack, menu.data, {"Menu00", "Menu08"}, false, menuOut, err)) return false;
+    return SaveOut(dst, "MENU/menu.tpf", menuOut, menu, res, err);
+}
+
 inline bool BuildArabicOverlay(const ArabicPack& pack, const SourceReader& src, const OverlayWriter& dst,
                                const PatchOptions& opt, PatchResult& res, std::string* err) {
     res = PatchResult{};
     res.release = DetectRelease(src);
     if (res.release == ReleaseKind::Unknown) return detail::Fail(err, "no game text (MSG/.../menu.msgbnd) in source");
     const ReleaseFolders& R = FoldersOf(res.release);
+    if (!opt.applyArabic) {
+        if (!opt.xboxButtons) return detail::Fail(err, "nothing to build: no Arabic text and no Xbox buttons");
+        return BuildXboxOnly(pack, src, dst, R, res, err);
+    }
     const std::string mdir = MsgDirOf(R), fdir = FontDirOf(R), ffrom = FontFromOf(R);
     static const char* const kFontNames[2] = {"dsfont24", "talkfont24"};
 
@@ -2943,8 +3159,11 @@ inline bool BuildArabicOverlay(const ArabicPack& pack, const SourceReader& src, 
         FontResult r;
         if (!PatchFont(ccm.data, tpf.data, pack.glyphs, uint8_t(i), used, !opt.latinDigits, r, err)) return false;
         if (!CcmParse(ccm.data, origFont[i], err) || !CcmParse(r.ccm, newFont[i], err)) return false;
+        Bytes tpfOut = r.tpf;   // dsfont24 carries the Xbox button cells on top of the Arabic glyphs
+        if (opt.xboxButtons && i == 0 && !PatchXboxTpf(pack, r.tpf, {"DSFont24_1000"}, false, tpfOut, err))
+            return false;
         const std::string out = fdir + "/" + kFontNames[i];
-        if (!SaveOut(dst, out + ".ccm", r.ccm, ccm, res, err) || !SaveOut(dst, out + ".tpf", r.tpf, tpf, res, err))
+        if (!SaveOut(dst, out + ".ccm", r.ccm, ccm, res, err) || !SaveOut(dst, out + ".tpf", tpfOut, tpf, res, err))
             return false;
         res.fontLetters[i] = r.letters;
         res.fontSpare[i] = r.spare;
@@ -2976,6 +3195,11 @@ inline bool BuildArabicOverlay(const ArabicPack& pack, const SourceReader& src, 
     if (!LoadSrc(src, "MENU/menu.tpf", tpf, err)) return false;
     Bytes tpfOut;
     if (!PatchMenuTpf(pack, tpf.data, tpfOut, err)) return false;
+    if (opt.xboxButtons) {
+        Bytes withXbox;
+        if (!PatchXboxTpf(pack, tpfOut, {"Menu00", "Menu08"}, !pack.hud.empty(), withXbox, err)) return false;
+        tpfOut = std::move(withXbox);
+    }
     return SaveOut(dst, "MENU/menu.tpf", tpfOut, tpf, res, err);
 }
 

@@ -32,6 +32,8 @@ Format (little-endian), version 1:
   HUD0: u32 count (2); per label: u16 x0, u16 y0, u16 w, u16 h, u16 n, n x UTF-16LE text, w*h alpha.
   BAN0: u32 count (5); per banner: u8 name_len, name, u16 w, u16 h, u16 area_count, per area: u16 x0,
         u16 x1, u16 n, n x UTF-16LE text; then w*h alpha (the whole texture, areas composed).
+  XBX0: u32 count (3); per atlas: u8 name_len, name, u16 cell count; per cell: u16 x0, y0, x1, y1, u8 flags
+        (1 = Menu08 HUD label), then RGBA8 pixels (x1-x0)*(y1-y0)*4. The Xbox pad's button sprites, procedural.
   BIDI: u32 count; per entry: u32 cp, u8 class (0 L,1 R,2 AL,3 EN,4 ES,5 ET,6 AN,7 CS,8 NSM,9 BN,10 B,
         11 S,12 WS,13 ON).
   META: UTF-8 JSON with the upstream commit, the rendering settings and the SHA-256 of each input.
@@ -49,6 +51,12 @@ import zlib
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+# The Xbox pad's button sprites (XBX0) are drawn here from the procedural shapes of kbm_icons.py. kbm_icons is
+# imported for its pure helpers only (plate, round_button, menu_plate_icon, menu_button without text). Its
+# xbox_cells() is NOT used: its letters come from the game's own dsfont24 glyphs, which need the player's disc.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kbm_icons as kbm                  # noqa: E402
 
 # Upstream rules, mirrored from translations/arabic/apply_ar.py (kept in step by the cross-check test).
 TOKENS = r'<\?[^?>]*\?>|\+\d+'
@@ -333,6 +341,181 @@ def pack_bidi(texts):
     return bytes(out), len(cps)
 
 
+# ---------------------------------------------------------------------------- XBX0: the Xbox pad's button sprites
+# Layout of kbm_icons.xbox_cells(): (atlas, cell box (x0, y0, x1, y1)) for every PS3 button cell the Xbox pad
+# redraws. Letters and key names are drawn with the OFL font below; no game glyph is read.
+XBX_ATLASES = ['DSFont24_1000', 'Menu00', 'Menu08']
+XBX_FONT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        'xbox', 'Assets', 'fonts', 'SourceSans3-VF.ttf')
+XBX_WEIGHT = 700
+XBX_HUD_CELLS = {(79, 404, 98, 423), (102, 404, 121, 423)}   # Menu08 L / R hand labels: Arabic HUD on top, when applied
+XBX_FLAG_HUD = 1
+_xbx_fonts = {}
+
+
+def _xbx_font(px):
+    if px not in _xbx_fonts:
+        f = ImageFont.truetype(XBX_FONT, px)
+        f.set_variation_by_axes([XBX_WEIGHT])
+        _xbx_fonts[px] = f
+    return _xbx_fonts[px]
+
+
+def _xbx_mask(text, px=96):
+    """Ink of a label in the OFL font, cropped to its bounds (L mode, 0..255)."""
+    f = _xbx_font(px)
+    l, t, r, b = f.getbbox(text)
+    m = Image.new('L', (r - l + 8, b - t + 8), 0)
+    ImageDraw.Draw(m).text((4 - l, 4 - t), text, font=f, fill=255)
+    return m.crop(m.getbbox())
+
+
+def _xbx_label(mask, col):
+    im = Image.new('RGBA', mask.size, tuple(col) + (0,))
+    im.putalpha(mask)
+    return im
+
+
+def _xbx_place(base_ss, lab, frac, maxw=0.78):
+    """Label centred on an SS-scaled plate, height = frac of the plate, with the plate's drop shadow."""
+    W, H = base_ss.size
+    sc = min(H * frac / lab.height, W * maxw / lab.width)
+    L = lab.resize((max(1, int(lab.width * sc)), max(1, int(lab.height * sc))), Image.LANCZOS)
+    shadow = Image.new('RGBA', L.size, (0, 0, 0, 0))
+    shadow.putalpha(L.getchannel('A'))
+    x, y = (W - L.width) // 2, (H - L.height) // 2
+    base_ss.alpha_composite(shadow, (x + kbm.SS // 2, y + kbm.SS // 2))
+    base_ss.alpha_composite(L, (x, y))
+    return base_ss
+
+
+def _xbx_key(s, frac):
+    def f(w, h):
+        return kbm.down(_xbx_place(kbm.plate(w, h), _xbx_label(_xbx_mask(s), kbm.CREAM), frac), w, h)
+    return f
+
+
+def _xbx_face(letter):
+    def f(w, h):
+        lab = _xbx_label(_xbx_mask(letter), kbm.XBOX_FACE[letter])
+        return kbm.down(_xbx_place(kbm.round_button(w, h), lab, 0.58, 0.70), w, h)
+    return f
+
+
+def _xbx_stick(s):
+    def f(w, h):
+        im = kbm.round_button(w, h)
+        W, H = im.size
+        r = min(W, H) / 2 - kbm.SS * 3.2
+        ImageDraw.Draw(im).ellipse((W / 2 - r, H / 2 - r, W / 2 + r, H / 2 + r), outline=kbm.CREAM + (255,),
+                                   width=max(2, kbm.SS))
+        return kbm.down(_xbx_place(im, _xbx_label(_xbx_mask(s), kbm.CREAM), 0.40, 0.70), w, h)
+    return f
+
+
+def _xbx_menu(kind, wide_text=None):
+    if not wide_text:
+        return kbm.menu_button(kind)
+    def f(w, h):
+        p = kbm.plate(w, h)
+        d = ImageDraw.Draw(p)
+        W, H = p.size
+        c = kbm.CREAM + (255,)
+        lw = max(2, int(H * 0.07))
+        side = H * 0.46
+        x0 = W * 0.08
+        y0 = (H - side) / 2
+        if kind == 'menu':
+            for k in range(3):
+                y = y0 + side * (0.16 + 0.34 * k)
+                d.line((x0, y, x0 + side, y), fill=c, width=lw)
+        else:
+            s2 = side * 0.68
+            d.rounded_rectangle((x0 + side - s2, y0, x0 + side, y0 + s2), int(lw), outline=c, width=lw)
+            d.rounded_rectangle((x0, y0 + side - s2, x0 + s2, y0 + side), int(lw), outline=c, width=lw,
+                                fill=kbm.PLATE_BOT + (255,))
+        lab = _xbx_label(_xbx_mask(wide_text), kbm.CREAM)
+        sc = H * 0.50 / lab.height
+        L = lab.resize((max(1, int(lab.width * sc)), max(1, int(lab.height * sc))), Image.LANCZOS)
+        p.alpha_composite(L, (int(x0 + side + W * 0.06), int((H - L.height) / 2)))
+        return kbm.down(p, w, h)
+    return f
+
+
+def _xbx_emboss(s):
+    """Menu00 L2 / R2: engraved text in a muted blue-grey (kbm_icons.emboss, with the OFL font)."""
+    def f(w, h):
+        m = _xbx_mask(s)
+        sc = min(h * 0.52 / m.height, w * 0.92 / m.width)
+        size = (max(1, int(m.width * sc)), max(1, int(m.height * sc)))
+        im = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        x, y = (w - size[0]) // 2, (h - size[1]) // 2
+        dark = _xbx_label(m.resize(size, Image.LANCZOS), (40, 52, 70))
+        light = _xbx_label(m.resize(size, Image.LANCZOS), (150, 165, 185))
+        im.alpha_composite(dark, (x + 1, y + 1))
+        im.alpha_composite(light, (x, y))
+        return im
+    return f
+
+
+def _xbx_menu_plate(inner):
+    return kbm.menu_plate_icon(inner)
+
+
+def xbox_cells():
+    """atlas -> [(box, maker)] for the Xbox pad. Same boxes and pictures as kbm_icons.xbox_cells(); letters from the
+    OFL font, so this needs no disc."""
+    font = [((0, 0, 26, 26), _xbx_face('Y')), ((26, 0, 52, 26), _xbx_face('X')),
+            ((52, 0, 78, 26), _xbx_face('B')), ((78, 0, 104, 26), _xbx_face('A')),
+            ((156, 0, 182, 26), _xbx_key('RB', 0.46)), ((182, 0, 208, 26), _xbx_key('RT', 0.46)),
+            ((208, 0, 234, 26), _xbx_key('LB', 0.46)), ((234, 0, 260, 26), _xbx_key('LT', 0.46)),
+            ((260, 0, 286, 26), _xbx_stick('RS')), ((286, 0, 312, 26), _xbx_stick('LS')),
+            ((0, 52, 112, 78), _xbx_menu('view', 'View')), ((112, 52, 208, 78), _xbx_menu('menu', 'Menu')),
+            ((130, 0, 156, 26), _xbx_menu('view')), ((390, 0, 416, 26), _xbx_menu('menu'))]
+    menu00 = [((160, 0, 192, 32), _xbx_menu_plate(_xbx_face('X'))),
+              ((192, 0, 224, 32), _xbx_menu_plate(_xbx_face('Y'))),
+              ((160, 32, 192, 64), _xbx_menu_plate(_xbx_face('B'))),
+              ((192, 32, 224, 64), _xbx_menu_plate(_xbx_face('A'))),
+              ((256, 0, 288, 32), _xbx_key('LB', 0.46)), ((256, 32, 288, 64), _xbx_key('RB', 0.46)),
+              ((288, 0, 320, 32), _xbx_emboss('LT')), ((320, 0, 352, 32), _xbx_emboss('LT')),
+              ((288, 32, 320, 64), _xbx_emboss('RT')), ((320, 32, 352, 64), _xbx_emboss('RT'))]
+    menu08 = [((79, 404, 98, 423), _xbx_key('LB', 0.5)), ((102, 404, 121, 423), _xbx_key('RB', 0.5)),
+              ((79, 426, 98, 445), _xbx_menu_plate(_xbx_face('X')))]
+    return {'DSFont24_1000': font, 'Menu00': menu00, 'Menu08': menu08}
+
+
+def render_xbox_cells():
+    """-> [(atlas, [(x0, y0, x1, y1, flags, rgba bytes)])], every sprite straight RGBA at its cell size."""
+    table = xbox_cells()
+    out = []
+    for name in XBX_ATLASES:
+        cells = []
+        for (x0, y0, x1, y1), mk in table[name]:
+            w, h = x1 - x0, y1 - y0
+            im = mk(w, h).convert('RGBA')
+            if im.size != (w, h):
+                raise SystemExit('xbox cell %s %s rendered %s' % (name, (x0, y0, x1, y1), im.size))
+            flags = XBX_FLAG_HUD if name == 'Menu08' and (x0, y0, x1, y1) in XBX_HUD_CELLS else 0
+            cells.append((x0, y0, x1, y1, flags, im.tobytes()))
+        out.append((name, cells))
+    return out
+
+
+def pack_xbox():
+    """XBX0: u32 atlas count (3); per atlas: u8 name length, name, u16 cell count; per cell: u16 x0, y0, x1, y1,
+    u8 flags (1 = Menu08 HUD label, skipped when the Arabic HUD is applied), then (x1-x0)*(y1-y0)*4 RGBA bytes."""
+    atlases = render_xbox_cells()
+    out = bytearray(struct.pack('<I', len(atlases)))
+    n_cells = 0
+    for name, cells in atlases:
+        nb = name.encode('ascii')
+        out += struct.pack('<B', len(nb)) + nb + struct.pack('<H', len(cells))
+        for x0, y0, x1, y1, flags, rgba in cells:
+            out += struct.pack('<HHHHB', x0, y0, x1, y1, flags) + rgba
+            n_cells += 1
+    return bytes(out), n_cells
+
+
 def build_pack(sections):
     count = len(sections)
     table_end = 0x10 + 16 * count
@@ -373,6 +556,7 @@ def main():
     hud = pack_hud(arshape, font_path)
     ban = pack_banners(arshape, naskh_path)
     bidi_raw, n_bidi = pack_bidi(texts)
+    xbx_raw, n_xbx = pack_xbox()
     meta = {
         'format': 'DSAR v1',
         'upstream': 'timboat/demons-souls-recomp',
@@ -388,11 +572,14 @@ def main():
             'fonts/NotoSansArabic.ttf': sha256(font_path),
             'fonts/NotoNaskhArabic.ttf': sha256(naskh_path),
             'title_logo_ar.png': sha256(logo_path),
+            'xbox_font: Assets/fonts/SourceSans3-VF.ttf': sha256(XBX_FONT),
+            'tools/kbm_icons.py (pure helpers only)': sha256(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kbm_icons.py')),
         },
+        'xbox_cells': n_xbx,
         'licence': 'community text; Noto Sans Arabic and Noto Naskh Arabic SIL OFL 1.1; title logo per upstream README',
     }
     sections = [('STR0', str_raw), ('GLY0', gly_raw), ('TTL0', ttl), ('HUD0', hud), ('BAN0', ban),
-                ('BIDI', bidi_raw),
+                ('BIDI', bidi_raw), ('XBX0', xbx_raw),
                 ('META', json.dumps(meta, sort_keys=True, ensure_ascii=False).encode('utf-8'))]
     data = build_pack(sections)
     if len(data) > 1_200_000:

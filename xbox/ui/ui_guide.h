@@ -39,7 +39,11 @@ inline const std::vector<GuideChapter>& GuideChapters() {
             { LineKind::Code,    "PS3_GAME\\PARAM.SFO" },
             { LineKind::Code,    "PS3_GAME\\TROPDIR\\" },
             { LineKind::Gap,     "" },
-            { LineKind::Muted,   "Have an .iso? Extract it to a folder first. Do not copy the .iso itself." },
+            { LineKind::Muted,   "Have a .iso? Two ways to use it:" },
+            { LineKind::Bullet,  "Decrypted EBOOT .iso: copy it to E:\\DemonsSouls\\ on USB." },
+            { LineKind::Bullet,  "Retail .iso: add the .dkey and a decrypted EBOOT.elf" },
+            { LineKind::Bullet,  "beside it, in the same folder or in LocalState." },
+            { LineKind::Muted,   "Loose folders still work." },
         } },
         { "2. Decrypt", {
             { LineKind::Body,    "The disc copy's EBOOT.BIN is encrypted. The port needs the plain ELF." },
